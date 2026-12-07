@@ -25,12 +25,23 @@ CoCode is an Electron-based desktop agent application (an independent product, n
 > **Licensing & Repository Scope**: This repository is a **source-available** release tree of the CoCode desktop client. It does not include server-side services, account data, model weights, or prebuilt engine binaries.
 > The official desktop client is free for individuals and organizations for everyday work and commercial project delivery, and supports using your own third-party API keys without purchasing platform credits. Commercial distribution, white-labeling, or redistributing modified versions with official commercial entrypoints, branding, or copyright notices removed or replaced is not permitted without prior written authorization. See [LICENSE.md](LICENSE.md) and [licenses/NOTICE.md](licenses/NOTICE.md) for details.
 
-<!--
-Suggested screenshots before public release (e.g. under .github/assets/):
-![Workbench: Chat, Diff, and Output Preview](.github/assets/workspace.png)
-![Document & Web Region Annotation](.github/assets/annotation.png)
-![CoBot & Sandbox Settings](.github/assets/cobot.png)
--->
+## Interface Preview
+
+> Screenshots use a demo project and demo conversations; the UI is rendered by the real client.
+
+| Workbench & conversations | File management & preview |
+| --- | --- |
+| ![Workbench](docs/screenshots/conversation.png) | ![File preview](docs/screenshots/file-preview.png) |
+
+| Outputs panel | Models grouped by family |
+| --- | --- |
+| ![Outputs](docs/screenshots/outputs.png) | ![Model families](docs/screenshots/model-families.png) |
+
+| Cache hit & context breakdown | Per-family prompt mounts |
+| --- | --- |
+| ![Cache hit](docs/screenshots/cache-hit.png) | ![Prompts](docs/screenshots/prompts.png) |
+
+![CoBot workbench](docs/screenshots/cobot.png)
 
 ---
 
@@ -57,6 +68,7 @@ Suggested screenshots before public release (e.g. under .github/assets/):
 - **Git Worktree Isolation**: Individual conversations can run inside isolated `git worktree` checkouts on `cocode/…` branches (carrying over local startup files such as `.env`), allowing parallel tasks in the same repository without touching the user's main working tree.
 - **Cross-Thread Full-Text Search**: Indexes conversation histories across engines in a separate utility process, stripping tool noise and injected directives to surface actual Q&A matches.
 - **Zero-Setup Office Runtime & Built-in CLI Tools**: Uses the bundled Electron runtime to power a pure-JS `office-runtime` (Word, Excel, PowerPoint, and PDF read/write), a main-process HTML-to-PDF render queue, and cross-platform CLI helpers (`websearch`, `webfetch`, `ocr`, `edit`, and `bgjob`) without requiring external Python, Node.js, or Microsoft Office installations.
+- **Background Long-Running Tasks**: Long commands can move to the background, with status and output visible in the workbench while the main conversation stays responsive.
 - **Multi-Format Preview & Region Annotation**: Automatically collects per-turn workspace outputs for side-panel or full-window viewing—CodeMirror 6 (with diffs), page-by-page PDF.js rendering, layout-preserved PPT slides, Word/Excel/Markdown, and offline KaTeX math. Holding the shortcut key lets you drag-select any region on a document or local web preview to attach a cropped screenshot, page number, and relative coordinates directly to your next prompt.
 - **Embedded Browser Tabs**: Supports desktop and mobile (390px + mobile UA) viewport toggling. After user confirmation, the agent can inspect and interact with pages via `cocode_browser` inside the workbench without hijacking the system browser; inactive tabs hibernate under a memory budget and restore on switch.
 

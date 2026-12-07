@@ -25,12 +25,23 @@ CoCode 是一个基于 Electron 构建的桌面智能体应用（独立产品，
 > **授权与仓库边界**：本仓库为 CoCode 桌面端的**源码可见（Source-Available）发布候选**，不含服务端、账号数据、模型权重及预编译引擎二进制文件。
 > 官方桌面客户端免费供个人与企业用于日常工作和商业项目交付，支持在设置中使用自有第三方 API Key，不要求购买平台额度；未经权利人事先书面授权，不得商业分发、白标贴牌，或移除/替换官方商业入口、品牌与版权标识后再向第三方分发。详见 [LICENSE.md](LICENSE.md) 与 [licenses/NOTICE.md](licenses/NOTICE.md)。
 
-<!--
-推荐在发布前补充 2~3 张界面截图放在此处（建议存入 .github/assets/）：
-![主工作台：会话、Diff 与产物预览](.github/assets/workspace.png)
-![文档与网页框选批注](.github/assets/annotation.png)
-![CoBot 与沙箱设置](.github/assets/cobot.png)
--->
+## 界面预览
+
+> 截图使用演示项目与演示对话，界面由真实客户端渲染。
+
+| 工作台与会话 | 文件管理与预览 |
+| --- | --- |
+| ![工作台](docs/screenshots/conversation.png) | ![文件预览](docs/screenshots/file-preview.png) |
+
+| 成果面板 | 模型选择按家族聚合 |
+| --- | --- |
+| ![成果](docs/screenshots/outputs.png) | ![模型家族](docs/screenshots/model-families.png) |
+
+| 缓存命中与上下文构成 | 按模型家族挂载提示词 |
+| --- | --- |
+| ![缓存命中](docs/screenshots/cache-hit.png) | ![提示词](docs/screenshots/prompts.png) |
+
+![CoBot 独立工作台](docs/screenshots/cobot.png)
 
 ---
 
@@ -57,6 +68,7 @@ CoCode 是一个基于 Electron 构建的桌面智能体应用（独立产品，
 - **Git Worktree 隔离开发**：单个会话可在独立的 `git worktree` 副本与 `cocode/…` 分支上运行（同步带上 `.env` 等本地启动配置），便于多任务并行修改同一仓库而不影响主工作区。
 - **跨对话全文检索**：在独立进程中索引各引擎历史对话，剥离工具日志与系统指令，快速检索历史问答。
 - **免额外环境的办公运行时**：依托内置 Electron 运行时提供纯 JS `office-runtime`（Word / Excel / PPT / PDF 读写）、主进程 HTML 转 PDF 渲染队列，以及 `websearch`、`webfetch`、`ocr`、`edit`、`bgjob` 等跨平台命令，不强依赖本机 Python、Node.js 或 Office。
+- **长任务转后台**：耗时命令可转入后台继续执行，工作台内查看运行状态与输出，主对话不被阻塞。
 - **多格式预览与框选批注**：每轮自动追踪工作区产物，侧边标签页与全窗视图支持 CodeMirror 6（含 Diff）、PDF.js 逐页渲染、PPT 版式还原、Word / Excel / Markdown 与 KaTeX 离线公式；按住快捷键在文档或本地网页中拖拽框选区域，即可自动附加裁切截图、页码与页内百分比坐标发给模型修改。
 - **内置浏览器标签页**：支持桌面与手机视口（390px + 移动 UA）切换；经用户确认后，智能体可通过内置 `cocode_browser` 工具在标签页内打开、读取结构与操作网页，后台标签按内存预算自动休眠并在切回时恢复。
 
