@@ -182,7 +182,10 @@ test('other failures are left alone', async () => {
 
 test('the wiring: main remembers turns, renderer plans for the learned window', () => {
   const main = read('src/main.cjs');
-  assert.ok(/contextGuard\.remember\(clean\)/.test(main));
+  // Recovery runs after compaction. An unchanged memory snapshot may have been
+  // omitted from the live send, but the retry must use the full original input.
+  assert.ok(/contextGuard\.remember\(\{ \.\.\.clean, input: fullTurn\.input \}\)/.test(main));
+  assert.ok(main.indexOf('const fullTurn = params;') < main.indexOf('if (delivery) params = delivery.params;'));
   assert.ok(/onContextOverflow/.test(main));
   const app = require('./renderer-source.cjs').appSource();
   assert.ok(/S\.learnedWindows\[modelId\]/.test(app), 'effective window uses learned windows');
