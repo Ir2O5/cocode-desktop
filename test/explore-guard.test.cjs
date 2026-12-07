@@ -242,12 +242,12 @@ test('commands, failures and turn errors are carried; auto-continue is not a use
   const e = Object.create(GeminiEngine.prototype);
   const turns = [
     { items: [userMsg('<auto_continue>继续</auto_continue>'), { type: 'commandExecution', command: 'npm test', commandActions: [], status: 'failed', aggregatedOutput: 'line1\nAssertionError: expected 2' }] },
-    { items: [userMsg('fix it'), { type: 'fileChange', changes: [{ path: '/w/a.js' }] }, { type: 'commandExecution', command: '', commandActions: [{ type: 'read' }], status: 'completed' }], error: { message: 'Gemini 达到本轮请求次数上限' } }
+    { items: [userMsg('fix it'), { type: 'fileChange', changes: [{ path: '/w/a.js' }] }, { type: 'commandExecution', command: '', commandActions: [{ type: 'read' }], status: 'completed' }], error: { message: 'Gemini 本轮响应被循环保护中止' } }
   ];
   const d = e._digestTurns(turns);
   assert.ok(d.includes('`npm test` → 失败'));
   assert.ok(d.includes('AssertionError: expected 2'));
-  assert.ok(d.includes('本轮出错：Gemini 达到本轮请求次数上限'));
+  assert.ok(d.includes('本轮出错：Gemini 本轮响应被循环保护中止'));
   assert.ok(d.includes('- /w/a.js'));
   assert.ok(!/最近执行的命令：[\s\S]*read/.test(d), 'reads are not listed as commands');
 });

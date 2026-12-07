@@ -1059,7 +1059,7 @@ class GeminiEngine extends EventEmitter {
           }, res.usage);
         }
         if (stop === 'max_turn_requests') {
-          return this._finishTurn(t.id, 'failed', { code: 'turn_limit', message: 'Gemini 达到本轮请求次数上限，任务未完成。已保留收到的内容。' }, res.usage);
+          return this._finishTurn(t.id, 'failed', { code: 'turn_limit', message: 'Gemini 本轮响应被循环保护中止，已保留收到的内容。可以新开一轮，或把任务拆小后再试。' }, res.usage);
         }
         if (stop === 'refusal') {
           return this._finishTurn(t.id, 'failed', { code: 'refused', message: 'Gemini 拒绝了这次请求，没有产生回复。可以换个说法，或换一个模型。' }, res.usage);
