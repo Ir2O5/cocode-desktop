@@ -110,10 +110,15 @@ function addUsage(sum, usage) {
   const thought = tokenCount(usage.thought);
   // Older turns sometimes stored just a context sample as `total`.
   if (!(input || output || thought)) return sum;
+  // The newest sample wins; only fall back to the running total when it is silent.
+  const cacheReported = usage.cacheReported === true || usage.cacheReported === false
+    ? usage.cacheReported
+    : (sum?.cacheReported === true || sum?.cacheReported === false ? sum.cacheReported : null);
   return {
     totalTokens: (sum?.totalTokens || 0) + input + output + thought,
     inputTokens: (sum?.inputTokens || 0) + input,
-    cachedInputTokens: (sum?.cachedInputTokens || 0) + Math.min(input, tokenCount(usage.cacheRead))
+    cachedInputTokens: (sum?.cachedInputTokens || 0) + Math.min(input, tokenCount(usage.cacheRead)),
+    cacheReported
   };
 }
 
@@ -1219,15 +1224,28 @@ class GeminiEngine extends EventEmitter {
     const total = input + output + thought;
     const lastContext = st.contextUsed || input;
     if (!total && !lastContext) return null;
-    return { input, output, thought, cacheRead: tokenCount(usage?.cachedReadTokens), total, lastContext };
+    // ACP only carries cachedReadTokens when the provider reported a cache
+    // figure. A missing key is "not reported", not a zero hit rate.
+    const cacheReported = Boolean(usage && typeof usage === 'object'
+      && Object.prototype.hasOwnProperty.call(usage, 'cachedReadTokens')
+      && usage.cachedReadTokens !== undefined && usage.cachedReadTokens !== null);
+    return { input, output, thought, cacheRead: tokenCount(usage?.cachedReadTokens), cacheReported, total, lastContext };
   }
 
   _emitUsage(threadId, total, context, windowSize) {
+    let totals = total;
+    let cacheReported;
+    if (total && typeof total === 'object' && 'cacheReported' in total) {
+      const { cacheReported: reported, ...rest } = total;
+      totals = rest;
+      cacheReported = reported;
+    }
     this.emit('notification', 'thread/tokenUsage/updated', {
       threadId,
       tokenUsage: {
-        ...(total !== undefined ? { total } : {}),
+        ...(totals !== undefined ? { total: totals } : {}),
         last: { inputTokens: context, totalTokens: context },
+        ...(cacheReported === true || cacheReported === false ? { cacheReported } : {}),
         modelContextWindow: windowSize || null
       }
     });

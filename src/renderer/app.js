@@ -5597,9 +5597,10 @@
     if (threadId === S.activeThreadId) updateComposerState();
     try {
       applyExtraRoots(threadId);
+      const prompt = sourceTurn._truncatedReply ? window.AutoContinue.CONTINUE_PROMPT : window.AutoContinue.REPEAT_PROMPT;
       await api.rpc('turn/start', {
         threadId,
-        input: [{ type: 'text', text: window.AutoContinue.REPEAT_PROMPT, text_elements: [] }],
+        input: [{ type: 'text', text: prompt, text_elements: [] }],
         clientUserMessageId: `auto_${Date.now()}`,
         model,
         effort,
@@ -5812,7 +5813,9 @@
         // "announced a next step and stopped" carry-on was removed: it also
         // fired on normal hand-offs and made finished turns continue.
         const recover = !!window.AutoContinue && window.AutoContinue.shouldRecoverRepeat(turn, view.meta);
-        const carryOn = !compacting && !(S.queues.get(threadId) || []).length && recover;
+        const truncated = !!window.AutoContinue && window.AutoContinue.shouldRecoverTruncated(turn, view.meta);
+        if (truncated) turn._truncatedReply = true;
+        const carryOn = !compacting && !(S.queues.get(threadId) || []).length && (recover || truncated);
         if (carryOn) setTimeout(() => continueRepeat(threadId, turn), 400);
         else notifyTurnFinished(view, turn, params.turn.status);
         // A finished turn spent money; refresh the wallet so the footer number

@@ -1594,7 +1594,7 @@
     const choices = [...models.map(({ id, displayName }) => [id, displayName || id]),
       ['', tr('内置路由（不调用模型，体验较弱）')]];
     if (value && !choices.some(([id]) => id === value)) {
-      choices.unshift([value, value === DEFAULT_MANAGER ? 'DeepSeek V4.1 Flash（默认）' : value]);
+      choices.unshift([value, value === DEFAULT_MANAGER ? tr('DeepSeek V4.1 Flash（默认）') : value]);
     }
     return menuPicker(choices, value, { 'aria-label': tr('群管理 AI 模型') });
   }

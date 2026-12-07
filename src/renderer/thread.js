@@ -1324,8 +1324,9 @@
     if (peer) return peerBubble(peer);
     const rawText = userText(item);
     if (AUTO_CONTINUE_RE.test(rawText)) {
+      const truncated = window.AutoContinue && window.AutoContinue.isTruncatedRecovery(rawText);
       const repeat = window.AutoContinue && window.AutoContinue.isRepeatRecovery(rawText);
-      return h('div.auto-continue-note', { 'data-item': item.clientId || item.id, text: repeat ? tr('检测到输出复读，已中断并自动继续（仅一次）') : tr('模型说了下一步却停了下来，已自动让它继续') });
+      return h('div.auto-continue-note', { 'data-item': item.clientId || item.id, text: truncated ? tr('回复被网络中断截断，已自动续写') : repeat ? tr('检测到输出复读，已中断并自动继续（仅一次）') : tr('已自动继续') });
     }
     const { text: displayText, files, quotes } = parseUserMessage(rawText);
     const images = (item.content || []).filter((c) => c.type === 'localImage' || c.type === 'image');

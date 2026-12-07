@@ -417,6 +417,7 @@ class ClaudeEngine extends EventEmitter {
     const sum = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
     let lastContext = 0;
     let seen = false;
+    let cacheReported = false;
     for (const line of raw.split('\n')) {
       if (!line.trim()) continue;
       let m;
@@ -428,18 +429,25 @@ class ClaudeEngine extends EventEmitter {
       const output = Number(t.output) || 0;
       const read = Number(c.read) || 0;
       const write = Number(c.write) || 0;
+      // The CLI only carries cache counters when the provider returned them.
+      const cacheFields = Boolean(c && typeof c === 'object' && ('read' in c || 'write' in c));
       sum.input += input;
       sum.output += output;
       sum.cacheRead += read;
       sum.cacheWrite += write;
       const ctx = input + read + write;
       // An aborted or empty message can carry zero counts; keep the last real one.
-      if (ctx > 0) lastContext = ctx;
+      // The report flag follows the newest real call, so switching to a provider
+      // that stops returning cache fields is reflected immediately.
+      if (ctx > 0) {
+        lastContext = ctx;
+        cacheReported = cacheFields;
+      }
       seen = true;
     }
     if (!seen) return null;
     const total = sum.input + sum.output + sum.cacheRead + sum.cacheWrite;
-    return { ...sum, total, lastContext };
+    return { ...sum, total, lastContext, cacheReported };
   }
 
   /** Push exact usage to the renderer so the ring and the popover show real tokens. */
@@ -451,6 +459,7 @@ class ClaudeEngine extends EventEmitter {
       tokenUsage: {
         total: { totalTokens: u.total, inputTokens: u.input + u.cacheRead + u.cacheWrite, cachedInputTokens: u.cacheRead },
         last: { inputTokens: u.lastContext, totalTokens: u.lastContext },
+        cacheReported: u.cacheReported === true,
         modelContextWindow: (t && t.contextWindow) || null
       }
     });

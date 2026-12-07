@@ -2131,6 +2131,15 @@ function wireEngine() {
     params = withoutMemory(params);
     if (params?.item?.type === 'contextCompaction') memoryDelivery.reset(params.threadId);
     params = subagentApprovals?.notification(method, params) || params;
+    if (method === 'thread/tokenUsage/updated' && params && params.tokenUsage && params.threadId) {
+      // Codex's own TokenUsage cannot say whether the provider reported cache
+      // fields at all. The loopback proxy saw the response, so borrow its answer.
+      const proxy = loadSettings().authMode === 'apiKey' ? apiProxy : gatewayProxy;
+      const reported = proxy && proxy.cacheReportedFor ? proxy.cacheReportedFor(params.threadId) : undefined;
+      if (reported === true || reported === false) {
+        params = { ...params, tokenUsage: { ...params.tokenUsage, cacheReported: reported } };
+      }
+    }
     turnCosts.notification('codex', method, params);
     sessionApprovals.notification(method, params);
     send('codex:notification', { method, params });

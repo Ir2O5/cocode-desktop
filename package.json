@@ -2,7 +2,7 @@
   "name": "codex-agent-desktop",
   "productName": "CoCode",
   "private": true,
-  "version": "2.2.8",
+  "version": "2.2.9",
   "description": "CoCode desktop agent, built on the open-source Codex engine",
   "main": "src/main.cjs",
   "type": "commonjs",

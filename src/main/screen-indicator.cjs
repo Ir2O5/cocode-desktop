@@ -167,9 +167,9 @@ class ActivityTracker {
     // working": the preview belongs to a conversation, so it needs the list.
     this.onThreads = onThreads || (() => {});
     // Streaming a long answer leaves the light on for minutes between two tool
-    // calls. The glow page pauses its animation while that happens: a moving
-    // edge that nobody is looking at still costs the compositor a frame every
-    // 33 ms, and the light only has to say "the agent is still here".
+    // calls. The glow rests while that happens: its colours glide to a stop and
+    // its breath turns slower and shallower (../shared/glow-motion.js), since
+    // the light only has to say "the agent is still here".
     this.onIdle = onIdle || (() => {});
     this._sig = '';
     this.staleMs = staleMs;
@@ -237,9 +237,9 @@ class ActivityTracker {
       this._sig = sig;
       this.onThreads(this.threadIds());
     }
-    // Nothing has been done on screen for a while: stop the animation until the
-    // next action. A long answer leaves the light up for minutes, and a still
-    // edge says the same thing for none of the frames.
+    // Nothing has been done on screen for a while: let the light rest until the
+    // next action. A long answer leaves the light up for minutes, and a resting
+    // edge says the same thing more quietly.
     let last = 0;
     for (const t of this.threads.values()) if (t.last > last) last = t.last;
     const idle = active && last > 0 && this.now() - last >= this.idleMs;

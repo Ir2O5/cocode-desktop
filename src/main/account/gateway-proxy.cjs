@@ -255,6 +255,75 @@ function defaultAdaptTools(model) {
   }
 }
 
+const CACHE_REPORT_TTL_MS = 10 * 60 * 1000;
+const CACHE_REPORT_LIMIT = 256;
+const CACHE_TAP_MAX_CHARS = 8 << 20;
+
+/**
+ * Read `input_tokens_details.cache_reported` out of a Responses payload, or
+ * fall back to "cached_tokens exists". CoCode's gateway adds the extension on
+ * chat→Responses conversion; codex ignores it, the local proxy does not.
+ */
+function cacheReportFromPayload(text) {
+  let obj;
+  try { obj = JSON.parse(text); } catch (_) { return undefined; }
+  const usage = (obj && obj.response && obj.response.usage) || (obj && obj.usage);
+  const details = usage && usage.input_tokens_details;
+  if (!details || typeof details !== 'object') return undefined;
+  if (details.cache_reported === true || details.cache_reported === false) return details.cache_reported;
+  return Object.prototype.hasOwnProperty.call(details, 'cached_tokens');
+}
+
+/** Bounded side-channel reader for the SSE frame that carries usage. */
+class CacheUsageTap {
+  constructor(sse = false, onReport = null) {
+    this.sse = sse;
+    this.onReport = onReport;
+    this.buf = '';
+    this.result = undefined;
+  }
+
+  feed(chunk) {
+    this.buf += chunk.toString('utf8');
+    if (this.buf.length > CACHE_TAP_MAX_CHARS) this.buf = this.buf.slice(-(CACHE_TAP_MAX_CHARS / 2));
+    if (!this.sse) return;
+    let match;
+    while ((match = /\r?\n\r?\n/.exec(this.buf))) {
+      const frame = this.buf.slice(0, match.index);
+      this.buf = this.buf.slice(match.index + match[0].length);
+      this._frame(frame);
+    }
+  }
+
+  _frame(frame) {
+    for (const line of frame.split('\n')) {
+      if (!line.startsWith('data:')) continue;
+      const data = line.slice(5).trim();
+      if (!data || data === '[DONE]' || !data.includes('"usage"')) continue;
+      const reported = cacheReportFromPayload(data);
+      if (reported !== undefined) {
+        this.result = reported;
+        if (this.onReport) this.onReport(reported);
+      }
+    }
+  }
+
+  finish() {
+    if (this.buf) {
+      const whole = this.buf;
+      this.buf = '';
+      const direct = cacheReportFromPayload(whole);
+      if (direct !== undefined) {
+        this.result = direct;
+        if (this.onReport) this.onReport(direct);
+      } else {
+        this._frame(whole);
+      }
+    }
+    return this.result;
+  }
+}
+
 /**
  * Loopback proxy between codex and the account gateway.
  *
@@ -293,6 +362,7 @@ class GatewayProxy {
     // Request bodies the account server has confirmed it stored (incremental upload).
     this.deltaBases = new DeltaBases();
     this.imageTurns = new ImageTurns();
+    this.cacheReports = new Map(); // prompt_cache_key -> { reported, at }
     this.server = null;
     this.port = 0;
     this.starting = null;
@@ -300,6 +370,31 @@ class GatewayProxy {
 
   get baseUrl() {
     return this.port ? `http://127.0.0.1:${this.port}/v1` : null;
+  }
+
+  _recordCacheReport(keys, reported) {
+    if (reported === undefined) return;
+    const now = Date.now();
+    for (const key of [].concat(keys || [])) {
+      if (!key) continue;
+      this.cacheReports.set(key, { reported, at: now });
+    }
+    if (this.cacheReports.size <= CACHE_REPORT_LIMIT) return;
+    for (const [k, v] of this.cacheReports) {
+      if (now - v.at > CACHE_REPORT_TTL_MS || this.cacheReports.size > CACHE_REPORT_LIMIT) this.cacheReports.delete(k);
+      if (this.cacheReports.size <= CACHE_REPORT_LIMIT) break;
+    }
+  }
+
+  cacheReportedFor(key) {
+    if (!key) return undefined;
+    const rec = this.cacheReports.get(key);
+    if (!rec) return undefined;
+    if (Date.now() - rec.at > CACHE_REPORT_TTL_MS) {
+      this.cacheReports.delete(key);
+      return undefined;
+    }
+    return rec.reported;
   }
 
   async start() {
@@ -444,6 +539,19 @@ class GatewayProxy {
     }
     const hasBody = req.method !== 'GET' && req.method !== 'HEAD' && full && full.length > 0;
     const route = url.pathname;
+    const cacheKeys = [];
+    if (hasBody && /\/responses$/.test(route)) {
+      try {
+        const parsed = JSON.parse(full.toString('utf8'));
+        if (parsed && typeof parsed.prompt_cache_key === 'string') cacheKeys.push(parsed.prompt_cache_key);
+      } catch (_) {}
+    }
+    // Codex's thread id reaches the proxy in one of these headers depending on
+    // the build; record every alias so the renderer can look up by threadId.
+    for (const name of ['session_id', 'session-id', 'thread-id', 'thread_id']) {
+      const value = req.headers[name];
+      if (typeof value === 'string' && value.trim() && !cacheKeys.includes(value.trim())) cacheKeys.push(value.trim());
+    }
     let imageRequest = null;
     if (hasBody && /\/responses$/.test(route)) {
       const turn = this.imageTurns.fromHeaders(req.headers, model);
@@ -768,6 +876,11 @@ class GatewayProxy {
       const raw = Buffer.from(await upstreamRes.arrayBuffer());
       let fixed = adaptCalls ? toolShape.restoreJson(raw, toolMap, resolveSpawnModel) : raw;
       if (wrapShell && upstreamRes.status < 400) fixed = autoBg.wrapJson(fixed);
+      if (cacheKeys.length && responsesRoute) {
+        const tap = new CacheUsageTap(false, (reported) => this._recordCacheReport(cacheKeys, reported));
+        tap.feed(fixed);
+        tap.finish();
+      }
       res.writeHead(upstreamRes.status, outHeaders);
       res.end(fixed);
       logStream({ started: Date.now(), bytes: fixed.length, status: upstreamRes.status, end: 'done', model });
@@ -781,6 +894,8 @@ class GatewayProxy {
     const started = Date.now();
     let bytes = 0;
     const bodyStream = Readable.fromWeb(upstreamRes.body);
+    const cacheTap = cacheKeys.length && responsesRoute
+      ? new CacheUsageTap(sse, (reported) => this._recordCacheReport(cacheKeys, reported)) : null;
     const channelTrace = sse && /\/messages$/.test(route)
       ? new AnthropicTrace({ startedAt: receivedAt }) : null;
     const progress = sse && route === '/v1/responses' && upstreamRes.ok && this.onToolProgress
@@ -810,6 +925,7 @@ class GatewayProxy {
       if (finished) return;
       finished = true;
       if (endReason === 'done') endReason = reason;
+      if (cacheTap) cacheTap.finish();
       clearTimeout(idleTimer);
       if (beat) clearInterval(beat);
       logStream({
@@ -844,6 +960,7 @@ class GatewayProxy {
     bodyStream.on('data', (chunk) => {
       bytes += chunk.length;
       bodyMs ??= elapsed();
+      cacheTap?.feed(chunk);
       channelTrace?.write(chunk);
       // Comment frames forwarded from upstream do not reset Codex's timer, so they
       // must not count as activity or this proxy never sends a real event either.
@@ -887,4 +1004,4 @@ class GatewayProxy {
   }
 }
 
-module.exports = { GatewayProxy, COCODE_GEMINI_REQUEST_LIMIT, forwardHeaders, withoutThinking, streamErrorCode };
+module.exports = { GatewayProxy, CacheUsageTap, cacheReportFromPayload, COCODE_GEMINI_REQUEST_LIMIT, forwardHeaders, withoutThinking, streamErrorCode };

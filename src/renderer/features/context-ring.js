@@ -60,14 +60,20 @@
       }
       const interrupted = !!(prev && prev.interrupted);
       if (next.total === undefined && prev?.total) merged = { ...merged, total: prev.total };
-      map[threadId] = { total: merged.total || null, last: merged.last || null, modelContextWindow: merged.modelContextWindow || null, interrupted, at: Date.now() };
+      // `cacheReported` is the provider's own statement, not an inference from a
+      // zero hit count: true = it returned cache fields, false = it did not,
+      // null = this usage source cannot tell (e.g. a context-only event).
+      const cacheReported = next.cacheReported === true || next.cacheReported === false
+        ? next.cacheReported
+        : (next.total === undefined && prev && prev.cacheReported !== undefined ? prev.cacheReported : null);
+      map[threadId] = { total: merged.total || null, last: merged.last || null, cacheReported, modelContextWindow: merged.modelContextWindow || null, interrupted, at: Date.now() };
       const ids = Object.keys(map);
       if (ids.length > 300) {
         ids.sort((a, b) => (map[a].at || 0) - (map[b].at || 0));
         for (const id of ids.slice(0, ids.length - 300)) delete map[id];
       }
       try { localStorage.setItem(USAGE_KEY, JSON.stringify(map)); } catch (_) {}
-      return { ...merged, interrupted };
+      return { ...merged, cacheReported, interrupted };
     }
 
     function storedUsage(threadId) {
@@ -451,8 +457,11 @@
       const spent = u?.total?.totalTokens;
       const input = u?.total?.inputTokens;
       const cached = u?.total?.cachedInputTokens;
+      // null means the usage source never said whether cache fields exist (old
+      // records, codex before the gateway reports it); false means it said "no".
+      const cacheReported = u?.cacheReported === true || u?.cacheReported === false ? u.cacheReported : null;
       const cache = Number.isFinite(input) && input > 0 && Number.isFinite(cached) && cached >= 0 && cached <= input
-        ? { input, cached } : null;
+        ? { input, cached, reported: cacheReported } : null;
       return { view, used, windowSize, pct, threshold, spent, cache, isEstimate, interrupted: !!(u && u.interrupted), model, eff };
     }
 
@@ -541,9 +550,12 @@
 
       const cacheRate = pop.querySelector('.ctx-cache-rate');
       const cacheDetail = pop.querySelector('.ctx-cache-detail');
-      cacheRate.textContent = cache ? formatShare(cache.cached / cache.input * 100) : '—';
-      cacheDetail.textContent = cache ? tr('命中 {0} / {1} 输入 tokens', [format(cache.cached), format(cache.input)])
-        : tr('暂无缓存用量数据');
+      const cacheUnreported = Boolean(cache && cache.reported === false);
+      cacheRate.textContent = cacheUnreported ? tr('未报告')
+        : cache ? formatShare(cache.cached / cache.input * 100) : '—';
+      cacheDetail.textContent = cacheUnreported ? tr('上游没有返回缓存用量')
+        : cache ? tr('命中 {0} / {1} 输入 tokens', [format(cache.cached), format(cache.input)])
+          : tr('暂无缓存用量数据');
 
       const chart = pop.querySelector('.ctx-chart');
       const legend = pop.querySelector('.ctx-legend');
