@@ -11,7 +11,9 @@ if (process.argv.includes('--render-pdf')) {
 }
 
 const { CONFIG_DIR, ensureAppDirs, resourceDir, CODEX_HOME } = require('./main/paths.cjs');
-const { appendMemory, hasMemory, suggestionStatuses, markSuggestion } = require('./main/memory.cjs');
+const { appendMemory, hasMemory, suggestionStatuses, markSuggestion, listNotes, changeNote, libraryFile } = require('./main/memory.cjs');
+const { publicView: withoutMemory, prepareTurn: prepareMemory, MemoryDelivery } = require('./main/memory-transport.cjs');
+const memoryDelivery = new MemoryDelivery();
 const { SkillsService, disabledSkillNames } = require('./main/skills.cjs');
 const { skillWritableRoots } = require('./main/skill-sources.cjs');
 const { SkillRouter } = require('./main/skill-router.cjs');
@@ -1388,7 +1390,7 @@ function registerIpc() {
 
   // One router for the window and for DSH plugin sessions (plugin-sessions.cjs):
   // engine choice, plugin instructions and per-turn context apply to both.
-  const dispatchRpc = async (method, params = {}) => {
+  const dispatchRpc = async (method, params = {}, personal = false) => {
     if (!RPC_ALLOWLIST.has(method)) throw new Error(`method not allowed: ${method}`);
     if (automations?.ownsBotThread(params?.threadId)
       && /^(turn\/|thread\/(fork|rollback|compact|shellCommand))/.test(method)) {
@@ -1414,6 +1416,24 @@ function registerIpc() {
     if (method === 'turn/start') agentMessages.onTurnStart(params);
     // A switched-off bundled skill the message clearly asks for rides in this conversation only.
     if (method === 'turn/start' && skillRouter && !peerStart) params = skillRouter.withSkills(params);
+    if (method === 'turn/start') params = await prepareMemory(params, {
+      personal, pluginOwned: pluginSessions.threads.has(params.threadId), home: CODEX_HOME, projects: projects.listProjects,
+      worktreeOf: (cwd) => require('./main/worktree.cjs').owning(cwd),
+      cwdOf: async (id) => {
+        const owner = gemini.owns(id) ? gemini : claude.owns(id) ? claude : engine;
+        return owner.thread?.(id)?.cwd || pluginBridge.threads.get(id)?.cwd ||
+          (await owner.request('thread/read', { threadId: id, includeTurns: false }).catch(() => null))?.thread?.cwd;
+      }
+    });
+    const fullTurn = params;
+    const delivery = method === 'turn/start' && personal && !peerStart && !pluginSessions.threads.has(params.threadId) ? memoryDelivery.plan(params) : null;
+    if (delivery) params = delivery.params;
+    if (['thread/resume', 'thread/rollback', 'thread/revert', 'thread/compact/start', 'thread/delete'].includes(method)) memoryDelivery.reset(params.threadId);
+    const sendTurn = async (owner, next) => {
+      const result = await owner.request(method, next);
+      delivery?.accepted?.();
+      return result;
+    };
     const geminiStart = method === 'thread/start' && familyOf(params.model || loadSettings().model).id === 'gemini';
     if (geminiStart) {
       // Built in: make sure it is unpacked before deciding where the conversation runs.
@@ -1458,7 +1478,7 @@ function registerIpc() {
       if (method === 'turn/start' && params.model && familyOf(params.model).id !== 'gemini') {
         throw new Error(t('这个对话运行在 Gemini 原生引擎上，只能使用 Gemini 模型。要换用其他模型，请新建对话。'));
       }
-      return gemini.request(method, params);
+      return sendTurn(gemini, params);
     }
     if (params.threadId && claude.owns(params.threadId)) {
       // The Claude engines only know Claude models (opencode registers nothing
@@ -1468,7 +1488,7 @@ function registerIpc() {
       if (method === 'turn/start' && params.model && familyOf(params.model).id !== 'claude') {
         throw new Error(t('这个对话运行在 Claude 原生引擎上，只能使用 Claude 模型。要换用其他模型，请新建对话。'));
       }
-      return claude.request(method, params);
+      return sendTurn(claude, params);
     }
     // codex pushes `thread/tokenUsage/updated` after every model call, so its
     // number is already current; there is nothing to re-read.
@@ -1505,12 +1525,12 @@ function registerIpc() {
       if (effort) clean.effort = effort;
       else delete clean.effort;
       // Kept so a turn that runs out of context can be compacted and re-sent.
-      contextGuard.remember(clean);
-      return engine.request(method, clean);
+      contextGuard.remember({ ...clean, input: fullTurn.input });
+      return sendTurn(engine, clean);
     }
     return engine.request(method, params);
   };
-  routeRpc = async (method, params) => {
+  routeRpc = async (method, params, personal = false) => {
     if (updater?.blocksRpc(method)) throw new Error(t('正在重启…'));
     updateRequests++;
     const endPowerRequest = requestPower.begin(method);
@@ -1519,7 +1539,7 @@ function registerIpc() {
     const approvalTurn = threadId ? subagentApprovals?.rememberTurn(params) : null;
     if (method === 'turn/steer') subagentApprovals?.steer(params);
     try {
-      const result = await dispatchRpc(method, params);
+      const result = withoutMemory(await dispatchRpc(method, params, personal));
       if (threadId && !params._cocodePeerMessage && params.sandboxPolicy) {
         peerTurnPolicies.set(threadId, { approvalPolicy: 'on-request', sandboxPolicy: params.sandboxPolicy });
       }
@@ -1539,7 +1559,7 @@ function registerIpc() {
       }
     }
   };
-  handle('codex:rpc', (method, params) => routeRpc(method, params));
+  handle('codex:rpc', (method, params) => routeRpc(method, params, true), { mainFrameOnly: true });
   handle('codex:respond', (id, result) => {
     // A phone that already approved this request wins; a second answer would
     // hit a request the engine has already forgotten. Report it instead of
@@ -1772,19 +1792,21 @@ function registerIpc() {
   // One dated line into the user's cross-session memory. The result separates
   // "written" from "already there" and "could not write", so the card never
   // claims a failed write was remembered.
-  handle('memory:add', (text) => {
+  const cardHome = (projectId) => !projectId ? CODEX_HOME : path.dirname(libraryFile(CODEX_HOME, memoryScope(projectId)));
+  handle('memory:add', (text, projectId, threadId) => {
+    const home = cardHome(projectId);
     const note = String(text || '');
     if (!note.trim()) return 'empty';
-    if (appendMemory(CODEX_HOME, note)) {
-      markSuggestion(CODEX_HOME, note, 'accepted');
+    if (appendMemory(home, note, { threadId })) {
+      markSuggestion(home, note, 'accepted');
       return 'written';
     }
-    if (hasMemory(CODEX_HOME, note)) {
-      markSuggestion(CODEX_HOME, note, 'accepted');
+    if (hasMemory(home, note)) {
+      markSuggestion(home, note, 'accepted');
       return 'present';
     }
     return 'failed';
-  });
+  }, { mainFrameOnly: true });
   // Which suggestions are already in MEMORY.md. The card asks once when it is
   // rendered, so reopening a conversation shows "已记住" instead of a live
   // "记住" button for something the user accepted days ago.
@@ -1793,8 +1815,18 @@ function registerIpc() {
     .map((t) => hasMemory(CODEX_HOME, t)));
   // Accepted/dismissed decisions survive both a thread switch and an app
   // restart; without this a dismissed card was rebuilt from the message text.
-  handle('memory:status', (list) => suggestionStatuses(CODEX_HOME, Array.isArray(list) ? list : [list]));
+  handle('memory:status', (list, projectId) => {
+    const all = suggestionStatuses(CODEX_HOME, list);
+    if (!projectId) return all;
+    return suggestionStatuses(cardHome(projectId), list).map((local, i) => local === 'new' ? all[i] : local);
+  }, { mainFrameOnly: true });
   handle('memory:dismiss', (text) => markSuggestion(CODEX_HOME, String(text || ''), 'dismissed'));
+  function memoryScope(scope) {
+    if (scope === 'global' || scope === 'global-local' || projects.getProject(scope)) return scope;
+    throw new Error('Unknown memory scope');
+  }
+  handle('memory:list', (scope) => listNotes(CODEX_HOME, memoryScope(scope)), { mainFrameOnly: true });
+  handle('memory:change', (scope, edit) => changeNote(CODEX_HOME, memoryScope(scope), edit), { mainFrameOnly: true });
 
   // Outputs are only ever read from registered workspace folders.
   const projectRoots = () => projects.listProjects().flatMap((p) => [p.path, ...(p.folders || [])]);
@@ -2096,6 +2128,8 @@ function wireEngine() {
     if (state.status !== 'ready') screenIndicator.reset();
   });
   engine.on('notification', (method, params) => {
+    params = withoutMemory(params);
+    if (params?.item?.type === 'contextCompaction') memoryDelivery.reset(params.threadId);
     params = subagentApprovals?.notification(method, params) || params;
     turnCosts.notification('codex', method, params);
     sessionApprovals.notification(method, params);
@@ -2128,6 +2162,8 @@ function wireEngine() {
     send('auth:changed');
   });
   claude.on('notification', (method, params) => {
+    params = withoutMemory(params);
+    if (params?.item?.type === 'contextCompaction') memoryDelivery.reset(params.threadId);
     params = subagentApprovals?.notification(method, params) || params;
     turnCosts.notification('claude', method, params);
     sessionApprovals.notification(method, params);
@@ -2148,6 +2184,8 @@ function wireEngine() {
   // Config failures used to be swallowed by a bare .catch(); surface them instead.
   claude.on('notice', (payload) => send('claude:notice', payload));
   gemini.on('notification', (method, params) => {
+    params = withoutMemory(params);
+    if (params?.item?.type === 'contextCompaction') memoryDelivery.reset(params.threadId);
     params = subagentApprovals?.notification(method, params) || params;
     if (method === 'turn/started' || method === 'turn/completed') {
       turnCosts.notification('gemini', method, params, gemini.thread(params.threadId)?.acpId);
@@ -2470,7 +2508,7 @@ app.whenReady().then(async () => {
     routeRpc: async (method, params) => {
       if (!routeRpc) throw new Error(t('CoCode 还没准备好'));
       if (method === 'thread/start' && !wantsClaude(params) && !wantsGemini(params)) await engine.syncCatalog([]);
-      return routeRpc(method, params);
+      return routeRpc(method, params, true);
     }
   });
   mobileBridge = new MobileBridge({

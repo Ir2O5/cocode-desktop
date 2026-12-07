@@ -12,8 +12,6 @@ const mcpServers = require('../mcp/servers.cjs');
 const runtime = require('./runtime.cjs');
 const { languageDirective } = require('../thinking-language.cjs');
 const { userInstructionBlock } = require('../user-instructions.cjs');
-const { memoryBlock } = require('../memory.cjs');
-const { CODEX_HOME } = require('../paths.cjs');
 const eventLog = require('../event-log.cjs');
 // Pure, DOM-free comparison shared with the renderer (public-text.js).
 const { sameModelId } = require('../../renderer/public-text.js');
@@ -481,18 +479,12 @@ class ClaudeEngine extends EventEmitter {
     // language last. Keeping the two engines in the same order means a persona
     // behaves identically whichever engine a conversation happens to run on.
     const shell = runtime.shellFor(this.deps.app, mode, this.deps.extraWritable());
-    // Cross-session memory sits after the channel rules, as in the codex
-    // catalog (model-profiles.cjs instructionsFor); the Windows note tells the
-    // model which shell its `bash` tool really is.
-    let memory = '';
-    try { memory = memoryBlock(CODEX_HOME); } catch (_) {}
     const prompt = [
       runtime.basePrompt(s),
       require('../prompt-store.cjs').localSystemPrompt(s),
       OUTPUT_CHANNEL_RULES,
       runtime.windowsShellNote(shell),
       this.prompt,
-      memory,
       userInstructionBlock(s.developerInstructions),
       languageDirective(s)
     ].filter(Boolean).join('\n\n');
@@ -1064,10 +1056,10 @@ class ClaudeEngine extends EventEmitter {
       if (project) prompt.unshift({ type: 'text', text: project });
       t.projectContextSent = true;
     }
-    const userItem = params._noUserItem ? null : { type: 'userMessage', id: params.clientUserMessageId || rid('user'), content: params.input || [] };
+    const userItem = params._noUserItem ? null : require('../memory-transport.cjs').publicView({ type: 'userMessage', id: params.clientUserMessageId || rid('user'), content: params.input || [] });
     const st = { entry, turnId, model, items: userItem ? [userItem] : [], open: new Map(), current: null, startedAt: Date.now(), lastEvent: Date.now(), cancelled: false, steer: null, activeEffort: effort, reasoningSince: 0, budget: new ToolBudget() };
     // Context blocks CoCode puts before the user's words are not the conversation's title.
-    const typed = (params.input || []).filter((c) => c.type === 'text').map((c) => String(c.text || '')).join('\n')
+    const typed = (userItem?.content || []).filter((c) => c.type === 'text').map((c) => String(c.text || '')).join('\n')
       .replace(/<(previous_conversation|plugin_context|skill_context)>[\s\S]*?<\/\1>\s*/g, '').trim();
     if (!t.preview && typed) t.preview = typed.slice(0, 200);
     t.updatedAt = now();

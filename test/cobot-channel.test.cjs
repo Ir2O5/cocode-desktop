@@ -67,7 +67,8 @@ test('Bot replies and tasks pin approval, task and persona ahead of compressible
   const instructions = instructionsFor({ name: 'QA', persona: 'PERSONA', guidance: ['BOT RULE'], memoryEntries: ['MEMORY'] }, {
     policy: { mode: 'ask', rules: {} }, task: 'PINNED TASK'
   });
-  for (const [before, after] of [['审批：询问', 'PINNED TASK'], ['PINNED TASK', 'BOT RULE'], ['BOT RULE', 'PERSONA'], ['PERSONA', 'MEMORY']]) {
+  assert.ok(!instructions.includes('MEMORY'));
+  for (const [before, after] of [['审批：询问', 'PINNED TASK'], ['PINNED TASK', 'BOT RULE'], ['BOT RULE', 'PERSONA']]) {
     assert.ok(instructions.indexOf(before) >= 0 && instructions.indexOf(before) < instructions.indexOf(after));
   }
   const config = buildBotConfig({ endpoint: { baseURL: 'http://127.0.0.1/v1', apiKey: 'fake' }, model: 'deepseek-test',
@@ -509,7 +510,8 @@ test('Private consultation uses the recipient model, memory and restricted messa
   assert.equal(privateOptions.model, second.model);
   assert.equal(privateOptions.restrictedTools, true);
   assert.deepEqual(privateOptions.tools.map(({ name }) => name).sort(), ['cobot_private_chat', 'cobot_recall', 'cobot_user_message']);
-  assert.ok(privateOptions.instructions.includes('receiver private memory'));
+  assert.ok(!privateOptions.instructions.includes('receiver private memory'));
+  assert.ok(privateOptions.memoryContext.includes('receiver private memory'));
   assert.equal(bots.activity.privateChat(first.id, chatId).status, 'pending');
   await assert.rejects(call(stranger, 'cobot_private_records', { chatId }), /不在该私聊中/);
   done({ text: 'Verified', files: [] });

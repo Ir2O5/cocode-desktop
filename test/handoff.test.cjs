@@ -204,7 +204,8 @@ test('the main process refuses a non-Claude model on a Claude conversation befor
   const main = read('src/main.cjs');
   assert.ok(/method === 'turn\/start' && params\.model && familyOf\(params\.model\)\.id !== 'claude'/.test(main));
   const guard = main.indexOf("familyOf(params.model).id !== 'claude'");
-  assert.ok(guard > 0 && guard < main.indexOf('return claude.request(method, params);\n    }'), 'checked before forwarding');
+  assert.ok(guard > 0 && guard < main.indexOf('return sendTurn(claude, params);\n    }'), 'checked before forwarding');
+  assert.match(main, /const sendTurn = async \(owner, next\) => \{\s*const result = await owner\.request\(method, next\);/, 'still forwards to the selected engine');
 });
 
 process.stdout.write(`\n${passed} passed, ${failures.length} failed\n\n`);

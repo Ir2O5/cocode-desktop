@@ -49,7 +49,7 @@ test('mount switch hides a layer without deleting the file', () => {
 });
 
 test('CoBot prompt is editable and restorable without changing Agent instructions', () => {
-  const { instructionsFor: cobotInstructionsFor } = require('../src/main/cobot.cjs');
+  const { instructionsFor: cobotInstructionsFor, botMemory } = require('../src/main/cobot.cjs');
   const bot = { name: 'QA Bot', persona: 'BOT PERSONA', memory: 'BOT MEMORY' };
   const bundled = store.cobotPrompt();
   const catalog = promptSignature({});
@@ -63,7 +63,9 @@ test('CoBot prompt is editable and restorable without changing Agent instruction
   assert.equal(store.list(FAMILIES, {}).find((entry) => entry.kind === 'cobot').exists, true);
   assert.equal(store.readPrompt('cobot', FAMILIES, { promptMounts: { system: false } }), 'CUSTOM COBOT\nSECOND LINE');
   const applied = cobotInstructionsFor(bot);
-  for (const marker of ['CUSTOM COBOT\nSECOND LINE', 'BOT PERSONA', 'BOT MEMORY']) assert.ok(applied.includes(marker));
+  for (const marker of ['CUSTOM COBOT\nSECOND LINE', 'BOT PERSONA']) assert.ok(applied.includes(marker));
+  assert.ok(!applied.includes('BOT MEMORY'));
+  assert.match(botMemory(bot), /BOT MEMORY/);
   assert.ok(!applied.includes(bundled));
   assert.equal(store.systemPrompt({}), agent);
   assert.equal(promptSignature({}), catalog);

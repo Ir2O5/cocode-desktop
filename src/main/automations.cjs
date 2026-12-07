@@ -10,7 +10,7 @@ const { loadSettings } = require('./settings.cjs');
 const { QUEUE_DIR } = require('./render-queue.cjs');
 const { BACKGROUND_DIR } = require('./claude-engine/runtime.cjs');
 const contextWindows = require('./context-windows.cjs');
-const { CoBots, DEFAULT_BOT, instructionsFor, canSaveDuringRun, hasConfiguredModel } = require('./cobot.cjs');
+const { CoBots, DEFAULT_BOT, instructionsFor, botInput, canSaveDuringRun, hasConfiguredModel } = require('./cobot.cjs');
 const { globalPolicy } = require('./cobot-policy.cjs');
 const { t: translate } = require('./i18n.cjs');
 
@@ -660,7 +660,7 @@ class Automations extends EventEmitter {
       if (record.status !== 'running') throw new Error(record.error || translate('运行中断'));
       await this.engine.request('turn/start', {
         threadId,
-        input: [{ type: 'text', text: run.prompt, text_elements: [] }],
+        input: botInput(bot, run.prompt),
         model,
         effort: forCodex(run.effort || settings.reasoningEffort) || null,
         summary: 'auto',

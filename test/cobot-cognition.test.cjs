@@ -67,7 +67,9 @@ test('a peer thread can pass the former reply limit and stop silently without an
     assert.equal(opts.botId, i % 2 ? b.id : a.id);
     assert.equal(opts.restrictedTools, true);
     assert.match(opts.instructions, /\[\[NO_REPLY\]\]/);
-    assert.match(opts.instructions, i % 2 ? /PERSONA_B[\s\S]*MEMORY_B/ : /PERSONA_A[\s\S]*MEMORY_A/);
+    assert.match(opts.instructions, i % 2 ? /PERSONA_B/ : /PERSONA_A/);
+    assert.doesNotMatch(opts.instructions, /MEMORY_[AB]/);
+    assert.match(opts.memoryContext, i % 2 ? /MEMORY_B/ : /MEMORY_A/);
     assert.match(opts.referenceContext, /SHARED_ROOM[\s\S]*EARLIER_TALK/);
     assert.doesNotMatch(opts.referenceContext, /HIDDEN_ROOM|OTHER_PEER|USER_PRIVATE/);
     assert.doesNotMatch(await opts.callTool('cobot_recall', {}), /HIDDEN_ROOM|OTHER_PEER|USER_PRIVATE/);

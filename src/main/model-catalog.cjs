@@ -6,7 +6,6 @@ const crypto = require('crypto');
 const { CONFIG_DIR, CODEX_HOME, writeFileAtomic } = require('./paths.cjs');
 const { FAMILIES, MODEL_EFFORT_LEVELS, MODEL_DEFAULT_EFFORTS, familyOf, instructionsFor, catalogFor } = require('./model-profiles.cjs');
 const { catalogRoutes } = require('./gemini-effort.cjs');
-const { memorySignature } = require('./memory.cjs');
 const { resolveThinkingLang, languageDirective } = require('./thinking-language.cjs');
 const { loadSettings } = require('./settings.cjs');
 const promptStore = require('./prompt-store.cjs');
@@ -147,7 +146,7 @@ function resolveCatalogSlug(name, slugs = readCatalogSlugs()) {
 
 /**
  * Hash of every prompt that ends up inside the catalog (the shared instructions,
- * the per-family notes, the user's memory) plus the resolved reasoning language.
+ * the per-family notes) plus the resolved reasoning language.
  * codex only reads the catalog at startup, so the engine compares this against
  * the value stored when the catalog was written.
  */
@@ -165,10 +164,7 @@ function promptSignature(settings, models = null) {
   };
   try {
     walk(root);
-  } catch (_) {
-    // Keep going: memory still participates in the signature, so a memory edit
-    // invalidates the catalog even if the prompts directory is unreadable.
-  }
+  } catch (_) {}
   // User overrides live outside the app bundle. Without them in the hash an
   // edited prompt would keep the old catalog until the next restart.
   try {
@@ -182,11 +178,8 @@ function promptSignature(settings, models = null) {
     hash.update(fs.readFileSync(file));
     hash.update('\0');
   }
-  // Memory is injected into every system prompt, so it must invalidate the cache
-  // too; otherwise a user editing their preferences keeps the stale prompt until
-  // the next app restart.
-  hash.update('\0memory\0');
-  hash.update(memorySignature(CODEX_HOME));
+  // Migrate catalogs that formerly embedded mutable personal notes.
+  hash.update('\0turn-memory-v1\0');
   // The reasoning-language directive is settings-derived, so editing it in code
   // does not change any file hash. Mix in the resolved language instead, which
   // also covers "switched the UI language while thinkingLang is auto".

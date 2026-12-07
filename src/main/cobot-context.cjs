@@ -1,6 +1,7 @@
 'use strict';
 
 const sliceSize = 6000;
+const { rankRows } = require('./memory-search.cjs');
 const managementLine = '管理权限：CoBot';
 const summaryHeading = /^## (?:Objective|Important Details|Work State|Next Move|Relevant Files)[ \t]*$/;
 
@@ -84,4 +85,15 @@ function pageTimeline(rows, cursor, budget = 24000) {
   return { rows: selected.reverse(), nextCursor: index >= 0 ? at(selected[0]) : null };
 }
 
-module.exports = { withoutManagementLine, withoutCompactionSummary, pageTimeline };
+async function recallPage(rows, query, alternatives, cursor, signal) {
+  if (!query?.trim()) return pageTimeline(rows, cursor);
+  // pageTimeline walks backwards: highest relevance, then newest, on the first page.
+  const ranked = rankRows([...rows].reverse(), [query, ...(Array.isArray(alternatives) ? alternatives : [])],
+    (r) => [r.text, r.name, r.conversationName, r.id, r.taskId, r.channel, r.status, r.senderId, r.conversationId].filter(Boolean).join(' '));
+  const exact = ranked.some((x) => x.score >= 1000);
+  const semantic = exact ? [] : await require('./memory-semantic.cjs').semanticRows(rows, query, { signal });
+  const hits = [...new Set([...ranked.map((x) => x.row), ...semantic])];
+  return pageTimeline(hits.reverse(), cursor);
+}
+
+module.exports = { withoutManagementLine, withoutCompactionSummary, pageTimeline, recallPage };

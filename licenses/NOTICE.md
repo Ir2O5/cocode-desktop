@@ -2,6 +2,10 @@
 
 本文件说明第三方作品及其适用范围，**不是 CoCode 原创代码的授权书**。许可原文及版权行以所列文件为准；“调用某项服务”和“重新分发其实现”不是同一件事。以下区分 GitHub 桌面源码候选与正式安装包。补充到源码树的材料不会自动修复已经分发的旧安装包。
 
+## 离线记忆检索词库
+
+`src/main/memory-lexicon.tsv` 是从 Chinese Open WordNet（Francis Bond、Shan Wang）与 Princeton WordNet 3.0 的同义词集筛选并合并的派生数据；不包含用户记忆。版权声明与许可原文分别见 `chinese-wordnet-LICENSE.txt`、`princeton-wordnet-LICENSE.txt`。`scripts/release/prepare-memory-lexicon.py` 记录来源版本、校验值及生成步骤。
+
 ## Codex（内核）
 
 CoCode 基于 Codex 开源项目构建，随应用分发其 `codex` 可执行程序（app-server），用作智能体内核。

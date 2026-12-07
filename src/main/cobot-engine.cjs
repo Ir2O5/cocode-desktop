@@ -628,7 +628,7 @@ class CoBotEngine extends EventEmitter {
       // OpenCode's native read tool handles their MIME type and image sizing.
       const resumed = sessionId === options.sessionId;
       const prompt = [!resumed && options.recoveryContext, (!resumed || !options.sharedContextUnchanged) && options.sharedContext,
-        options.referenceContext,
+        options.referenceContext, options.memoryContext,
         // Per turn, not in the cached system prefix: dates like "tomorrow" need the local clock.
         system && `（应用附注）当前本地时间：${formatLocal(Date.now() / 1000)}，时区 ${Intl.DateTimeFormat().resolvedOptions().timeZone}。`,
         options.text,

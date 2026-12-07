@@ -1017,7 +1017,7 @@ class GeminiEngine extends EventEmitter {
       });
       t.pendingContext = null;
     }
-    const userItem = params._noUserItem ? null : { type: 'userMessage', id: params.clientUserMessageId || rid('user'), content: params.input || [] };
+    const userItem = params._noUserItem ? null : require('../memory-transport.cjs').publicView({ type: 'userMessage', id: params.clientUserMessageId || rid('user'), content: params.input || [] });
     const st = {
       entry, threadId: t.id, turnId, model, effort, mode, items: userItem ? [userItem] : [], open: new Map(), started: new Set(), current: null,
       startedAt: Date.now(), lastEvent: Date.now(), cancelled: false, usage: null, contextUsed: 0, steer: null,
@@ -1026,7 +1026,7 @@ class GeminiEngine extends EventEmitter {
     };
     this.state.set(t.id, st);
     this._armWatchdog(t.id, st);
-    const typed = (params.input || []).filter((c) => c.type === 'text').map((c) => String(c.text || '')).join('\n').replace(CONTEXT_BLOCK_RE, '').trim();
+    const typed = (userItem?.content || []).filter((c) => c.type === 'text').map((c) => String(c.text || '')).join('\n').replace(CONTEXT_BLOCK_RE, '').trim();
     if (!t.preview && typed) t.preview = typed.slice(0, 200);
     t.updatedAt = now();
     t.unconfirmedNativeTail = true; // A crash before saving the turn must not expose an unseen tail.

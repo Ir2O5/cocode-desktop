@@ -6,8 +6,10 @@ description: Save a durable preference or fact about the user into their cross-s
 # Memory Writer
 
 Memory lives in one file: `$CODEX_HOME/MEMORY.md` (`%CODEX_HOME%` on Windows). The
-app reads it before every session and appends it to your instructions, so anything
-written here follows the user into every later conversation.
+app selects notes as reference material for personal conversation turns. They
+never replace system instructions, project rules or the current request.
+Keep project-specific facts in the project's memory library under Settings →
+Personalization rather than this cross-project file or `AGENTS.md`.
 
 ## What is worth remembering
 

@@ -2,6 +2,21 @@
 
 /* English strings for the renderer. Keys are the Chinese source text. */
 window.I18N_EN = {
+  "记忆库": "Memory library",
+  "来源会话：{0}": "Source conversation: {0}",
+  "跨项目记住": "Remember across projects",
+  "仅本项目": "This project only",
+  "记忆是参考资料，不改动项目规则或系统指令。更正或忘记会影响后续回答，不会删除已经发生的聊天。": "Memories are references, not system or project instructions. Edits affect future responses; they do not erase existing chats.",
+  "记忆范围": "Memory scope",
+  "跨项目偏好": "Cross-project preferences",
+  "本机偏好": "Local preferences",
+  "查找记忆": "Find a memory",
+  "忘记这条记忆？": "Forget this memory?",
+  "添加记忆": "Add memory",
+  "更正记忆": "Correct memory",
+  "更正": "Correct",
+  "忘记": "Forget",
+  "没有匹配的记忆": "No matching memories",
   "工具进度：{0}": "Tool progress: {0}",
   "来自 CoCode 对话": "From CoCode chat",
   "来自其他 CoCode 对话": "Messages from other CoCode chats",

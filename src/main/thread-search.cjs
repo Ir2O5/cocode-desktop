@@ -5,6 +5,7 @@ const path = require('path');
 const { CONFIG_DIR, CODEX_HOME } = require('./paths.cjs');
 const { utf8Lines } = require('./utf8-lines.cjs');
 const { parse: parsePeerMessage } = require('../shared/agent-message.js');
+const { strip: stripMemory } = require('./memory-transport.cjs');
 
 /*
  * Search inside conversations, not just their titles.
@@ -25,7 +26,7 @@ const MAX_HITS = 80;
 const cache = new Map();
 
 function clean(text) {
-  const plain = String(text || '').replace(NOTES_RE, '').trim();
+  const plain = stripMemory(String(text || '')).replace(NOTES_RE, '').trim();
   return parsePeerMessage(plain)?.text ?? plain.replace(WORKDIR_RE, '').trim();
 }
 

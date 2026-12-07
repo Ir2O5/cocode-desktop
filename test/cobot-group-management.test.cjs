@@ -44,7 +44,8 @@ test('group rules, membership, human commands, scheduled delivery and approvals 
         assert.equal(opts.policy.mode, 'ask');
         assert.match(opts.instructions, /只用中文交付/);
         assert.match(opts.instructions, /先核验来源/);
-        assert.match(opts.instructions, /Private memo/);
+        assert.doesNotMatch(opts.instructions, /Private memo/);
+        assert.match(opts.memoryContext, /Private memo/);
         assert.match(opts.instructions, /不得向群公开/);
         assert.ok(!opts.tools.some((x) => x.name === 'cobot_private_records'));
         assert.deepEqual(JSON.parse(await opts.callTool('cobot_tasks', {})).map(({ id, scope }) => [id, scope]), [[internal.id, 'private']]);
@@ -71,7 +72,8 @@ test('group rules, membership, human commands, scheduled delivery and approvals 
   assert.equal(options.interactive, false);
   assert.match(options.instructions, /只用中文交付/);
   assert.match(options.instructions, /先核验来源/);
-  assert.match(options.instructions, /Private memo/);
+  assert.doesNotMatch(options.instructions, /Private memo/);
+  assert.match(options.memoryContext, /Private memo/);
   assert.match(options.instructions, /不要泄露个人记忆/);
   assert.equal(bots.group(room.id).messages.filter((m) => m.taskRunId).length, 1);
   assert.equal(bots.group(other.id).messages.length, 0);

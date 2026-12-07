@@ -2,8 +2,6 @@
 
 const fs = require('fs');
 const path = require('path');
-const { CODEX_HOME } = require('./paths.cjs');
-const { memoryBlock } = require('./memory.cjs');
 const { languageDirective } = require('./thinking-language.cjs');
 const { userInstructionBlock } = require('./user-instructions.cjs');
 const promptStore = require('./prompt-store.cjs');
@@ -387,16 +385,6 @@ function familyBasePrompt(family, settings) {
 }
 
 /**
- * Full system prompt for `modelId`: the shared instructions, its family notes,
- * the user's cross-project memory, and the reasoning-language directive.
- *
- * Memory goes after the family notes on purpose — it is the most specific layer,
- * and the notes above it describe how to drive the tools, which must not be
- * diluted. The language directive goes last of all: it has to survive a long
- * English prompt and any Chinese or English text in the memory, and the final
- * paragraph is what the model is still holding when it starts to think.
- */
-/**
  * The codex channel's shell notes for Windows (prompts/windows-shell.md). Claude
  * and Gemini carry their own; codex models had none, and a Windows PowerShell
  * 5.1 `Invoke-WebRequest` with no timeout kept a DeepSeek turn waiting for
@@ -425,13 +413,9 @@ function instructionsFor(base, modelId, settings, platform) {
   if (base && !body.includes('cocode-msg send')) {
     body = `${body.trimEnd()}\n\n## Other conversations\n\n- ${AGENT_MESSAGES_NOTE}\n`;
   }
-  const mem = memoryBlock(CODEX_HOME);
-  const withMemory = mem ? `${body.trimEnd()}\n\n${mem}\n` : body;
-  // The user's own standing instructions go after memory and before the language
-  // directive: they are the most specific statement of who the model is to this
-  // person, and the final paragraph must stay the reasoning language.
+  // Memory travels with the turn, never in this cached system prompt.
   const custom = userInstructionBlock(settings && settings.developerInstructions);
-  const withCustom = custom ? `${withMemory.trimEnd()}\n\n${custom}\n` : withMemory;
+  const withCustom = custom ? `${body.trimEnd()}\n\n${custom}\n` : body;
   const directive = languageDirective(settings || {}, { reasoning: family.reasoningLanguage !== false });
   return directive ? `${withCustom.trimEnd()}\n\n${directive}\n` : withCustom;
 }

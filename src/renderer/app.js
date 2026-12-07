@@ -6176,6 +6176,7 @@
     findAnnotation,
     setAnnotationImage,
     activeThreadId: () => S.activeThreadId,
+    memoryProject: () => projectForCwd(S.views.get(S.activeThreadId)?.cwd)?.id || null,
     restartForUpdate,
     applyTheme: (settings) => {
       adoptSettings(settings);

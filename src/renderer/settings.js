@@ -2110,6 +2110,52 @@
 
   // ---- Personalization -----------------------------------------------------
 
+  async function memoryLibrary(root) {
+    const box = section(tr('记忆库'), tr('记忆是参考资料，不改动项目规则或系统指令。更正或忘记会影响后续回答，不会删除已经发生的聊天。'));
+    root.appendChild(box);
+    const scope = h('select.text-input', { 'aria-label': tr('记忆范围') });
+    scope.append(h('option', { value: 'global', text: tr('跨项目偏好') }), h('option', { value: 'global-local', text: tr('本机偏好') }));
+    for (const p of await api.projects.list()) scope.appendChild(h('option', { value: p.id, text: p.name }));
+    const rows = h('div'), search = h('input.text-input', { type: 'search', placeholder: tr('查找记忆') });
+    let currentList, seq = 0;
+    const refresh = async () => {
+      const run = ++seq;
+      currentList = null;
+      rows.replaceChildren();
+      try {
+        const list = await api.memory.list(scope.value);
+        if (run === seq) { currentList = list; paint(); }
+      } catch (e) { toast(e.message, { kind: 'warn' }); }
+    };
+    const edit = async (index, forget = false) => {
+      if (!currentList) return;
+      const target = scope.value, revision = currentList.revision, prior = currentList.notes[index]?.text || '';
+      if (forget && !await dialog({ title: tr('忘记这条记忆？'), body: prior, danger: true })) return;
+      const text = forget ? null : await dialog({ title: index === null ? tr('添加记忆') : tr('更正记忆'), input: { value: prior } });
+      if (!forget && !text?.trim()) return;
+      try {
+        await api.memory.change(target, { revision, index, text });
+        document.dispatchEvent(new Event('memory-library-changed'));
+      } catch (e) { toast(e.message, { kind: 'warn' }); }
+      await refresh();
+    };
+    const paint = () => {
+      rows.replaceChildren();
+      const query = search.value.trim().toLowerCase();
+      for (const [i, n] of [...(currentList?.notes || []).entries()].reverse()) {
+        if (!n.text.toLowerCase().includes(query)) continue;
+        rows.appendChild(settingRow(n.text, [n.date, n.threadId && tr('来源会话：{0}', [n.threadId])].filter(Boolean).join(' · '), h('div.row', null,
+          h('button.btn.small', { text: tr('更正'), onclick: () => edit(i) }),
+          h('button.btn.small', { text: tr('忘记'), onclick: () => edit(i, true) }))));
+      }
+      if (!rows.childElementCount) rows.appendChild(h('p.settings-desc', { text: tr('没有匹配的记忆') }));
+    };
+    scope.onchange = refresh;
+    search.oninput = paint;
+    box.append(scope, h('div.row', null, search, h('button.btn', { text: tr('添加记忆'), onclick: () => edit(null) })), rows);
+    await refresh();
+  }
+
   async function personalization(root) {
     const settings = await api.getSettings();
     const P = window.Personas;
@@ -2145,6 +2191,7 @@
     })));
     s.appendChild(h('p.settings-desc', { text: tr('以下情况除外：涉及法律与安全风险，或会导致内容失实的要求（编造数据、伪造引用、忽略报错）。') }));
     root.appendChild(s);
+    await memoryLibrary(root);
   }
 
   // ---- Appearance & plugins ------------------------------------------------

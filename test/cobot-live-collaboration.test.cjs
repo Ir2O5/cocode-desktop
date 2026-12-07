@@ -9,7 +9,7 @@ const path = require('node:path');
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cobot-live-'));
 process.env.CODEX_AGENT_HOME = home;
-const { CoBots, instructionsFor } = require('../src/main/cobot.cjs');
+const { CoBots, instructionsFor, botMemory } = require('../src/main/cobot.cjs');
 const { effectivePolicy } = require('../src/main/cobot-policy.cjs');
 test.after(() => fs.rmSync(home, { recursive: true, force: true }));
 
@@ -109,7 +109,7 @@ test('the coordinator stays hidden, can be switched to a model on the current li
   assert.ok(bots.list().every((bot) => !String(bot.id).startsWith('manager-')));
 });
 
-test('persona, shared memory and grants stay in group and peer instructions; private memory does not', async () => {
+test('persona and grants stay in instructions; only shareable notes enter group and peer memory context', async () => {
   const starts = [];
   const { bots } = fixture(async (options) => {
     starts.push(options);
@@ -126,7 +126,8 @@ test('persona, shared memory and grants stay in group and peer instructions; pri
   await settle();
   const groupStart = starts.find((item) => item.botId === admin.id);
   assert.ok(groupStart.instructions.includes('冷静的调度员'));
-  assert.ok(groupStart.instructions.includes('记得仓库在桌面'));
+  assert.ok(!groupStart.instructions.includes('记得仓库在桌面'));
+  assert.ok(groupStart.memoryContext.includes('记得仓库在桌面') && !groupStart.memoryContext.includes('体检结果'));
   assert.ok(groupStart.instructions.includes('先核对范围'));
   assert.ok(!groupStart.instructions.includes('体检结果'));
   assert.ok(groupStart.instructions.includes('CoBot 管理权限'));
@@ -137,13 +138,15 @@ test('persona, shared memory and grants stay in group and peer instructions; pri
   const peerStart = starts.find((item) => item.botId === admin.id);
   assert.ok(peerStart);
   assert.ok(peerStart.instructions.includes('冷静的调度员'));
-  assert.ok(peerStart.instructions.includes('记得仓库在桌面'));
+  assert.ok(!peerStart.instructions.includes('记得仓库在桌面'));
+  assert.ok(peerStart.memoryContext.includes('记得仓库在桌面') && !peerStart.memoryContext.includes('体检结果'));
   assert.ok(peerStart.instructions.includes('先核对范围'));
   assert.ok(!peerStart.instructions.includes('体检结果'));
   assert.ok(peerStart.instructions.includes('CoBot 管理权限'));
   assert.equal(bots.get(admin.id).managementGranted, true);
   const same = instructionsFor(admin, { policy: effectivePolicy(admin) });
-  assert.ok(same.includes('冷静的调度员') && same.includes('记得仓库在桌面'));
+  assert.ok(same.includes('冷静的调度员') && !same.includes('记得仓库在桌面'));
+  assert.ok(botMemory(admin).includes('体检结果'));
 });
 
 test('cobot_group_post mentions wake the colleague to speak, without granting tools', async () => {

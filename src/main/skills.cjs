@@ -109,7 +109,7 @@ const BUNDLED_SKILL_EN = {
     defaultPrompt: 'Decompile this .pyc file and analyze its logic'
   },
   'memory-writer': {
-    shortDescription: 'Teaches the model what is worth keeping and how to write it into MEMORY.md. The memory itself is built in — the file is injected into every session — this skill supplies the judgement about when to write and how to avoid a bad entry.',
+    shortDescription: 'Save durable, confirmed personal preferences for later turns. Memories are reference material, not system or project instructions.',
     defaultPrompt: 'Remember that I always want answers in Chinese with English code comments'
   }
 };

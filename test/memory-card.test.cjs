@@ -45,23 +45,23 @@ process.stdout.write('\nmemory card: render state\n');
 
 test('a dismissed card is never appended', () => {
   const fn = body('appendMemoryCard');
-  assert.ok(/memoryStatus\.get\(suggest\)/.test(fn), 'reads the cached decision');
+  assert.ok(/memoryStatus\.get\(cardKey\(suggest, project\)\)/.test(fn), 'reads the decision in this project');
   assert.ok(/known === 'dismissed'/.test(fn), 'dismissed branch');
   assert.ok(fn.indexOf("known === 'dismissed'") < fn.indexOf('appendChild'), 'dismissed returns before any child is added');
 });
 
 test('an accepted card is built settled instead of being fixed asynchronously', () => {
   const fn = body('memoryCard');
-  assert.ok(/function memoryCard\(suggest, status\)/.test(fn), 'takes a status');
+  assert.ok(/function memoryCard\(suggest, status, project\)/.test(fn), 'takes a status and scope');
   assert.ok(/status === 'accepted'/.test(fn) && /settleCard\(card, true\)/.test(fn), 'settles at construction');
   assert.ok(!/memory\.check/.test(fn), 'no post-render check that morph can undo');
 });
 
 test('status is cached and in-flight requests are shared', () => {
   const fn = body('memoryStatusOf');
-  assert.ok(/memoryStatus\.has\(suggest\)/.test(fn), 'cache hit');
-  assert.ok(/memoryStatusPending\.get\(suggest\)/.test(fn), 'shared request');
-  assert.ok(/api\.status\(\[suggest\]\)/.test(fn), 'uses the persisted status API');
+  assert.ok(/memoryStatus\.has\(key\)/.test(fn) && fn.includes('cardKey(suggest, project)'), 'scoped cache hit');
+  assert.ok(/memoryStatusPending\.get\(key\)/.test(fn), 'shared request');
+  assert.ok(/api\.status\(\[suggest\], project\)/.test(fn), 'uses the scoped persisted status API');
 });
 
 test('the render path uses the state-aware append', () => {
@@ -73,12 +73,12 @@ process.stdout.write('\nmemory card: user actions\n');
 
 test('“不用” persists the dismissal before hiding the card', () => {
   assert.ok(/api\.dismiss\(text\)/.test(THREAD), 'calls the main process');
-  assert.ok(/memoryStatus\.set\(text, 'dismissed'\)/.test(THREAD), 'updates the render cache');
+  assert.ok(/memoryStatus\.set\(cardKey\(text, [^\n]+, 'dismissed'\)/.test(THREAD), 'updates the scoped render cache');
   assert.ok(!/if \(card\) card\.remove\(\);/.test(THREAD), 'DOM-only removal is gone');
 });
 
 test('“记住” records the accepted state for future renders', () => {
-  assert.ok(/memoryStatus\.set\(text, 'accepted'\)/.test(THREAD), 'updates the render cache');
+  assert.ok(/memoryStatus\.set\(cardKey\(text, project\), 'accepted'\)/.test(THREAD), 'updates the scoped render cache');
   assert.ok(/result === 'failed'/.test(THREAD), 'a failed write keeps the buttons');
 });
 

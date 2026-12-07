@@ -139,9 +139,11 @@ contextBridge.exposeInMainWorld('agent', {
   // Cross-session memory. Only an explicit user action writes here — there is no
   // automatic path, because a wrong memory silently shapes every later session.
   memory: {
-    add: (text) => call('memory:add', text),
+    list: (scope) => call('memory:list', scope),
+    change: (scope, edit) => call('memory:change', scope, edit),
+    add: (text, projectId, threadId) => call('memory:add', text, projectId, threadId),
     check: (list) => call('memory:check', list),
-    status: (list) => call('memory:status', list),
+    status: (list, projectId) => call('memory:status', list, projectId),
     dismiss: (text) => call('memory:dismiss', text)
   },
 

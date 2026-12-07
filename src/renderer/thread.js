@@ -1134,31 +1134,35 @@
    */
   const memoryStatus = new Map(); // suggestion -> 'accepted' | 'dismissed' | 'new'
   const memoryStatusPending = new Map();
+  document.addEventListener('memory-library-changed', () => memoryStatus.clear());
 
-  function memoryStatusOf(suggest) {
-    if (memoryStatus.has(suggest)) return Promise.resolve(memoryStatus.get(suggest));
-    if (memoryStatusPending.has(suggest)) return memoryStatusPending.get(suggest);
+  const cardKey = (suggest, project) => JSON.stringify([project || '', suggest]);
+  function memoryStatusOf(suggest, project) {
+    const key = cardKey(suggest, project);
+    if (memoryStatus.has(key)) return Promise.resolve(memoryStatus.get(key));
+    if (memoryStatusPending.has(key)) return memoryStatusPending.get(key);
     const api = window.agent.memory;
     // `status` is the current API. The fallback keeps an older preload usable,
     // though it cannot know about dismissed cards.
     const ask = typeof api.status === 'function'
-      ? api.status([suggest]).then((list) => (Array.isArray(list) ? list[0] : 'new'))
+      ? api.status([suggest], project).then((list) => (Array.isArray(list) ? list[0] : 'new'))
       : api.check([suggest]).then(([known]) => (known ? 'accepted' : 'new'));
     const pending = Promise.resolve(ask).then((value) => {
       const status = value === 'accepted' || value === 'dismissed' ? value : 'new';
-      memoryStatus.set(suggest, status);
+      memoryStatus.set(key, status);
       return status;
-    }).finally(() => memoryStatusPending.delete(suggest));
-    memoryStatusPending.set(suggest, pending);
+    }).finally(() => memoryStatusPending.delete(key));
+    memoryStatusPending.set(key, pending);
     return pending;
   }
 
-  function memoryCard(suggest, status) {
-    const card = h('div.memory-suggest', { 'data-memory-text': suggest });
+  function memoryCard(suggest, status, project) {
+    const card = h('div.memory-suggest', { 'data-memory-text': suggest, 'data-memory-project': project || '' });
     card.appendChild(h('div.memory-suggest-head', { text: tr('要记住这条吗？') }));
     card.appendChild(h('div.memory-suggest-body', { text: suggest }));
     const actions = h('div.memory-suggest-actions');
-    actions.appendChild(h('button.btn.small.primary', { type: 'button', 'data-memory-add': '', text: tr('记住') }));
+    actions.appendChild(h('button.btn.small.primary', { type: 'button', 'data-memory-add': '', text: project ? tr('跨项目记住') : tr('记住') }));
+    if (project) actions.appendChild(h('button.btn.small', { type: 'button', 'data-memory-add': 'project', text: tr('仅本项目') }));
     actions.appendChild(h('button.btn.small', { type: 'button', 'data-memory-skip': '', text: tr('不用') }));
     card.appendChild(actions);
     if (status === 'accepted') settleCard(card, true);
@@ -1170,24 +1174,25 @@
    * layout unchanged, and a dismissed card is never painted at all.
    */
   function appendMemoryCard(node, suggest) {
-    const known = memoryStatus.get(suggest);
+    const project = window.App?.memoryProject?.();
+    const known = memoryStatus.get(cardKey(suggest, project));
     if (known === 'dismissed') return;
     if (known) {
-      node.appendChild(memoryCard(suggest, known));
+      node.appendChild(memoryCard(suggest, known, project));
       return;
     }
     const slot = h('div.memory-suggest-slot');
     node.appendChild(slot);
-    memoryStatusOf(suggest).then((status) => {
+    memoryStatusOf(suggest, project).then((status) => {
       if (!slot.isConnected) return;
       if (status === 'dismissed') {
         slot.remove();
         return;
       }
-      slot.replaceWith(memoryCard(suggest, status));
+      slot.replaceWith(memoryCard(suggest, status, project));
     }).catch(() => {
       // A failed status read must not hide a genuinely new suggestion.
-      if (slot.isConnected) slot.replaceWith(memoryCard(suggest, 'new'));
+      if (slot.isConnected) slot.replaceWith(memoryCard(suggest, 'new', project));
     });
   }
 
@@ -1199,8 +1204,7 @@
     if (head) head.textContent = alreadyKnown ? tr('这条已经记过了') : tr('已记住，下次会话会带上');
     const skip = card.querySelector('[data-memory-skip]');
     if (skip) skip.remove();
-    const add = card.querySelector('[data-memory-add]');
-    if (add) add.remove();
+    card.querySelectorAll('[data-memory-add]').forEach((add) => add.remove());
   }
 
   /** codex wraps provider errors as "unexpected status 402 Payment Required: <message>, url: <url>". */
@@ -2697,21 +2701,24 @@
       const card = memoryAdd.closest('.memory-suggest');
       const text = card && card.getAttribute('data-memory-text');
       if (!card || !text) return;
-      memoryAdd.disabled = true;
+      const project = card.getAttribute('data-memory-project');
+      const adds = card.querySelectorAll('[data-memory-add]');
+      adds.forEach((btn) => { btn.disabled = true; });
       const skip = card.querySelector('[data-memory-skip]');
       if (skip) skip.disabled = true;
-      window.agent.memory.add(text).then((result) => {
+      window.agent.memory.add(text, memoryAdd.dataset.memoryAdd === 'project' ? project : null, window.App?.activeThreadId?.()).then((result) => {
         // 'failed' keeps the buttons so the user can retry. Legacy handlers
         // returned a boolean, where false meant "already there" (or failure).
         if (result === 'failed' || result === 'empty') {
-          memoryAdd.disabled = false;
+          adds.forEach((btn) => { btn.disabled = false; });
           if (skip) skip.disabled = false;
           return;
         }
-        memoryStatus.set(text, 'accepted');
+        memoryStatus.clear();
+        memoryStatus.set(cardKey(text, project), 'accepted');
         settleCard(card, result === 'present' || result === false);
       }).catch(() => {
-        memoryAdd.disabled = false;
+        adds.forEach((btn) => { btn.disabled = false; });
         if (skip) skip.disabled = false;
       });
       return;
@@ -2734,7 +2741,8 @@
           memorySkip.disabled = false;
           return;
         }
-        memoryStatus.set(text, 'dismissed');
+        memoryStatus.clear();
+        memoryStatus.set(cardKey(text, card.getAttribute('data-memory-project')), 'dismissed');
         document.querySelectorAll('.memory-suggest').forEach((el) => {
           if (el.getAttribute('data-memory-text') === text) el.remove();
         });
