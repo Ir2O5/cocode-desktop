@@ -1,0 +1,128 @@
+.cobot-row-face {
+  position: relative; display: inline-flex; flex: 0 0 34px; width: 34px; height: 34px; align-items: center;
+}
+.cobot-mention-menu {
+  position: absolute; z-index: 12; box-sizing: border-box; width: min(252px, 100%); max-height: min(200px, 38vh);
+  overflow: auto; padding: 4px; border: 1px solid var(--border); background: var(--bg-elev);
+  color: var(--text); border-radius: 10px; box-shadow: var(--shadow); text-align: start;
+}
+.cobot-mention-menu[hidden] { display: none; }
+.cobot-mention-measure {
+  position: absolute; top: 0; left: 0; box-sizing: border-box; visibility: hidden; pointer-events: none;
+  white-space: pre-wrap; overflow-wrap: break-word;
+}
+.cobot-mention-option { display: grid; gap: 2px; padding: 6px 9px; border-radius: 6px; overflow-wrap: anywhere; cursor: pointer; }
+.cobot-mention-option[aria-selected="true"], .cobot-mention-option:hover { background: var(--bg-active); }
+.cobot-mention-menu small { color: var(--text-2); font-size: 11px; }
+.cobot-mention-menu > small:not([hidden]) { display: block; padding: 7px; }
+.cobot-row-face:has(.cobot-group-face), .cobot-group-face { width: 46px; height: 38px; flex: 0 0 46px; }
+.cobot-group-face { display: inline-flex; flex-flow: row wrap; align-content: center; justify-content: center; align-items: center; }
+.cobot-group-cell { display: flex; align-items: center; justify-content: center; flex: 0 0 auto; }
+.cobot-group-face .cobot-face svg { filter: none; }
+.cobot-presence {
+  position: absolute; inset: auto 0 0 auto; width: 9px; height: 9px; border-radius: 50%;
+  background: #209d62; box-shadow: 0 0 0 2px var(--bg);
+  animation: cobot-presence-breathe 2.4s ease-in-out infinite;
+  transition: background-color 200ms ease;
+}
+.cobot-presence.waiting { background: #e4ad32; animation-duration: 1.6s; }
+@keyframes cobot-presence-breathe { 0%, 100% { opacity: .55; } 50% { opacity: 1; } }
+:root[data-motion="reduced"] .cobot-presence { animation: none; }
+@media (prefers-reduced-motion: reduce) { .cobot-presence { animation: none; } }
+.cobot-unread {
+  display: inline-grid; place-items: center; flex: none; min-width: 18px; height: 18px; padding: 0 5px;
+  border-radius: 12px; background: #c73746; color: white; font-size: 10px; font-weight: 700;
+  font-variant-numeric: tabular-nums; line-height: 1;
+}
+#btn-automations .cobot-unread { margin-inline-start: auto; }
+.cobot-row-text { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.cobot-row-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.cobot-row-line .cobot-bot-name { flex: 0 1 auto; }
+.cobot-row-time { margin-inline-start: auto; flex: none; color: var(--text-3); font-size: 11px; font-variant-numeric: tabular-nums; }
+.cobot-row-preview {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--text-2); font-size: 12px; line-height: 1.35;
+}
+.cobot-row-preview:empty { display: none; }
+.cobot-row-preview[data-tone="working"] { color: #209d62; }
+.cobot-row-preview[data-tone="waiting"] { color: var(--warn-text); }
+.cobot-row-preview[data-tone="done"] { color: var(--text-2); }
+.cobot-row-preview[data-tone="failed"] { color: var(--red); }
+.cobot-bot-row[aria-pressed="true"] .cobot-row-preview:not([data-tone="working"], [data-tone="waiting"], [data-tone="done"], [data-tone="failed"]) { color: var(--text-2); }
+.cobot-unread[hidden], .cobot-presence[hidden], .cobot-pinned[hidden], .cobot-muted[hidden], .cobot-bot-row[hidden] { display: none; }
+.cobot-pinned, .cobot-muted { display: inline-flex; flex: none; color: var(--text-3); }
+.cobot-pinned svg, .cobot-muted svg { width: 12px; height: 12px; }
+.cobot-muted { position: relative; }
+.cobot-muted::after {
+  content: ''; position: absolute; inset: 50% -1px auto; height: 1.5px; background: currentColor; transform: rotate(-45deg);
+}
+.cobot-filter { flex: none; display: grid; gap: 6px; padding: 4px 10px 6px; }
+.cobot-filter[hidden], .cobot-filter-empty[hidden] { display: none; }
+.cobot-filter .text-input { height: 30px; font-size: 12px; }
+.cobot-filter-empty { margin: 0; color: var(--text-2); font-size: 12px; }
+.cobot-bot-row.drop-before { box-shadow: inset 0 2px currentColor; }
+.cobot-bot-row.drop-after { box-shadow: inset 0 -2px currentColor; }
+.cobot-bubble-text.md { white-space: normal; line-height: 1.48; }
+.cobot-bubble-text .code-block { max-width: 100%; }
+.cobot-chat-row { min-width: 0; }
+.cobot-find { align-self: stretch; }
+.cobot-find-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.cobot-find-controls[hidden], .cobot-find button[hidden] { display: none; }
+.cobot-find-controls .text-input { flex: 1 1 160px; min-width: 0; }
+.cobot-find-controls small { color: var(--text-2); white-space: nowrap; }
+.cobot-find-current .cobot-chat-message { outline: 2px solid var(--cobot-accent); outline-offset: -2px; }
+.cobot-bubble-text .md-table-wrap, .cobot-bubble-text pre { max-width: 100%; overflow-x: auto; }
+/* Inline code takes a deeper shade of the Bot's own colour; black-and-white Bots use dark grey. */
+.cobot-chat-row[data-role="assistant"] .cobot-bubble-text code:not(pre code) {
+  padding: 1px 6px; border-radius: 6px; color: #fff;
+  background: color-mix(in srgb, var(--cobot-bubble-color, var(--cobot-accent)) 62%, #000);
+}
+.cobot-chat-row.cobot-neutral[data-role="assistant"] .cobot-bubble-text code:not(pre code) { background: #2b2d33; }
+.cobot-message-time { display: block; color: var(--text-2); font-size: 10px; margin-top: 3px; text-align: end; }
+.cobot-timeline-event .cobot-message-time { display: inline; margin-inline-start: 6px; }
+.cobot-message-enter {
+  animation: cobot-bubble-arrive 340ms cubic-bezier(.2,.78,.28,1) var(--cobot-arrival-delay, 0ms) backwards;
+  --cobot-arrive-x: -9px; transform-origin: bottom left;
+}
+.cobot-message-enter[data-role="user"] { --cobot-arrive-x: 9px; transform-origin: bottom right; }
+@keyframes cobot-bubble-arrive {
+  0% { opacity: 0; transform: translate(var(--cobot-arrive-x), 14px) scale(.92); }
+  75% { opacity: 1; transform: translateY(-1px) scale(1.012); }
+  100% { transform: none; }
+}
+.cobot-progress { display: grid; justify-items: start; gap: 8px; min-width: 0; }
+.cobot-status-bubble {
+  max-width: min(320px, 100%); padding: 6px 10px; border-radius: 14px 14px 14px 4px;
+  background: var(--bg-subtle, var(--fill-3, #eee)); color: var(--text-1); font-size: 12px; line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.cobot-status-bubble[hidden] { display: none; }
+.cobot-progress .cobot-activity { min-width: 0; max-width: 100%; color: var(--text-2); font-size: 11px; }
+.cobot-activity span {
+  display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  animation: cobot-activity-change 210ms ease-out;
+}
+@keyframes cobot-activity-change {
+  from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; }
+}
+:root[data-motion="reduced"] :is(.cobot-message-enter, .cobot-activity span) { animation: none; }
+@media (prefers-reduced-motion: reduce) {
+  .cobot-message-enter, .cobot-activity span { animation: none; }
+}
+.cobot-steps { list-style: none; margin: 0; padding: 0; display: grid; gap: 3px; min-width: 0; max-width: 100%; color: var(--text-2); font-size: 11px; }
+.cobot-steps[hidden] { display: none; }
+.cobot-steps li { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.cobot-steps li > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cobot-step-mark { flex: none; box-sizing: border-box; width: 10px; height: 10px; border: 1.5px solid currentColor; border-radius: 50%; opacity: .55; }
+.cobot-steps li[data-status="completed"] .cobot-step-mark { background: currentColor; }
+.cobot-steps li[data-status="failed"] .cobot-step-mark { border-color: var(--red); background: var(--red); opacity: 1; }
+.cobot-steps li[data-status="running"] .cobot-step-mark {
+  border-color: var(--cobot-accent) var(--cobot-accent) transparent; opacity: 1; animation: cobot-step-spin .9s linear infinite;
+}
+@keyframes cobot-step-spin { to { transform: rotate(360deg); } }
+.cobot-steps-record { margin-block-start: 6px; font-size: 11px; }
+.cobot-steps-record summary { cursor: pointer; user-select: none; opacity: .8; }
+.cobot-steps-record .cobot-steps { margin-block-start: 4px; color: inherit; opacity: .85; }
+.cobot-task-activity { color: var(--text-2); font-size: 11px; }
+:root[data-motion="reduced"] .cobot-step-mark { animation: none; }
+@media (prefers-reduced-motion: reduce) { .cobot-step-mark { animation: none; } }

@@ -1,0 +1,4 @@
+interface:
+  display_name: "教师考务助手"
+  short_description: "试卷标准排版、密封线、批量奖状证书与学情成绩分析"
+  default_prompt: "帮我把这份试题排版成带密封线和总分统计表的期末试卷"

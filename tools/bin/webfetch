@@ -1,0 +1,5 @@
+#!/bin/sh
+# CoCode web page reader; runs on the Electron binary bundled with the app.
+DIR="$(cd "$(dirname "$0")/.." && pwd)"
+if [ -z "$CODEXAGENT_ELECTRON" ]; then echo "webfetch: 请在 CoCode 中使用此命令" >&2; exit 1; fi
+ELECTRON_RUN_AS_NODE=1 exec "$CODEXAGENT_ELECTRON" "$DIR/lib/webfetch.cjs" "$@"

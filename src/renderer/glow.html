@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en" data-style="rainbow">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; img-src data:">
+<title>CoCode</title>
+<style>
+  /* The light around the screen while the agent works (screen-indicator.cjs).
+     Nothing here takes input: the window is click-through. The main process
+     fades it in and out through the `on` class and picks the look through
+     data-style (rainbow | orange). */
+  html, body { margin: 0; width: 100%; height: 100%; background: transparent; overflow: hidden; }
+  /* The light eases in over a little more than a second, together with the
+     first breath, and lets go within the 700ms the main process waits before
+     hiding the window (GLOW_FADE_MS). */
+  #glow { position: fixed; inset: 0; pointer-events: none; opacity: 0; transition: opacity 700ms cubic-bezier(.45, 0, .55, 1); }
+  html.on #glow { opacity: 1; transition: opacity 1200ms cubic-bezier(.33, 0, .25, 1); }
+  #orange, #rainbow { position: absolute; inset: 0; display: none; }
+  html[data-style="orange"] #orange { display: block; }
+  html[data-style="rainbow"] #rainbow { display: block; }
+
+  /* Only the four edges are drawn. Each is a --fade wide strip with its own
+     small layer; the middle of the screen has no content at all, so the
+     compositor never touches it. The previous rainbow turned a 120vmax square
+     conic gradient behind a full-screen mask: on a Retina display that was a
+     layer several thousand pixels across, re-composited 30 times a second.
+     Corners get both strips, which reads as the slightly brighter corner of a
+     real glow. */
+  .edge { position: absolute; overflow: hidden; }
+  .top, .bottom { left: 0; right: 0; height: var(--fade, 44px); }
+  .left, .right { top: 0; bottom: 0; width: var(--fade, 44px); }
+  .top { top: 0; } .bottom { bottom: 0; } .left { left: 0; } .right { right: 0; }
+  /* The macOS menu-bar strip is a second window (screen-indicator.cjs). It
+     draws the same top edge above the menu bar; the main window suppresses its
+     own top so the two do not double up. */
+  html[data-suppress-top] .top { display: none; }
+  /* The strip carries the top edge across the menu bar, and the first
+     menu-height of the left and right edges so the top corners are not cut.
+     The menu height is measured per display by screen-indicator.cjs. */
+  html[data-topbar] .bottom { display: none; }
+  html[data-topbar] .left, html[data-topbar] .right {
+    bottom: auto; height: 100%;
+    clip-path: inset(0 0 calc(100% - var(--menu, 34px)) 0);
+  }
+  html[data-topbar] #notice { display: none; }
+  /* Brightest 2px at the edge, then a soft falloff inward. */
+  .top    { -webkit-mask-image: linear-gradient(to bottom, #000 2px, rgba(0,0,0,.62) 6px, rgba(0,0,0,.22) 40%, transparent); }
+  .bottom { -webkit-mask-image: linear-gradient(to top,    #000 2px, rgba(0,0,0,.62) 6px, rgba(0,0,0,.22) 40%, transparent); }
+  .left   { -webkit-mask-image: linear-gradient(to right,  #000 2px, rgba(0,0,0,.62) 6px, rgba(0,0,0,.22) 40%, transparent); }
+  .right  { -webkit-mask-image: linear-gradient(to left,   #000 2px, rgba(0,0,0,.62) 6px, rgba(0,0,0,.22) 40%, transparent); }
+
+  /* ---- motion (glow.js with ../shared/glow-motion.js) ---------------------
+     Both looks breathe: the band gathers towards the screen edge and dims,
+     then opens again, drawing in faster than it lets go. Scaling from each
+     strip's outer edge (the origins below) keeps it glued to the border, so it
+     reads as a breath, not a zoom. Only opacity and transform change, at most
+     about 30 times a second. The values below are the still band, shown
+     before the first frame and with reduced motion. */
+  #glow .edge { will-change: opacity, transform; }
+  #glow .top { transform-origin: top center; }
+  #glow .bottom { transform-origin: bottom center; }
+  #glow .left { transform-origin: left center; }
+  #glow .right { transform-origin: right center; }
+
+  /* ---- orange: a warm band ---------------------------------------------- */
+  #orange .edge { background: rgb(255, 128, 28); opacity: 0.85; }
+
+  /* ---- rainbow: colours flowing clockwise around the edge. Each strip holds
+     a band twice its length that slides by half, so the loop is seamless. -- */
+  #rainbow .edge { opacity: 0.92; }
+  #rainbow i { position: absolute; will-change: transform; }
+  #rainbow .top i, #rainbow .bottom i {
+    top: 0; bottom: 0; left: 0; width: 200%;
+    background: repeating-linear-gradient(to right, #bc82f3, #f5b9ea, #ff6778, #ffba71, #f5b9ea, #8d9fff, #4fc3f7, #aa6eee, #bc82f3 50%);
+  }
+  #rainbow .left i, #rainbow .right i {
+    left: 0; right: 0; top: 0; height: 200%;
+    background: repeating-linear-gradient(to bottom, #bc82f3, #f5b9ea, #ff6778, #ffba71, #f5b9ea, #8d9fff, #4fc3f7, #aa6eee, #bc82f3 50%);
+  }
+  /* The menu strip is only as tall as the menu bar. Give its side strips the
+     full display height so the colour and the scroll speed line up with the
+     main window's strips at the seam below the menu bar. */
+  html[data-topbar] #rainbow .left i, html[data-topbar] #rainbow .right i {
+    height: calc(var(--screen-h, 100%) * 2);
+  }
+
+  /* Let the compositor drop the long gradient layers while nothing is showing. */
+  html:not(.on) #glow .edge, html:not(.on) #rainbow i { will-change: auto; }
+  /* Another application owns the screen: step aside completely, not just fade. */
+  html.calm #glow { opacity: 0; transition: opacity 120ms linear; }
+
+  /* ---- the heads-up before the glow (main display only): who is about to
+     work, and how to stop the glow. It never takes input and fades away. ---- */
+  #notice {
+    position: fixed; top: 44px; left: 50%; max-width: min(520px, 90vw);
+    transform: translate(-50%, -8px); opacity: 0; pointer-events: none;
+    transition: opacity 260ms ease, transform 260ms ease;
+    display: flex; flex-direction: column; align-items: center; gap: 3px;
+    padding: 12px 22px; border-radius: 16px; text-align: center;
+    /* Solid, not translucent. backdrop-filter over a transparent desktop window
+       is unreliable (on macOS 26 it painted as a black slab), and a plain light
+       card no longer reads as a black bar lying across the top of the screen. */
+    background: rgba(250, 250, 252, 0.96); color: #1d1d1f;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.18), 0 0 0 1px rgba(0, 0, 0, 0.08);
+    font: 600 13.5px/1.35 -apple-system, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+  }
+  #notice #ns { font-weight: 400; font-size: 12px; color: rgba(29, 29, 31, 0.62); }
+  html.notice #notice { opacity: 1; transform: translate(-50%, 0); animation: notice-life 5s linear forwards; }
+  html.confirm #notice { background: rgba(235, 248, 240, 0.97); }
+  @media (prefers-color-scheme: dark) {
+    #notice { background: rgba(38, 38, 42, 0.96); color: #f5f5f7; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.40), 0 0 0 1px rgba(255, 255, 255, 0.10); }
+    #notice #ns { color: rgba(245, 245, 247, 0.66); }
+    html.confirm #notice { background: rgba(34, 66, 46, 0.96); }
+  }
+  /* However the main process behaves, the notice is gone after five seconds:
+     the page ends it itself. */
+  @keyframes notice-life { 0%, 94% { opacity: 1; } 100% { opacity: 0; } }
+
+  /* Reduced motion: glow.js leaves the band still (the values above). */
+  @media (prefers-reduced-motion: reduce) {
+    #notice { transition: opacity 120ms linear; transform: translate(-50%, 0); }
+  }
+</style>
+</head>
+<body>
+<div id="notice"><span id="nt"></span><span id="ns"></span></div>
+<div id="glow">
+  <div id="orange"><b class="edge top"></b><b class="edge right"></b><b class="edge bottom"></b><b class="edge left"></b></div>
+  <div id="rainbow"><b class="edge top"><i></i></b><b class="edge right"><i></i></b><b class="edge bottom"><i></i></b><b class="edge left"><i></i></b></div>
+</div>
+<script src="../shared/glow-motion.js"></script>
+<script src="glow.js"></script>
+</body>
+</html>

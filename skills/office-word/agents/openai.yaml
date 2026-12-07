@@ -1,0 +1,4 @@
+interface:
+  display_name: "Word 文档"
+  short_description: "撰写报告、论文、通知，自动排版并可转 PDF"
+  default_prompt: "帮我写一份 1500 字左右的课程实验报告，生成 Word 文档"

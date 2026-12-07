@@ -1,0 +1,5 @@
+#!/bin/sh
+# Talk to the other CoCode conversations (tools/lib/agent-msg.cjs).
+DIR="$(cd "$(dirname "$0")/.." && pwd)"
+if [ -z "$CODEXAGENT_ELECTRON" ]; then echo "cocode-msg: run this inside CoCode" >&2; exit 1; fi
+ELECTRON_RUN_AS_NODE=1 exec "$CODEXAGENT_ELECTRON" "$DIR/lib/agent-msg.cjs" "$@"

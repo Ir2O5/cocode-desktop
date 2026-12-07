@@ -1,0 +1,212 @@
+'use strict';
+const { t } = require('./i18n.cjs');
+
+const fs = require('fs');
+const path = require('path');
+const { pathToFileURL } = require('url');
+const { CONFIG_DIR, ensureDir, writeFileAtomic } = require('./paths.cjs');
+const { officeKind, previewOffice } = require('./office-preview.cjs');
+const { PREVIEW_LIMIT } = require('./mobile-files.cjs');
+
+/*
+ * "Outputs" of a conversation: files the agent created or changed in the
+ * workspace. Found by scanning for files modified during a turn (this also
+ * catches documents written by the `office` tools, which codex does not report
+ * as file changes), remembered per thread, and previewed in the side panel.
+ */
+
+const STORE_DIR = path.join(CONFIG_DIR, 'outputs');
+const SKIP_DIRS = new Set(['node_modules', '.git', '.svn', '.hg', '__pycache__', '.venv', 'venv', 'dist', 'build', '.next', 'target', '.codex']);
+const MAX_ENTRIES = 20000;
+const MAX_DEPTH = 6;
+const MAX_RESULTS = 200;
+
+/**
+ * Files under `root` that belong to this turn (newest first).
+ *
+ * A plain "modified since the turn started" scan also picks up everything the
+ * user edits in the same folder while the agent works, so a file only counts when
+ * it is new (born during the turn) or when the agent reported it explicitly
+ * (`include`: diff paths, fileChange items, paths passed to MCP tools).
+ *
+ * @param {string} root
+ * @param {number} sinceMs
+ * @param {{include?: string[], onlyAgent?: boolean}} [opts]
+ */
+function scan(root, sinceMs, opts = {}) {
+  const include = new Set((opts.include || []).map((p) => path.resolve(p)));
+  const onlyAgent = opts.onlyAgent !== false;
+  // Born-during-the-turn files that another conversation already owns are not
+  // ours, unless this turn reported touching them itself.
+  const foreign = opts.threadId ? claimedByOthers(opts.threadId, sinceMs) : new Set();
+  const results = [];
+  let visited = 0;
+  (function walk(dir, depth) {
+    if (depth > MAX_DEPTH || visited > MAX_ENTRIES) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (_) {
+      return;
+    }
+    for (const e of entries) {
+      if (++visited > MAX_ENTRIES) return;
+      if (e.name.startsWith('.')) continue;
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        if (!SKIP_DIRS.has(e.name)) walk(p, depth + 1);
+      } else if (e.isFile()) {
+        try {
+          const st = fs.statSync(p);
+          if (st.mtimeMs < sinceMs) continue;
+          const listed = include.has(path.resolve(p));
+          const born = st.birthtimeMs >= sinceMs;
+          // Existing files the agent never reported are somebody else's edit.
+          if (onlyAgent && !listed && !born) continue;
+          if (!listed && foreign.has(path.resolve(p))) continue;
+          results.push({ path: p, rel: path.relative(root, p), size: st.size, mtimeMs: st.mtimeMs, created: born });
+        } catch (_) {}
+      }
+    }
+  })(root, 0);
+  return results.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, MAX_RESULTS);
+}
+
+const storeFile = (threadId) => path.join(STORE_DIR, `${String(threadId).replace(/[^\w-]/g, '')}.json`);
+
+function load(threadId) {
+  try {
+    return JSON.parse(fs.readFileSync(storeFile(threadId), 'utf-8'));
+  } catch (_) {
+    return [];
+  }
+}
+
+function save(threadId, list) {
+  ensureDir(STORE_DIR);
+  writeFileAtomic(storeFile(threadId), JSON.stringify(list.slice(0, MAX_RESULTS)));
+}
+
+/**
+ * Paths some other conversation already saved as its own output, modified at
+ * or after `sinceMs`. Two conversations in one folder each saw the other's new
+ * files as "born during my turn"; the saved lists are the only record that
+ * survives the other conversation being closed, so they settle ownership.
+ */
+function claimedByOthers(threadId, sinceMs) {
+  const own = `${String(threadId).replace(/[^\w-]/g, '')}.json`;
+  const out = new Set();
+  let names = [];
+  try { names = fs.readdirSync(STORE_DIR); } catch (_) { return out; }
+  for (const name of names) {
+    if (!name.endsWith('.json') || name === own) continue;
+    let list;
+    try { list = JSON.parse(fs.readFileSync(path.join(STORE_DIR, name), 'utf-8')); } catch (_) { continue; }
+    if (!Array.isArray(list)) continue;
+    for (const o of list) {
+      if (o && typeof o.path === 'string' && Number(o.mtimeMs) >= sinceMs) out.add(path.resolve(o.path));
+    }
+  }
+  return out;
+}
+
+function isInside(p, roots) {
+  const target = path.resolve(p);
+  return roots.some((r) => {
+    const rel = path.relative(path.resolve(r), target);
+    return rel && !rel.startsWith('..') && !path.isAbsolute(rel);
+  });
+}
+
+const TEXT_EXT = new Set(['.txt', '.md', '.markdown', '.csv', '.tsv', '.json', '.jsonc', '.log', '.yaml', '.yml', '.xml', '.html', '.htm', '.svg', '.css', '.js', '.cjs', '.mjs', '.ts', '.tsx', '.jsx', '.py', '.pyw', '.java', '.c', '.cpp', '.cc', '.cxx', '.h', '.hpp', '.go', '.rs', '.rb', '.php', '.sh', '.bash', '.sql', '.ini', '.toml', '.tex']);
+const IMAGE_EXT = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp']);
+const AUDIO_EXT = new Set(['.mp3', '.wav', '.m4a', '.aac', '.flac', '.ogg', '.oga', '.opus']);
+const VIDEO_EXT = new Set(['.mp4', '.m4v', '.mov', '.webm', '.ogv', '.mkv']);
+const TEXT_PREVIEW_BYTES = 256 * 1024;
+
+/** UTF-16 without a BOM, told apart from binary data by where the NUL bytes sit. */
+function utf16WithoutBom(buf) {
+  const n = Math.min(buf.length, 4096);
+  if (n < 8) return '';
+  let even = 0;
+  let odd = 0;
+  for (let i = 0; i < n; i++) if (buf[i] === 0) { if (i % 2) odd++; else even++; }
+  const pairs = n / 2;
+  if (odd > pairs * 0.6 && even < pairs * 0.1) return 'utf-16le';
+  if (even > pairs * 0.6 && odd < pairs * 0.1) return 'utf-16be';
+  return '';
+}
+
+/**
+ * Decode a text file whose encoding we were not told. Files the agent writes are
+ * UTF-8, but a .txt dragged in from Windows is often UTF-16 (Notepad "Unicode")
+ * or GBK ("ANSI"). Reading those as UTF-8 made an empty preview (the NUL byte
+ * looked binary) or a wall of replacement characters, which is why those files
+ * appeared not to open. Returns null for real binary data.
+ */
+function decodeText(buf) {
+  if (!buf.length) return '';
+  let body = buf;
+  let encoding = '';
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    body = buf.subarray(3);
+    encoding = 'utf-8';
+  } else if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    body = buf.subarray(2);
+    encoding = 'utf-16le';
+  } else if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    body = buf.subarray(2);
+    encoding = 'utf-16be';
+  } else {
+    encoding = utf16WithoutBom(buf);
+  }
+  if (encoding) return new TextDecoder(encoding).decode(body);
+  // Any other NUL means this is not a text file.
+  if (buf.includes(0)) return null;
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch (_) {}
+  try { return new TextDecoder('gb18030', { fatal: true }).decode(buf); } catch (_) {}
+  return buf.toString('utf-8');
+}
+
+/**
+ * Preview data for a file inside one of `roots`.
+ * kind: image | audio | video | pdf | markdown | text | html | table | slides | unsupported
+ */
+async function preview(file, roots, officeRuntimeDir) {
+  if (typeof file !== 'string' || !path.isAbsolute(file) || !isInside(file, roots)) throw new Error(t('只能预览工作区、家目录或临时目录中的文件'));
+  const st = await fs.promises.stat(file);
+  if (!st.isFile()) throw new Error(t('不是文件'));
+  const ext = path.extname(file).toLowerCase();
+  const base = { name: path.basename(file), size: st.size };
+  if (st.size > PREVIEW_LIMIT) return { ...base, kind: 'unsupported', tooLarge: true };
+
+  if (IMAGE_EXT.has(ext)) return { ...base, kind: 'image', url: pathToFileURL(file).href };
+  if (AUDIO_EXT.has(ext)) return { ...base, kind: 'audio', url: pathToFileURL(file).href };
+  if (VIDEO_EXT.has(ext)) return { ...base, kind: 'video', url: pathToFileURL(file).href };
+  if (ext === '.pdf') return { ...base, kind: 'pdf', url: pathToFileURL(file).href };
+  if (officeKind(file)) {
+    return { ...base, ...await previewOffice(file, await fs.promises.readFile(file), officeRuntimeDir) };
+  }
+  if (TEXT_EXT.has(ext) || st.size < 64 * 1024) {
+    const handle = await fs.promises.open(file, 'r');
+    let buf;
+    try {
+      const buffer = Buffer.allocUnsafe(Math.min(st.size, TEXT_PREVIEW_BYTES));
+      let offset = 0;
+      while (offset < buffer.length) {
+        const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
+        if (!bytesRead) break;
+        offset += bytesRead;
+      }
+      buf = buffer.subarray(0, offset);
+    } finally {
+      await handle.close();
+    }
+    const text = decodeText(buf);
+    if (text === null) return { ...base, kind: 'unsupported' };
+    return { ...base, kind: ext === '.md' || ext === '.markdown' ? 'markdown' : 'text', text, truncated: st.size > buf.length };
+  }
+  return { ...base, kind: 'unsupported' };
+}
+
+module.exports = { scan, load, save, preview, isInside, claimedByOthers, decodeText };

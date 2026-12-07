@@ -1,0 +1,4 @@
+interface:
+  display_name: "PDF 处理"
+  short_description: "提取文字、总结要点、合并拆分、图片转 PDF"
+  default_prompt: "帮我读一下这个文件夹里的 PDF，总结出 5 条核心要点，并注明页码"

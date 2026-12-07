@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' file: data: https:; media-src 'self' file:; frame-src file: cocode-plugin: cocode-voice:; connect-src 'self' file:; object-src 'none'; base-uri 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CoCode</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="file-preview.css">
+  <link rel="stylesheet" href="cobot.css">
+  <link rel="stylesheet" href="cobot-chat.css">
+  <link rel="stylesheet" href="cobot-avatar.css">
+</head>
+<body class="booting">
+  <div id="app" class="app">
+    <!-- Sidebar -->
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-titlebar drag">
+        <button class="icon-btn no-drag" id="btn-sort-threads" title="按优先级排序会话" data-i18n-title="按优先级排序会话">
+          <svg viewBox="0 0 24 24"><path d="M7 4v13"/><path d="m4 14 3 3 3-3"/><path d="M13 6h8M13 11h6M13 16h4"/></svg>
+        </button>
+      </div>
+
+      <div class="sidebar-nav cobot-mode-nav">
+        <button class="nav-item" id="btn-automations" aria-controls="cobot" aria-pressed="false">
+          <span>CoBot</span>
+        </button>
+      </div>
+      <nav class="sidebar-nav" id="conversation-nav">
+        <button class="nav-item" id="btn-new-thread">
+          <svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>
+          <span data-i18n="新建会话">新建会话</span>
+          <kbd class="nav-kbd" data-shortcut="N"></kbd>
+        </button>
+        <button class="nav-item" id="btn-search">
+          <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <span data-i18n="搜索">搜索</span>
+        </button>
+        <button class="nav-item" id="btn-skills">
+          <svg viewBox="0 0 24 24"><path d="M12 3l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.4 6.8 19.1l1-5.8L3.5 9.2l5.9-.9z"/></svg>
+          <span data-i18n="技能">技能</span>
+          <span class="nav-tip" id="skills-tip" hidden data-i18n="新">新</span>
+        </button>
+      </nav>
+      <nav class="sidebar-nav" id="cobot-nav" aria-label="CoBot" hidden></nav>
+      <div class="sidebar-scroll cobot-bot-list" id="cobot-bot-list" aria-label="CoBot" hidden></div>
+
+      <!-- DSH sidebar.panellist entries (a plugin's own page): filled by app.js. -->
+      <div class="sidebar-plugins" id="plugin-nav" hidden></div>
+
+      <div class="sidebar-search" id="sidebar-search" hidden>
+        <input type="text" id="search-input" placeholder="搜索会话" data-i18n-placeholder="搜索会话" autocomplete="off">
+      </div>
+
+      <div class="sidebar-section-header">
+        <span data-i18n="会话">会话</span>
+        <div class="section-actions">
+          <button class="icon-btn small" id="btn-add-project" title="建立新项目" data-i18n-title="建立新项目">
+            <svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 11v5M9.5 13.5h5"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="sidebar-scroll" id="project-tree">
+        <div class="sidebar-empty" role="status" data-i18n="正在加载项目…">正在加载项目…</div>
+      </div>
+
+      <div class="sidebar-footer">
+        <button class="nav-item" id="btn-open-settings">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+          <span data-i18n="设置">设置</span>
+        </button>
+        <div class="account-row">
+          <button class="account-chip" id="btn-account-chip" title="账号" data-i18n-title="账号">
+            <span class="avatar" id="account-avatar">?</span>
+            <span class="account-chip-text">
+              <span class="account-chip-name" id="account-name">未登录</span>
+              <span class="account-chip-sub" id="account-sub"></span>
+            </span>
+          </button>
+          <button class="feedback-btn" id="btn-feedback" title="反馈" data-i18n-title="反馈" aria-label="反馈">
+            <svg viewBox="0 0 24 24"><path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 8.9 8.9 0 0 1-3.8-.8L3 21l1.9-5.2A8.4 8.4 0 1 1 21 11.5z"/><path d="M12 7.5v4.6"/><path d="M12 15.2h.01"/></svg>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main column -->
+    <main class="main" id="conversation-surface">
+      <header class="topbar drag">
+        <button class="icon-btn no-drag" id="btn-toggle-sidebar" title="收起侧边栏 (⌘B)" aria-controls="sidebar">
+          <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></svg>
+        </button>
+        <div class="topbar-title" id="topbar-title">
+          <span class="thread-title no-drag" id="thread-title" data-i18n="新会话">新会话</span>
+          <span class="thread-project" id="thread-project"></span>
+          <span class="badge claude-badge" id="claude-badge" title="这个对话由 Claude 原生引擎运行：使用 Claude 原生接口、提示词缓存和 Claude 熟悉的工具" hidden>Claude 原生</span>
+          <span class="badge gemini-badge" id="gemini-badge" title="这个对话由 Gemini 原生工具集运行：使用 Gemini CLI 的文件、命令和网页搜索工具" hidden>Gemini 原生</span>
+          <button class="badge bg-chip" id="bg-chip" type="button" title="AI 启动的后台进程" hidden><span class="bg-dot"></span><span id="bg-chip-text">进程运行中</span></button>
+        </div>
+        <div class="topbar-actions no-drag">
+          <!-- DSH conversation.session.header.utilities: a plugin's own header buttons. -->
+          <span class="plugin-header-actions" id="plugin-header" data-slot="conversation.session.header.utilities"></span>
+          <span class="engine-badge" id="engine-badge" hidden></span>
+          <button class="icon-btn notif-btn" id="btn-notifications" title="通知" data-i18n-title="通知">
+            <svg viewBox="0 0 24 24"><path d="M18 15V10a6 6 0 1 0-12 0v5l-2 3h16z"/><path d="M10 21h4"/></svg>
+            <span class="notif-badge" id="notification-badge" hidden>0</span>
+          </button>
+          <button class="diff-toggle outputs-toggle" id="btn-outputs" title="本会话生成的文件" data-i18n-title="本会话生成的文件" hidden>
+            <svg viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>
+            <span>成果</span>
+            <span class="outputs-count" id="outputs-count">0</span>
+          </button>
+          <button class="diff-toggle" id="btn-toggle-diff" title="查看本次改动 (⌘⇧D)" data-i18n-title="查看本次改动 (⌘⇧D)" hidden>
+            <svg class="diff-compact-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M5 6v6M2 9h6M16 15h6"/></svg>
+            <span class="diff-add" id="diff-add-count">+0</span>
+            <span class="diff-del" id="diff-del-count">-0</span>
+          </button>
+          <button class="icon-btn" id="btn-find-in-thread" title="在对话中搜索 (⌘F)" data-i18n-title="在对话中搜索 (⌘F)">
+            <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          </button>
+          <button class="icon-btn" id="btn-thread-menu" title="更多" data-i18n-title="更多">
+            <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/></svg>
+          </button>
+          <button class="icon-btn no-drag panel-toggle-btn" id="btn-toggle-panel" title="右侧面板 (⌘⌥B)" data-i18n-title="右侧面板 (⌘⌥B)" aria-pressed="false">
+            <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M15 4v16"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <div class="find-bar" id="find-bar" hidden>
+        <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <input id="find-input" placeholder="在当前对话中搜索" data-i18n-placeholder="在当前对话中搜索" autocomplete="off" spellcheck="false">
+        <span class="find-count" id="find-count"></span>
+        <button class="icon-btn small" id="find-prev" title="上一个（⇧↩）" data-i18n-title="上一个（⇧↩）">
+          <svg viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></svg>
+        </button>
+        <button class="icon-btn small" id="find-next" title="下一个（↩）" data-i18n-title="下一个（↩）">
+          <svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+        </button>
+        <button class="icon-btn small" id="find-close" title="关闭（Esc）" data-i18n-title="关闭（Esc）">
+          <svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <div class="content-row">
+        <section class="thread-column">
+          <div class="transcript" id="transcript">
+            <div class="transcript-inner" id="transcript-inner"></div>
+            <div class="transcript-fade" aria-hidden="true"></div>
+          </div>
+
+          <div class="scrubber" id="scrubber" hidden>
+            <div class="scrub-zone" id="scrub-zone"></div>
+            <div class="scrub-pop" id="scrub-pop"></div>
+          </div>
+
+          <div class="welcome" id="welcome">
+            <div class="welcome-logo">
+              <svg viewBox="0 0 24 24"><path d="M4 17l6-6-6-6"/><path d="M12 19h8"/></svg>
+            </div>
+            <h1 data-i18n="今天想完成什么？">今天想完成什么？</h1>
+            <button class="project-picker" id="welcome-project-picker">
+              <span id="welcome-project-name" data-i18n="选择工作文件夹">选择工作文件夹</span>
+              <svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+            <div class="suggestions" id="suggestions"></div>
+          </div>
+
+          <button class="scroll-bottom" id="scroll-bottom" type="button" title="回到最新" data-i18n-title="回到最新">
+            <span class="scroll-dots"><i></i><i></i><i></i></span>
+            <svg class="scroll-arrow" viewBox="0 0 24 24"><path d="M12 5v14"/><path d="m6 13 6 6 6-6"/></svg>
+          </button>
+
+          <div class="composer-wrap">
+            <!-- Which folder this conversation runs in. Hidden until a thread
+                 exists; "不在文件夹中" is a first-class state, not an error. -->
+            <div class="composer-folders">
+              <span id="composer-project-bubble" class="composer-project-bubble"></span>
+              <button class="composer-project" id="composer-project" type="button" hidden>
+                <span class="cp-x-slot" id="composer-project-x"></span>
+                <svg class="cp-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H9l2 2.5h7.5A2.5 2.5 0 0 1 21 10v7.5a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z"/></svg>
+                <span class="cp-name" id="composer-project-name"></span>
+              </button>
+              <span id="composer-extra-dirs" class="composer-extra-dirs"></span>
+            </div>
+            <div class="composer-banner" id="composer-banner" hidden></div>
+            <div class="queue-bar" id="queue-bar" hidden></div>
+            <div class="composer" id="composer">
+              <div class="composer-drafts">
+                <div class="quote-drafts" id="quote-drafts" hidden></div>
+                <div class="annotation-drafts" id="annotation-drafts" hidden></div>
+                <div class="attachments" id="attachments" hidden></div>
+              </div>
+              <textarea id="prompt" rows="1" placeholder="描述你想完成的事，例如：帮我把这份 PDF 总结成要点"></textarea>
+              <div class="mention-popup" id="mention-popup" hidden></div>
+              <!-- DSH conversation.input.dock: a plugin panel above the composer bar. -->
+              <div class="plugin-composer-dock" id="plugin-composer-dock" data-slot="conversation.input.dock"></div>
+              <div class="composer-bar">
+                <div class="composer-left">
+                  <button class="icon-btn" id="btn-attach" title="添加文件或图片（也可以直接拖进窗口）" data-i18n-title="添加文件或图片（也可以直接拖进窗口）">
+                    <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+                  </button>
+                  <button class="pill" id="btn-permission" title="权限" data-i18n-title="权限">
+                    <svg viewBox="0 0 24 24" id="permission-icon"><path d="M12 3l7 3v6c0 4.5-3 7.7-7 9-4-1.3-7-4.5-7-9V6z"/></svg>
+                    <span id="permission-label" data-i18n="默认权限">默认权限</span>
+                    <svg class="chev" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+                  </button>
+                </div>
+                <div class="composer-right">
+                  <button class="context-ring" id="context-ring" type="button" aria-label="上下文用量" data-i18n-title="上下文用量">
+                    <svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5" class="ring-bg"/><circle cx="10" cy="10" r="7.5" class="ring-fg" id="context-ring-fg"/></svg>
+                  </button>
+                  <button class="pill" id="btn-model" title="模型与推理强度" data-i18n-title="模型与推理强度">
+                    <svg class="model-compact-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6.5a3 3 0 0 0-5.8-1.1A3.5 3.5 0 0 0 4 11a3.6 3.6 0 0 0 1.2 6.2 3.5 3.5 0 0 0 6.8 1.3m0-12a3 3 0 0 1 5.8-1.1A3.5 3.5 0 0 1 20 11a3.6 3.6 0 0 1-1.2 6.2 3.5 3.5 0 0 1-6.8 1.3m0-12v12"/></svg>
+                    <span id="model-label" data-i18n="模型">模型</span>
+                    <span class="pill-muted" id="effort-label"></span>
+                    <span class="pill-fast" id="fast-badge" title="快速模式已开启" hidden><svg viewBox="0 0 24 24"><path d="M13 2 4.5 13.5H10l-1 8.5 9-12h-5.5z"/></svg></span>
+                    <svg class="chev" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+                  </button>
+                  <button class="icon-btn" id="btn-voice" type="button" hidden></button>
+                  <button class="send-btn" id="btn-send" title="发送 (Enter)" data-i18n-title="发送 (Enter)" disabled>
+                    <svg viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+                  </button>
+                  <button class="send-btn stop" id="btn-stop" title="停止" data-i18n-title="停止" hidden>
+                    <svg viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1.5"/></svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+            <div class="composer-footer">
+              <span class="cwd-label" id="cwd-label"></span>
+              <!-- Account balance. Only for people signed in to a CoCode account:
+                   an API-key setup has no wallet here, and a "余额" that never
+                   moves would be worse than no number at all. -->
+              <span class="balance-label" id="balance-label" hidden></span>
+            </div>
+          </div>
+        </section>
+
+        <aside class="diff-panel" id="diff-panel" hidden>
+          <div class="diff-panel-header">
+            <div class="panel-tabstrip" id="panel-tabstrip" role="tablist"></div>
+            <button class="icon-btn small" id="btn-new-tab" title="新建标签页" data-i18n-title="新建标签页">
+              <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+            </button>
+          </div>
+          <div class="diff-panel-body" id="diff-panel-body"></div>
+        </aside>
+      </div>
+    </main>
+    <main class="main cobot" id="cobot" aria-label="CoBot" hidden></main>
+  </div>
+
+  <!-- Full-screen views -->
+  <div class="screen" id="onboarding" hidden></div>
+  <div class="screen" id="profile-wizard" hidden></div>
+  <div class="screen settings-screen" id="settings" hidden></div>
+
+  <!-- Floating menus / dialogs are created on demand -->
+  <div id="popover-layer"></div>
+  <div id="toast-layer"></div>
+
+  <script src="i18n-en.js"></script>
+  <script src="i18n.js"></script>
+  <script src="vendor/katex.js"></script>
+  <script src="vendor/qrcode.js"></script>
+  <script src="../shared/file-paths.js"></script>
+  <script src="../shared/preview-annotation.js"></script>
+  <script src="markdown.js"></script>
+  <script src="editing-selection.js"></script>
+  <script src="ui.js"></script>
+  <script src="update-status.js"></script>
+  <script src="../shared/shortcuts.js"></script>
+  <script src="../shared/sidebar-layout.js"></script>
+  <script src="shortcut-help.js"></script>
+  <script src="splitter.js"></script>
+  <script src="notifications.js"></script>
+  <script src="personas.js"></script>
+  <script src="profile.js"></script>
+  <script src="onboarding.js"></script>
+  <script src="../shared/account-sessions.js"></script>
+  <script src="settings.js"></script>
+  <script src="../shared/cobot-avatar.js"></script>
+  <script src="cobot-avatar.js"></script>
+  <script src="../shared/voice-simplify.js"></script>
+  <script src="../shared/voice-segments.js"></script>
+  <script src="voice-input.js"></script>
+  <script src="vendor/text-editor/editor.js"></script>
+  <script src="preview-actions.js"></script>
+  <script src="text-preview-editor.js"></script>
+  <script src="cobot-chat.js"></script>
+  <script src="cobot-mentions.js"></script>
+  <script src="automations.js"></script>
+  <script src="connectors.js"></script>
+  <script src="native-tools.js"></script>
+  <script src="security.js"></script>
+  <script src="tool-result.js"></script>
+  <script src="quote-text.js"></script>
+  <script src="../shared/agent-message.js"></script>
+  <script src="thread.js"></script>
+  <script src="features/web-annot.js"></script>
+  <script src="panel.js"></script>
+  <script src="pip-layout.js"></script>
+  <script src="screen-pip.js"></script>
+  <script src="public-text.js"></script>
+  <script src="handoff.js"></script>
+  <script src="auto-continue.js"></script>
+  <script src="model-tip.js"></script>
+  <script src="project-tip.js"></script>
+  <script src="permission-tip.js"></script>
+  <script src="features/navigation.js"></script>
+  <script src="features/open-targets.js"></script>
+  <script src="features/context-ring.js"></script>
+  <script src="features/background-tasks.js"></script>
+  <script src="features/image-viewer.js"></script>
+  <script src="features/pdf-view.js"></script>
+  <script src="features/slide-view.js"></script>
+  <script src="features/file-preview.js"></script>
+  <script src="features/feedback.js"></script>
+  <script src="features/outputs.js"></script>
+  <script src="features/drafts.js"></script>
+  <script src="../shared/image-options.js"></script>
+  <script src="image-picker.js"></script>
+  <script src="features/paste-attachments.js"></script>
+  <script src="features/queue.js"></script>
+  <script src="features/share.js"></script>
+  <script src="features/worktree.js"></script>
+  <script src="features/sidebar-drag.js"></script>
+  <script src="features/retry-banners.js"></script>
+  <script src="features/update-badge.js"></script>
+  <script src="../shared/dsh-events.js"></script>
+  <script src="../shared/petdex.js"></script>
+  <script src="../shared/dsh-theme.js"></script>
+  <script src="features/plugins.js"></script>
+  <script src="features/plugin-stage.js"></script>
+  <script src="features/plugin-slots.js"></script>
+  <script src="features/dsh-host-contract.js"></script>
+  <script src="assets/model-icons.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,4 @@
+interface:
+  display_name: "PPT 演示文稿"
+  short_description: "根据主题或资料生成演示文稿，含讲稿备注和图表"
+  default_prompt: "根据这个文件夹里的资料，帮我做一份 10 页左右的汇报 PPT，并写好讲稿备注"

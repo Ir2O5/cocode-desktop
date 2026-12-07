@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src cocode-plugin: 'unsafe-inline'; style-src cocode-plugin: 'unsafe-inline'; img-src cocode-plugin: data: blob:; media-src cocode-plugin: blob:; font-src cocode-plugin: data:; connect-src cocode-plugin:; base-uri 'none'; form-action 'none'">
+  <title>CoCode plugin stage</title>
+  <style>
+    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; }
+    body#dsh-stage { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; }
+    /*
+     * The stage covers the whole window, so the app underneath is what the user
+     * must keep seeing. Theme plugins (dsh-bloom-theme, dafy-whale-theme) paint
+     * a full-viewport background on <body> and its ::before; in DSH that is the
+     * page itself, here it would hide CoCode completely. Keep this layer
+     * see-through; only the plugin's own overlay elements may draw.
+     */
+    html:root, body#dsh-stage { background: transparent !important; }
+    body#dsh-stage::before, body#dsh-stage::after { background: transparent !important; }
+    /* DSH shell.overlay: click-through; entries opt back into pointer events. */
+    #dsh-overlay { position: fixed; inset: 0; pointer-events: none; }
+    #dsh-overlay[hidden], #dsh-settings[hidden] { display: none !important; }
+    #dsh-settings { position: fixed; inset: 0; overflow: auto; padding: 20px; box-sizing: border-box; background: var(--dsw-alias-bg-base, Canvas); color: var(--dsw-alias-label-primary, CanvasText); }
+    /* Embedded in CoCode's own settings page: no full-window layer, no page
+       colours — the host card owns the background and the height. */
+    html:has(body.embed), body.embed { height: auto; overflow: visible; }
+    body.embed #dsh-overlay { display: none !important; }
+    body.embed #dsh-settings { position: static; inset: auto; overflow: visible; padding: 0; background: transparent; color: inherit; }
+    /* The app's plugin window: this frame is exactly the window body, so the
+       page fills it and scrolls inside it, with the window's own margins. */
+    html:has(body.embed.modal), body.embed.modal { height: 100%; overflow: hidden; }
+    body.embed.modal #dsh-settings { position: fixed; inset: 0; overflow: auto; padding: 20px 24px 28px; background: transparent; color: var(--dsw-alias-label-primary, CanvasText); }
+    body.embed.modal #dsh-settings section:last-of-type { margin-bottom: 0; }
+    #dsh-settings section { margin-bottom: 24px; }
+    #dsh-settings h2 { font-size: 16px; margin: 0 0 16px; }
+    #dsh-settings input, #dsh-settings textarea, #dsh-settings select { max-width: 100%; box-sizing: border-box; }
+  </style>
+</head>
+<body id="dsh-stage">
+  <div id="dsh-overlay"></div>
+  <div id="dsh-settings" hidden></div>
+  <script src="vendor/react.production.min.js"></script>
+  <script src="vendor/react-dom.production.min.js"></script>
+  <script src="conversation-events.js"></script>
+  <script src="stage.js"></script>
+</body>
+</html>

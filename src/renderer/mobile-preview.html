@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; connect-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src data:; font-src 'self' blob: data:">
+<title>CoCode Document Preview</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="file-preview.css">
+<style>
+  body { margin: 0; background: white; overflow: hidden; }
+  #slide { margin: 0; }
+  #slide .fp-slides, #slide .fp-slide-card { margin: 0; padding: 0; gap: 0; border: 0; }
+  #slide .fp-slide-meta, #slide .fp-slide-notes { display: none; }
+  #slide .fp-slide-canvas { border: 0; border-radius: 0; width: 100%; }
+</style>
+<div id="slide"></div>
+<script src="features/slide-view.js"></script>
+<script type="module" src="mobile-preview.mjs"></script>
+</html>

@@ -1,0 +1,5 @@
+#!/bin/sh
+# CoCode exact-string file edit; runs on the Electron binary bundled with the app.
+DIR="$(cd "$(dirname "$0")/.." && pwd)"
+if [ -z "$CODEXAGENT_ELECTRON" ]; then echo "edit: 请在 CoCode 中使用此命令" >&2; exit 1; fi
+ELECTRON_RUN_AS_NODE=1 exec "$CODEXAGENT_ELECTRON" "$DIR/lib/edit.cjs" "$@"

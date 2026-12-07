@@ -1,0 +1,15 @@
+{
+  "name": "codexagent-office-runtime",
+  "private": true,
+  "description": "Pure-JS office libraries bundled with CodexAgent so skills work without Python or Node installed.",
+  "dependencies": {
+    "cfb": "1.2.2",
+    "docx": "^9.5.0",
+    "exceljs": "^4.4.0",
+    "jszip": "^3.10.1",
+    "mammoth": "^1.9.0",
+    "pdf-lib": "^1.17.1",
+    "pdfjs-dist": "4.10.38",
+    "pptxgenjs": "^3.12.0"
+  }
+}

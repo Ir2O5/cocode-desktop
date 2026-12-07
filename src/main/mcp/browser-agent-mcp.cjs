@@ -1,0 +1,161 @@
+'use strict';
+
+/*
+ * Built-in MCP server for CoCode's in-app browser (see ../browser-agent.cjs).
+ *
+ *   ELECTRON_RUN_AS_NODE=1 <electron> browser-agent-mcp.cjs
+ *   env: COCODE_BROWSER_AGENT=<socket path>, COCODE_BROWSER_AGENT_TOKEN=<token>
+ *
+ * The window owns the <webview>; this process only forwards MCP calls over a
+ * local socket, so every engine (codex, Claude, Gemini) gets the same tools and
+ * the page keeps living in the panel the user can open at any time.
+ *
+ * Zero dependencies: newline-delimited JSON-RPC over stdio.
+ */
+
+const net = require('net');
+
+const SOCKET = process.env.COCODE_BROWSER_AGENT || '';
+const TOKEN = process.env.COCODE_BROWSER_AGENT_TOKEN || '';
+const VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
+const INSTRUCTIONS = [
+  '这些工具操作 CoCode 右侧栏的内置浏览器。任何网页浏览、搜索、点击、填表、抓取页面内容的任务，都优先用它们，不要打开系统默认浏览器，也不要用 cua-driver 的屏幕操控或 Playwright 去驱动外部 Chrome。',
+  '页面在后台运行，不抢焦点；用户在右侧栏可以随时看到同一页面。第一次打开某个网站会请用户确认，用户拒绝后不要换其他浏览器绕过。',
+  '操作顺序：browser_open → browser_snapshot（拿 ref）→ browser_act；页面结构变化后重新 snapshot。'
+].join('\n');
+
+const send = (msg) => process.stdout.write(`${JSON.stringify(msg)}\n`);
+
+// ---- link to the app ------------------------------------------------------------
+
+let link = null;
+let linkId = 1;
+const waiting = new Map();
+
+function connect() {
+  if (link) return link;
+  link = new Promise((resolve, reject) => {
+    if (!SOCKET || !TOKEN) { reject(new Error('CoCode 没有提供内置浏览器的连接信息')); return; }
+    let tries = 0;
+    const attempt = () => {
+      const sock = net.createConnection(SOCKET);
+      let buf = '';
+      let connected = false;
+      sock.setEncoding('utf-8');
+      sock.once('connect', () => {
+        connected = true;
+        const id = linkId++;
+        waiting.set(id, { resolve: () => resolve(sock), reject });
+        sock.write(`${JSON.stringify({ op: 'hello', id, token: TOKEN })}\n`);
+      });
+      sock.on('data', (chunk) => {
+        buf += chunk;
+        let nl;
+        while ((nl = buf.indexOf('\n')) >= 0) {
+          let m;
+          try { m = JSON.parse(buf.slice(0, nl)); } catch (_) { m = null; }
+          buf = buf.slice(nl + 1);
+          if (!m) continue;
+          const w = waiting.get(m.id);
+          if (!w) continue;
+          waiting.delete(m.id);
+          if (m.ok) w.resolve(m.value);
+          else w.reject(new Error(m.error || 'failed'));
+        }
+      });
+      sock.once('error', (err) => {
+        if (!connected && ++tries < 40) setTimeout(attempt, 250);
+        else if (!connected) { link = null; reject(err); }
+      });
+      sock.once('close', () => {
+        if (!connected) return;
+        link = null;
+        for (const w of waiting.values()) w.reject(new Error('与 CoCode 的连接断开了'));
+        waiting.clear();
+      });
+    };
+    attempt();
+  });
+  link.catch(() => { link = null; });
+  return link;
+}
+
+async function ask(op, extra = {}) {
+  const sock = await connect();
+  const id = linkId++;
+  return new Promise((resolve, reject) => {
+    waiting.set(id, { resolve, reject });
+    sock.write(`${JSON.stringify({ op, id, ...extra })}\n`);
+  });
+}
+
+// ---- MCP ------------------------------------------------------------------------
+
+async function handle(msg) {
+  const { id, method, params } = msg;
+  if (id === undefined || id === null) return; // notifications
+  const reply = (result) => send({ jsonrpc: '2.0', id, result });
+  const fail = (code, message) => send({ jsonrpc: '2.0', id, error: { code, message } });
+  try {
+    switch (method) {
+      case 'initialize': {
+        const asked = params && params.protocolVersion;
+        reply({
+          protocolVersion: VERSIONS.includes(asked) ? asked : VERSIONS[0],
+          capabilities: { tools: { listChanged: false } },
+          serverInfo: { name: 'cocode-browser', version: '1.0.0' },
+          instructions: INSTRUCTIONS
+        });
+        return;
+      }
+      case 'ping':
+        reply({});
+        return;
+      case 'tools/list': {
+        const tools = await ask('list').catch(() => []);
+        reply({ tools: Array.isArray(tools) ? tools : [] });
+        return;
+      }
+      case 'tools/call': {
+        const name = String((params && params.name) || '');
+        const res = await ask('call', { name, arguments: (params && params.arguments) || {} })
+          .catch((err) => ({ content: [{ type: 'text', text: `内置浏览器不可用：${err.message}` }], isError: true }));
+        reply(Array.isArray(res && res.content)
+          ? { content: res.content, isError: Boolean(res.isError) }
+          : { content: [{ type: 'text', text: String((res && res.text) || '') }], isError: Boolean(res && res.isError) });
+        return;
+      }
+      default:
+        fail(-32601, `Method not found: ${method}`);
+    }
+  } catch (err) {
+    fail(-32603, err.message || String(err));
+  }
+}
+
+if (require.main === module) {
+  let buf = '';
+  const inflight = new Set();
+  process.stdin.setEncoding('utf-8');
+  process.stdin.on('data', (chunk) => {
+    buf += chunk;
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch (_) {
+        send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+        continue;
+      }
+      const job = handle(msg).finally(() => inflight.delete(job));
+      inflight.add(job);
+    }
+  });
+  process.stdin.on('end', () => Promise.allSettled([...inflight]).then(() => process.exit(0)));
+}
+
+module.exports = { handle, INSTRUCTIONS };

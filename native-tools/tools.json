@@ -1,0 +1,97 @@
+{
+  "comment": "Native agent CLIs CoCode can install on demand. build.cjs mirrors the upstream releases listed here into out/ for the server. Placeholders in env: {baseUrl} {origin} {apiKey} {model}.",
+  "tools": [
+    {
+      "id": "gemini-cli",
+      "name": "Gemini CLI",
+      "vendor": "Google",
+      "families": [
+        "gemini"
+      ],
+      "description": "Google 官方的命令行智能体，Gemini 模型在这里能用上它原生的工具和提示词。",
+      "license": "Apache-2.0",
+      "homepage": "https://github.com/google-gemini/gemini-cli",
+      "repo": "google-gemini/gemini-cli",
+      "version": "v0.65.0",
+      "revision": "cocode-acp-inject-12",
+      "runtime": "electron-node",
+      "assets": {
+        "any": "gemini-cli-bundle.zip"
+      },
+      "acp": [
+        "--acp"
+      ],
+      "gateway": "gemini",
+      "env": {
+        "GOOGLE_GEMINI_BASE_URL": "{origin}",
+        "GEMINI_API_KEY": "{apiKey}",
+        "GEMINI_MODEL": "{model}",
+        "GEMINI_DEFAULT_AUTH_TYPE": "gemini-api-key",
+        "GEMINI_CLI_TRUST_WORKSPACE": "true"
+      },
+      "entryNames": [
+        "cocode-launch.mjs"
+      ]
+    },
+    {
+      "id": "opencode",
+      "name": "Claude 原生引擎（opencode）",
+      "vendor": "Anomaly",
+      "engine": true,
+      "families": [
+        "claude"
+      ],
+      "description": "CoCode 运行 Claude 模型的引擎：Claude 原生接口、提示词缓存、Claude 熟悉的工具。命令由 CoCode 放进 codex 沙箱执行。",
+      "license": "MIT",
+      "homepage": "https://github.com/anomalyco/opencode",
+      "repo": "anomalyco/opencode",
+      "version": "v1.19.3",
+      "revision": "cocode-claude-compat-1",
+      "manual": true,
+      "runtime": "binary",
+      "assets": {
+        "darwin-arm64": "opencode-darwin-arm64.zip",
+        "darwin-x64": "opencode-darwin-x64-baseline.zip",
+        "linux-arm64": "opencode-linux-arm64.tar.gz",
+        "linux-x64": "opencode-linux-x64-baseline.tar.gz",
+        "win32-arm64": "opencode-windows-arm64.zip",
+        "win32-x64": "opencode-windows-x64-baseline.zip"
+      },
+      "entryNames": [
+        "opencode.exe",
+        "opencode"
+      ],
+      "acp": [
+        "acp"
+      ],
+      "gateway": "anthropic",
+      "env": {}
+    },
+    {
+      "id": "cua-driver",
+      "name": "屏幕操控组件（Cua Driver）",
+      "vendor": "Cua AI",
+      "component": true,
+      "description": "CoCode「屏幕操控」使用的组件：在后台读取窗口、点击和输入，不抢鼠标和焦点。macOS 上以嵌入模式运行，系统权限归 CoCode。",
+      "license": "MIT",
+      "homepage": "https://github.com/trycua/cua",
+      "repo": "trycua/cua",
+      "version": "cua-driver-rs-v0.38.0",
+      "runtime": "binary",
+      "checksums": "SHA256SUMS",
+      "assets": {
+        "darwin-arm64": "cua-driver-rs-0.38.0-darwin-universal-binary.tar.gz",
+        "darwin-x64": "cua-driver-rs-0.38.0-darwin-universal-binary.tar.gz",
+        "linux-arm64": "cua-driver-rs-0.38.0-linux-arm64-binary.tar.gz",
+        "linux-x64": "cua-driver-rs-0.38.0-linux-x86_64-binary.tar.gz",
+        "win32-arm64": "cua-driver-rs-0.38.0-windows-arm64-binary.zip",
+        "win32-x64": "cua-driver-rs-0.38.0-windows-x86_64-binary.zip"
+      },
+      "entryNames": [
+        "cua-driver.exe",
+        "cua-driver"
+      ],
+      "env": {}
+    }
+  ]
+}

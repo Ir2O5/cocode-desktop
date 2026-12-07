@@ -1,0 +1,8 @@
+文件	上游版本	标识	SHA-256（材料本身）	官方上游 URL（及归档内路径）
+opencode-LICENSE.txt	opencode v1.19.3	MIT	625f0f619133f89bbbb2abe37369613dfa1885eba1e50d02170deb62bb42cb6b	https://raw.githubusercontent.com/anomalyco/opencode/e3c4eb242585dcd77be1a867391b7c25fd47ce52/LICENSE
+gemini-cli-LICENSE.txt	Gemini CLI v0.65.0	Apache-2.0	58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd	https://raw.githubusercontent.com/google-gemini/gemini-cli/6006c14a4decfe4b891c6263ad6ad5992e404b5b/LICENSE
+cua-driver-Rust-THIRD_PARTY_NOTICES.md	Cua Driver 0.38.0	MIT 等归属	82470c85cb48dd084fccbf192d4a9f0b9d0afe614ab9b63e0fceac0eb315f412	https://raw.githubusercontent.com/trycua/cua/85e2b1318bd77ccf3cfa88ccdf875a4bb7eaed19/libs/cua-driver/rust/THIRD_PARTY_NOTICES.md
+cua-driver-node-runtime-NOTICE.md	Cua Driver 0.38.0 / uniffi-bindgen-react-native 0.31.0-3	MPL-2.0	66a466cc022b4bf4a41f678e4d31d9b82098cc55cc364d6e9295366dfd02cef2	https://raw.githubusercontent.com/trycua/cua/85e2b1318bd77ccf3cfa88ccdf875a4bb7eaed19/libs/cua-driver/scripts/node-runtime-NOTICE.md
+MPL-2.0.txt	Mozilla Public License 2.0	MPL-2.0	3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04	https://www.mozilla.org/MPL/2.0/index.txt
+gemini-cli-bundled-THIRD_PARTY_NOTICES.txt	Gemini CLI v0.65.0	依组件	fb2528fa004c7597e258b80c46370e27c5fe74565f6afb64228a4e8ac0e5037c	https://github.com/google-gemini/gemini-cli/releases/download/v0.65.0/gemini-cli-bundle.zip (bundled/third_party/THIRD_PARTY_NOTICES)
+ratatui-LICENSE.txt	Ratatui 0.30.2（Codex rust-v0.174.0 锁定）	MIT	50eb43e8d742c9c61a9391e42b2184fce54dbd1893a1bb1c85b8c9ee217ab1f5	https://static.crates.io/crates/ratatui/ratatui-0.30.2.crate (ratatui-0.30.2/LICENSE)

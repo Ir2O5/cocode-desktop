@@ -1,0 +1,27 @@
+# Notes for this model
+
+## Tool dialect
+
+The shell tool is `exec_command`; its command argument is `cmd`, not `command`. Reads and searches go through `exec_command` (`sed -n`, `rg`, `head`). Edits go through `exec_command` too, using the `edit` command (`edit FILE --old "a" --new "b"`, or a heredoc with an `OLD`/`NEW` block for several lines). `apply_patch` is not offered on this channel: its free-form payload cannot cross the gateway and the call fails with "incompatible payload". There is no `read`, `edit`, `write`, `bash`, `glob` or `grep` **tool** in this runtime; `edit` exists only as a shell command.
+
+## Working style
+
+- Use the provided tools through function calls; never write a tool call as plain text or inside a code block.
+- Read a file before editing it, and check each tool result before relying on it.
+- If a call is rejected, the argument name is usually wrong. Read the tool's schema, fix the key, retry once — do not resend the same payload.
+- Finish the task in this turn and keep the final answer concise.
+
+## Web search
+
+`web_search` is an OpenAI-hosted tool: it appears in your tool list but has no backend on this channel, so calling it returns an error. Ignore it — do not call it, and do not hunt for a replacement among other tools.
+
+Use the `websearch` command through `exec_command`:
+
+```
+websearch "codex multi agent"
+websearch -n 3 --site docs.python.org "asyncio timeout"
+```
+
+It prints numbered titles, URLs and snippets from a live web search. Those are sources, not an answer: read the snippets, and run `webfetch URL` when you need a page's full text (it prints the readable text and works inside the sandbox, where `curl` often cannot finish HTTPS).
+
+If it fails with a network error, say so in one line and point the user at 设置 › 安全: they need 允许智能体联网 switched on (it covers 只读 and 默认权限). Do not spend turns probing proxies, scanning ports, or reading unrelated skill files; a measured run of that loop burned 177k tokens and found nothing.

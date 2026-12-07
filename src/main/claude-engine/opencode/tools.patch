@@ -1,0 +1,56 @@
+diff --git a/packages/opencode/src/session/tools.ts b/packages/opencode/src/session/tools.ts
+index 99f7aec..33cabe8 100644
+--- a/packages/opencode/src/session/tools.ts
++++ b/packages/opencode/src/session/tools.ts
+@@ -9,6 +9,7 @@ import { Tool } from "@/tool/tool"
+ import { ToolJsonSchema } from "@/tool/json-schema"
+ import { ToolRegistry } from "@/tool/registry"
+ import { Truncate } from "@/tool/truncate"
++import * as ClaudeCompat from "@/tool/claude-compat"
+ 
+ import { Plugin } from "@/plugin"
+ import type { TaskPromptOps } from "@/tool/task"
+@@ -89,26 +90,30 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
+         .pipe(Effect.orDie),
+   })
+ 
++  const claudeCompat = ClaudeCompat.enabled()
+   for (const item of yield* registry.tools({
+     modelID: ModelV2.ID.make(input.model.api.id),
+     providerID: input.model.providerID,
+     agent: input.agent,
+     permission: input.session.permission,
+   })) {
+-    const schema = ProviderTransform.schema(input.model, ToolJsonSchema.fromTool(item))
++    const baseSchema = ToolJsonSchema.fromTool(item)
++    const surface = claudeCompat ? ClaudeCompat.surface(item.id, baseSchema) : { schema: baseSchema, reverse: {} }
++    const schema = ProviderTransform.schema(input.model, surface.schema)
+     tools[item.id] = tool({
+       description: item.description,
+       inputSchema: jsonSchema(schema),
+       execute(args, options) {
++        const internal = claudeCompat ? ClaudeCompat.internal(args, surface.reverse) : args
+         return run.promise(
+           Effect.gen(function* () {
+-            const ctx = context(args, options)
++            const ctx = context(internal as Record<string, unknown>, options)
+             yield* plugin.trigger(
+               "tool.execute.before",
+               { tool: item.id, sessionID: ctx.sessionID, callID: ctx.callID },
+-              { args },
++              { args: internal },
+             )
+-            const result = yield* item.execute(args, ctx)
++            const result = yield* item.execute(internal as any, ctx)
+             const output = {
+               ...result,
+               attachments: result.attachments?.map((attachment) => ({
+@@ -120,7 +125,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
+             }
+             yield* plugin.trigger(
+               "tool.execute.after",
+-              { tool: item.id, sessionID: ctx.sessionID, callID: ctx.callID, args },
++              { tool: item.id, sessionID: ctx.sessionID, callID: ctx.callID, args: internal },
+               output,
+             )
+             if (options.abortSignal?.aborted) {

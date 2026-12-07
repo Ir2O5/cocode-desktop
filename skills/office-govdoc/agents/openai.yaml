@@ -1,0 +1,4 @@
+interface:
+  display_name: "党政公文排版"
+  short_description: "严格遵循 GB/T 9704-2012 国标排版红头公文、请示、通知与纪要"
+  default_prompt: "帮我把这份通知草稿按照党政机关公文格式 GB/T 9704-2012 排版成正式公文"

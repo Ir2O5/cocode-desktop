@@ -1,0 +1,4 @@
+interface:
+  display_name: "文件整理"
+  short_description: "按类型或日期归档、批量重命名、找重复文件，可撤销"
+  default_prompt: "帮我把这个文件夹里的文件按类型分类整理，先给我看整理方案"

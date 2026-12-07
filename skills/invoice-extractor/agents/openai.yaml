@@ -1,0 +1,4 @@
+interface:
+  display_name: "发票报销整理"
+  short_description: "批量提取增值税电子发票关键信息，自动去重并汇总成报销 Excel 表"
+  default_prompt: "帮我读取这个文件夹里的所有增值税发票 PDF，提取金额、税额并生成报销明细表"

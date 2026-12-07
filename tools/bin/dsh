@@ -1,0 +1,5 @@
+#!/bin/sh
+# DeepSeek Harness plugin commands (`dsh plugin add …`), installed into CoCode; runs on the Electron binary bundled with the app.
+DIR="$(cd "$(dirname "$0")/.." && pwd)"
+if [ -z "$CODEXAGENT_ELECTRON" ]; then echo "dsh: 请在 CoCode 中使用此命令" >&2; exit 1; fi
+ELECTRON_RUN_AS_NODE=1 exec "$CODEXAGENT_ELECTRON" "$DIR/lib/dsh.cjs" "$@"

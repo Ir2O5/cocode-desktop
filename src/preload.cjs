@@ -1,0 +1,401 @@
+'use strict';
+
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
+
+// The renderer builds its UI synchronously, so the language must be known before
+// the first script runs; this is the one synchronous call in the preload.
+let bootLang = 'zh';
+try {
+  bootLang = ipcRenderer.sendSync('app:boot-language') === 'en' ? 'en' : 'zh';
+} catch (_) {}
+contextBridge.exposeInMainWorld('__COCODE_LANG__', bootLang);
+
+// Every invoke resolves to {ok, value} | {ok:false, error}; unwrap into a normal promise.
+async function call(channel, ...args) {
+  const res = await ipcRenderer.invoke(channel, ...args);
+  if (res && res.ok) return res.value;
+  const err = new Error((res && res.error && res.error.message) || `${channel} failed`);
+  err.code = res && res.error && res.error.code;
+  throw err;
+}
+
+function subscribe(channel) {
+  return (callback) => {
+    const handler = (_event, data) => callback(data);
+    ipcRenderer.on(channel, handler);
+    return () => ipcRenderer.removeListener(channel, handler);
+  };
+}
+
+contextBridge.exposeInMainWorld('agent', {
+  platform: process.platform,
+  popupMenu: (items, point) => call('menu:popup', items, point),
+
+  appInfo: () => call('app:info'),
+  getSettings: () => call('settings:get'),
+  updateSettings: (patch) => call('settings:update', patch),
+  prompts: {
+    list: () => call('prompts:list'),
+    read: (id) => call('prompts:read', id),
+    saveCobot: (text) => call('prompts:saveCobot', text),
+    reveal: (id) => call('prompts:reveal', id),
+    showInFolder: (id) => call('prompts:showInFolder', id),
+    openFolder: () => call('prompts:openFolder'),
+    reset: (id) => call('prompts:reset', id)
+  },
+  // Custom sub-agents (Settings › Models); see main/custom-agents.cjs.
+  subagents: {
+    list: () => call('subagents:list'),
+    save: (input, original) => call('subagents:save', input, original),
+    remove: (name) => call('subagents:remove', name),
+    setEnabled: (name, enabled) => call('subagents:set-enabled', name, enabled),
+    scan: () => call('subagents:scan'),
+    import: (ids) => call('subagents:import', ids),
+    openFolder: () => call('subagents:open-folder')
+  },
+
+  updates: {
+    state: () => call('updates:state'),
+    check: () => call('updates:check'),
+    install: () => call('updates:install'),
+    restart: () => call('updates:restart'),
+    seen: (version) => call('updates:seen', version)
+  },
+
+  engineState: () => call('engine:state'),
+  mobile: {
+    bridgeStatus: () => call('mobile:bridge-status'),
+    onBridgeStatus: subscribe('mobile:bridge-changed'),
+    bridgeEnable: () => call('mobile:bridge-enable'),
+    relayEnable: () => call('mobile:relay-enable'),
+    relayDisable: () => call('mobile:relay-disable'),
+    bridgeDisable: () => call('mobile:bridge-disable'),
+    bridgePairing: (forceNew) => call('mobile:bridge-pairing', forceNew),
+    accountQr: () => call('mobile:account-qr'),
+    bridgeUnpair: () => call('mobile:bridge-unpair'),
+    bridgeRemoveDevice: (deviceId) => call('mobile:bridge-remove-device', deviceId),
+    bridgeResetQr: () => call('mobile:bridge-reset-qr')
+  },
+  restartEngine: () => call('engine:restart'),
+  contextWindows: () => call('context:windows'),
+
+  auth: {
+    status: () => call('auth:status'),
+    refreshProfile: () => call('auth:refresh-profile'),
+    testApi: (opts) => call('auth:test-api', opts),
+    saveApi: (opts) => call('auth:save-api', opts),
+    accountServerInfo: (serverUrl) => call('auth:account-server-info', serverUrl),
+    browserLogin: (serverUrl) => call('auth:browser-login', serverUrl),
+    accountLogin: (opts) => call('auth:account-login', opts),
+    accountSendCode: (opts) => call('auth:account-send-code', opts),
+    accountCodeLogin: (opts) => call('auth:account-code-login', opts),
+    accountDeviceStart: (opts) => call('auth:account-device-start', opts),
+    accountDeviceCancel: () => call('auth:account-device-cancel'),
+    logout: () => call('auth:logout'),
+    usage: () => call('account:usage'),
+    sessions: () => call('account:sessions'),
+    revokeSession: (id) => call('account:revoke-session', id),
+    usageDaily: () => call('account:usage-daily'),
+    redeem: (code) => call('account:redeem', code)
+  },
+  feedback: {
+    collect: (ctx) => call('feedback:collect', ctx),
+    send: (payload) => call('feedback:send', payload)
+  },
+
+  listModels: () => call('models:list'),
+  searchThreads: (query) => call('threads:search', query),
+  worktree: {
+    info: (dir) => call('worktree:info', dir),
+    create: (dir) => call('worktree:create', dir),
+    attach: (p, threadId) => call('worktree:attach', p, threadId),
+    list: (dir) => call('worktree:list', dir),
+    status: (p) => call('worktree:status', p),
+    merge: (p) => call('worktree:merge', p),
+    discard: (p) => call('worktree:discard', p)
+  },
+
+  rpc: (method, params) => call('codex:rpc', method, params),
+  respond: (id, result) => call('codex:respond', id, result),
+  respondError: (id, message) => call('codex:respond-error', id, message),
+
+  skills: {
+    list: (cwds) => call('skills:list', cwds),
+    setEnabled: (name, enabled) => call('skills:set-enabled', name, enabled),
+    pickSource: (kind) => call('skills:pick-source', kind),
+    install: (source, opts) => call('skills:install', source, opts),
+    installRemote: (spec, opts) => call('skills:install-remote', spec, opts),
+    catalog: (opts) => call('skills:catalog', opts),
+    catalogDetails: (repo, opts) => call('skills:catalog-details', repo, opts),
+    catalogSearch: (q) => call('skills:catalog-search', q),
+    remove: (skillPath) => call('skills:remove', skillPath),
+    openFolder: () => call('skills:open-folder'),
+    getDirectory: () => call('skills:get-directory'),
+    pickDirectory: () => call('skills:pick-directory'),
+    setDirectory: (dir) => call('skills:set-directory', dir),
+    openExternal: () => call('skills:open-external')
+  },
+
+  // Cross-session memory. Only an explicit user action writes here — there is no
+  // automatic path, because a wrong memory silently shapes every later session.
+  memory: {
+    add: (text) => call('memory:add', text),
+    check: (list) => call('memory:check', list),
+    status: (list) => call('memory:status', list),
+    dismiss: (text) => call('memory:dismiss', text)
+  },
+
+  outputs: {
+    scan: (cwd, sinceMs, opts) => call('outputs:scan', cwd, sinceMs, opts),
+    load: (threadId) => call('outputs:load', threadId),
+    save: (threadId, list) => call('outputs:save', threadId, list),
+    preview: (file) => call('outputs:preview', file),
+    browserPreview: (file) => call('outputs:browser-preview', file)
+  },
+
+  preview: {
+    // Crops the app window to a Ctrl+drag rectangle and returns a PNG path the
+    // composer can attach. Main clamps the rectangle to the content area.
+    capture: (rect, opts) => call('preview:capture', rect, opts),
+    openWindow: (file) => call('preview:open-window', file),
+    text: (file) => call('preview:text', file),
+    saveText: (file, draft) => call('preview:save-text', file, draft),
+    apps: (file) => call('preview:apps', file),
+    openApp: (file, id) => call('preview:open-app', file, id),
+    chooseApp: (file) => call('preview:choose-app', file),
+    // PDF pages are drawn by pdf.js in the renderer; it needs the bytes, not a
+    // file:// URL (the page cannot fetch local files outside the preview CSP).
+    read: (file) => call('outputs:pdf-data', file)
+  },
+
+  cobot: {
+    list: () => call('cobot:list'),
+    remove: (id) => call('cobot:remove', id),
+    save: (bot, grantOnCreate = false) => call('cobot:save', bot, grantOnCreate),
+    setManagement: (id, granted) => call('cobot:management', id, granted),
+    setProxyApproval: (id, categories) => call('cobot:proxy-approval', id, categories),
+    cancelAssignment: (id) => call('cobot:cancel-assignment', id),
+    archiveGroup: (id) => call('cobot:archive-group', id),
+    memoryHistory: (id) => call('cobot:memory-history', id),
+    restoreMemory: (id, versionId) => call('cobot:restore-memory', id, versionId),
+    runtimeInstructions: (id) => call('cobot:runtime-instructions', id),
+    grants: (id) => call('cobot:grants', id),
+    revokeGrant: (id, grantId) => call('cobot:revoke-grant', id, grantId),
+    quickOpen: () => call('cobot:quick-open'),
+    setQuickOpen: (enabled) => call('cobot:set-quick-open', enabled),
+    history: (id) => call('cobot:history', id),
+    send: (id, text) => call('cobot:send', id, text),
+    resolveApproval: (botId, id, allow) => call('cobot:approval', botId, id, allow),
+    resolveAssignment: (botId, id, allow) => call('cobot:task-assignment', botId, id, allow),
+    models: () => call('cobot:models'),
+    wakeSettings: () => call('cobot:wake-settings'),
+    saveWakeSettings: (input) => call('cobot:save-wake-settings', input),
+    wakeKey: () => call('cobot:wake-key'),
+    setAvatarImage: (id, pngBase64) => call('cobot:avatar-image', id, pngBase64),
+    privateChat: (botId, chatId) => call('cobot:private-chat', botId, chatId),
+    groups: () => call('cobot:groups'),
+    group: (id) => call('cobot:group', id),
+    defaultManager: () => call('cobot:default-manager'),
+    createGroup: (name, members, fields) => call('cobot:create-group', name, members, fields),
+    updateGroup: (id, fields) => call('cobot:update-group', id, fields),
+    postGroup: (id, text, mentions, clientMessageId, extra) => call('cobot:group-message', id, text, mentions, clientMessageId, extra)
+  },
+  automations: {
+    list: () => call('automations:list'),
+    runtime: () => call('automations:runtime'),
+    policy: () => call('automations:policy'),
+    savePolicy: (policy) => call('automations:save-policy', policy),
+    resolveApproval: (taskId, approvalId, decision) => call('automations:resolve-approval', taskId, approvalId, decision),
+    confirmReview: (taskId, runId) => call('automations:confirm-review', taskId, runId),
+    save: (task) => call('automations:save', task),
+    remove: (id) => call('automations:remove', id),
+    archive: (id) => call('automations:archive', id),
+    setEnabled: (id, enabled) => call('automations:set-enabled', id, enabled),
+    run: (id) => call('automations:run', id)
+  },
+
+  bg: {
+    list: (threadId) => call('bg:list', threadId || ''),
+    output: (id) => call('bg:output', id),
+    kill: (id) => call('bg:kill', id)
+  },
+
+  tools: {
+    list: (force) => call('tools:list', force),
+    installed: (id) => call('tools:installed', id),
+    install: (id) => call('tools:install', id),
+    uninstall: (id) => call('tools:uninstall', id),
+    launch: (id, cwd, model) => call('tools:launch', id, cwd, model)
+  },
+
+  screen: {
+    status: () => call('screen:status'),
+    install: () => call('screen:install'),
+    requestPermissions: () => call('screen:request-permissions'),
+    relaunch: () => call('screen:relaunch'),
+    indicatorInfo: () => call('screen:indicator-info'),
+    set: (patch) => call('screen:set', patch)
+  },
+  inspectBrowser: (guestId) => call('browser:inspect', guestId),
+  // The agent's in-app browser: the panel registers its <webview> guest and
+  // reports page changes, so the main process can drive that same tab.
+  browserAgent: {
+    ready: (payload) => call('browser:agent-ready', payload),
+    state: (payload) => call('browser:agent-state', payload),
+    closed: (payload) => call('browser:agent-closed', payload),
+    setActiveThread: (id) => call('browser:active-thread', id),
+    onOpen: subscribe('browser:agent-open'),
+    onClose: subscribe('browser:agent-close')
+  },
+
+  mcp: {
+    save: (list) => call('mcp:save', list),
+    status: () => call('mcp:status'),
+    test: (name) => call('mcp:test', name),
+    prepare: () => call('mcp:prepare'),
+    importConfig: (text) => call('mcp:import', text),
+    oauthLogin: (payload) => call('mcp:oauth-login', payload),
+    oauth: (payload) => call('mcp:oauth', payload),
+    oauthRefresh: (payload) => call('mcp:oauth-refresh', payload),
+    wecomStatus: () => call('wecom:status'),
+    wecomConnect: () => call('wecom:connect'),
+    wecomCancel: () => call('wecom:cancel'),
+    wecomDisconnect: () => call('wecom:disconnect')
+  },
+
+  capabilities: {
+    list: () => call('capabilities:list'),
+    reload: (id) => call('capabilities:reload', id),
+    trustHooks: () => call('capabilities:trust-hooks'),
+    allowCommand: (prefix) => call('capabilities:allow-command', prefix),
+    disallowCommand: (prefix) => call('capabilities:disallow-command', prefix)
+  },
+
+  notifications: {
+    list: () => call('notifications:list'),
+    refresh: () => call('notifications:refresh'),
+    push: (entry) => call('notifications:push', entry),
+    markRead: (ids) => call('notifications:mark-read', ids),
+    markThreadRead: (threadId) => call('notifications:mark-thread-read', threadId),
+    markAllRead: () => call('notifications:mark-all-read'),
+    clear: () => call('notifications:clear'),
+    permission: () => call('notifications:permission'),
+    test: () => call('notifications:test'),
+    openSystemSettings: () => call('notifications:open-settings')
+  },
+  agentMessages: { list: (threadId) => call('agent-message:list', threadId) },
+
+  // Pin / nesting / order of the sidebar; separate from projects so a lost
+  // layout file can never take folders or conversations with it.
+  sidebarLayout: {
+    get: () => call('sidebar-layout:get'),
+    save: (patch) => call('sidebar-layout:save', patch)
+  },
+
+  projects: {
+    list: () => call('projects:list'),
+    add: (dir) => call('projects:add', dir),
+    setFolders: (id, folders) => call('projects:set-folders', id, folders),
+    files: (options) => call('projects:files', options),
+    create: (name) => call('projects:create', name),
+    remove: (id) => call('projects:remove', id),
+    rename: (id, name) => call('projects:rename', id, name)
+  },
+
+  // Desktop pets and colour themes (Petdex packages, DSH plugins). Read-only
+  // lists; installing goes through the `dsh plugin` command and a confirmation
+  // dialog in the main process.
+  plugins: {
+    pets: () => call('plugins:pets'),
+    petImage: (key) => call('plugins:pet-image', key),
+    themes: () => call('plugins:themes'),
+    installed: () => call('plugins:installed'),
+    stage: () => call('plugins:stage'),
+    hostStatus: () => call('plugins:host-status'),
+    // Switching on always shows a confirmation in the main process.
+    hostEnable: (dir, on) => call('plugins:host-enable', dir, on),
+    hostContent: (dir, on) => call('plugins:host-content', dir, on),
+    hostLimit: (dir, tokens) => call('plugins:host-limit', dir, tokens),
+    hostNetwork: (dir, on) => call('plugins:host-network', dir, on),
+    hostRpc: (dir, endpoint, method, payload) => call('plugins:host-rpc', dir, endpoint, method, payload),
+    hostHttp: (dir, method, path, body) => call('plugins:host-http', dir, method, path, body),
+    commands: (threadId) => call('plugins:commands', threadId),
+    runCommand: (threadId, line, context) => call('plugins:run-command', threadId, line, context),
+    catalog: (opts) => call('plugins:catalog', opts),
+    install: (spec) => call('plugins:install', spec),
+    remove: (name) => call('plugins:remove', name),
+    openFolder: (kind) => call('plugins:open-folder', kind)
+  },
+
+  pickImages: () => call('dialog:pick-images'),
+  openFullDiskSettings: () => call('security:full-disk-settings'),
+  requestMicrophone: () => call('voice:microphone'),
+  windowsVoice: {
+    available: (language) => call('voice:windows-available', language),
+    transcribe: (language, samples) => call('voice:windows-transcribe', language, samples),
+    cancel: () => call('voice:windows-cancel')
+  },
+  pickFolder: () => call('dialog:pick-folder'),
+  pickDatabase: () => call('dialog:pick-database'),
+  pickFolders: () => call('dialog:pick-folders'),
+  saveImage: (dataUrl) => call('image:save', dataUrl),
+  savePastedFile: (name, bytes) => call('clipboard:save-file', name, bytes),
+  /** Absolute path of a File from a drop event ('' for non-file items). */
+  pathForFile: (file) => {
+    try {
+      return webUtils.getPathForFile(file) || '';
+    } catch (_) {
+      return '';
+    }
+  },
+  statPaths: (paths) => call('fs:stat-paths', paths),
+  openExternal: (url) => call('shell:open-external', url),
+  showInFolder: (p) => call('shell:show-in-folder', p),
+  openPath: (p) => call('shell:open-path', p),
+  copy: (text) => call('clipboard:write', text),
+
+  on: {
+    notification: subscribe('codex:notification'),
+    serverRequest: subscribe('codex:server-request'),
+    engineState: subscribe('engine:state'),
+    updateState: subscribe('updates:state'),
+    authChanged: subscribe('auth:changed'),
+    deviceLoginFailed: subscribe('auth:device-login-failed'),
+    menu: subscribe('menu:command'),
+    automationsChanged: subscribe('automations:changed'),
+    toolsChanged: subscribe('tools:changed'),
+    bgChanged: subscribe('bg:changed'),
+    claudeProgress: subscribe('claude:progress'),
+    claudeNotice: subscribe('claude:notice'),
+    geminiNotice: subscribe('gemini:notice'),
+    toolsProgress: subscribe('tools:progress'),
+    mcpRuntimeProgress: subscribe('mcp:runtime-progress'),
+    mcpOauthCompleted: subscribe('mcp:oauth-completed'),
+    mcpStartupStatus: subscribe('mcp:startup-status'),
+    wecomQr: subscribe('wecom:qr'),
+    screenInstallProgress: subscribe('screen:install-progress'),
+    wecomProgress: subscribe('wecom:progress'),
+    screenIndicator: subscribe('screen:indicator'),
+    screenFrame: subscribe('screen:frame'),
+    screenSource: subscribe('screen:source'),
+    linkOpen: subscribe('link:open'),
+    browserOpenTab: subscribe('browser:open-tab'),
+    browserAgentOpen: subscribe('browser:agent-open'),
+    browserAgentClose: subscribe('browser:agent-close'),
+    previewQuote: subscribe('preview:quote'),
+    openThread: subscribe('automation:open-thread'),
+    notificationNew: subscribe('notification:new'),
+    notificationChanged: subscribe('notification:changed'),
+    agentMessageReceived: subscribe('agent-message:received'),
+    retryUpdate: subscribe('retry:update'),
+    retryRecovered: subscribe('retry:recovered'),
+    retryExhausted: subscribe('retry:exhausted'),
+    contextWindows: subscribe('context:windows'),
+    contextRecovery: subscribe('context:recovery'),
+    languageChanged: subscribe('language:changed'),
+    pluginsChanged: subscribe('plugins:changed'),
+    pluginHostChanged: subscribe('plugins:host-changed'),
+    projectsChanged: subscribe('projects:changed'),
+    projectFileReceived: subscribe('projects:file-received')
+  }
+});

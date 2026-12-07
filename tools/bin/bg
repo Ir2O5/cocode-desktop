@@ -1,0 +1,5 @@
+#!/bin/sh
+# Background jobs must not inherit the agent's output connection.
+DIR="$(cd "$(dirname "$0")/.." && pwd)"
+if [ -z "$CODEXAGENT_ELECTRON" ]; then echo "bg: run this inside CoCode" >&2; exit 1; fi
+ELECTRON_RUN_AS_NODE=1 exec "$CODEXAGENT_ELECTRON" "$DIR/lib/bg.cjs" "$@"

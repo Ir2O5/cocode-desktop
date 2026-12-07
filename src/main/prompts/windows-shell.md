@@ -1,0 +1,14 @@
+# Windows shell
+
+This computer runs Windows. `exec_command` already runs the command through Windows PowerShell 5.1; do not wrap it in another `powershell -Command`.
+
+- Chain with `;`. `&&` and `||` do not exist in PowerShell 5.1; for "only if it worked" use `cmd1; if ($?) { cmd2 }`. No `head`, `grep`, `sed`, `export` or `2>/dev/null`: use `Select-Object -First N`, `Select-String`, `$env:NAME = "v"`, `2>$null`.
+- Quote every path in double quotes: user folders often contain spaces or Chinese characters.
+- PowerShell's prefix `&` is a call operator, not a background launcher: `& $commandPath "argument"` and `& "C:\folder with spaces\office.cmd" help` are valid foreground calls. Keep the executable path and arguments separate; do not pass a whole command line as the executable.
+- Prefer `apply_patch` when available. If writing through PowerShell is necessary, use a single-quoted here-string with its closing `'@` on a line by itself and an explicit UTF-8 encoding; POSIX heredocs (`<<'EOF'`) do not work here.
+- **For the web use `websearch "query"` to search and `webfetch URL` to read a page** (`--start N` for the next part, `-o file.pdf` to download). Both work under every permission mode, have a time limit and never stop for input.
+- Do not fetch pages with PowerShell or `curl.exe`. Under 默认权限 the sandbox cannot complete HTTPS for them (they fail at once with a TLS / "could not establish secure channel" error), and `curl`, `iwr` or `Invoke-WebRequest` without `-UseBasicParsing` stop to wait for a security confirmation nobody can answer, so the command hangs until it is killed (in PowerShell 5.1 `curl` is an alias of `Invoke-WebRequest`).
+- Short document scripts and focused checks run in the foreground. Long commands go to the background with `bgjob start --desc "..." --shell "command line"` and are read with `bgjob output ID --until-exit`; do not use `Start-Job` or `Start-Process` to detach work. POSIX-style trailing `&` is not supported in PowerShell 5.1; the prefix call operator above is allowed.
+- Silence alone does not prove a hang. Check whether the command completed, its exit code, stderr and expected output; for a running command, check its session/job status against the expected duration. Stop confirmed stalled work before starting a replacement. Never retry the same stuck request with small variations.
+- CoCode commands (`office`, `office-node`, `ocr`, `websearch`, `webfetch`, `edit`, `bgjob`, `dsh`) are `.cmd` files on PATH; call them by name.
+- If a bundled command fails, collect discovery and diagnostics in one call using `Get-Command office, office-node -ErrorAction SilentlyContinue`. For each invoked `.cmd` capture `$LASTEXITCODE` immediately, plus stderr; a later successful command can otherwise hide an earlier failure. Use `office-node` rather than searching for `node.exe`. Print only the relevant command paths and results, not the full environment.

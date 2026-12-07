@@ -1,0 +1,4 @@
+interface:
+  display_name: "反编译与逆向分析"
+  short_description: "反编译 Python 字节码、分析 Java 类与原生程序，检查打包代码和程序结构"
+  default_prompt: "使用 $decompile-toolkit 分析这个文件，识别格式并生成可读的代码或结构说明，保留原文件"

@@ -1,0 +1,5 @@
+#!/bin/sh
+# Run a Node.js script with the office libraries (exceljs, docx, pdf-lib, pptxgenjs, mammoth, jszip) on the module path.
+DIR="$(cd "$(dirname "$0")/.." && pwd)"
+if [ -z "$CODEXAGENT_ELECTRON" ]; then echo "office-node: 请在 CoCode 中使用此命令" >&2; exit 1; fi
+NODE_PATH="$DIR/node_modules" ELECTRON_RUN_AS_NODE=1 exec "$CODEXAGENT_ELECTRON" "$@"
