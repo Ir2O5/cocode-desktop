@@ -2134,7 +2134,8 @@ function wireEngine() {
     if (method === 'thread/tokenUsage/updated' && params && params.tokenUsage && params.threadId) {
       // Codex's own TokenUsage cannot say whether the provider reported cache
       // fields at all. The loopback proxy saw the response, so borrow its answer.
-      const proxy = loadSettings().authMode === 'apiKey' ? apiProxy : gatewayProxy;
+      // wireEngine() is module-level; the proxies live on the engine instance.
+      const proxy = loadSettings().authMode === 'apiKey' ? engine.apiProxy : engine.gatewayProxy;
       const reported = proxy && proxy.cacheReportedFor ? proxy.cacheReportedFor(params.threadId) : undefined;
       if (reported === true || reported === false) {
         params = { ...params, tokenUsage: { ...params.tokenUsage, cacheReported: reported } };
