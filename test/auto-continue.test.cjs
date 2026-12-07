@@ -42,6 +42,55 @@ test('a user stop, a completed turn, a missing flag and the native engines do no
   assert.strictEqual(A.shouldRecoverRepeat(looped(), { engine: 'gemini' }), false);
 });
 
+const truncated = (extra = {}) => ({
+  status: 'completed',
+  items: [
+    { type: 'userMessage', content: [{ type: 'text', text: '写一个报告' }] },
+    { type: 'agentMessage', text: '报告正文写到一半\n\n[连接中断，回复可能不完整]' }
+  ],
+  ...extra
+});
+
+test('a reply cut off by a dropped stream gets one continuation turn', () => {
+  assert.strictEqual(A.shouldRecoverTruncated(truncated(), {}), true);
+  assert.ok(A.isMarker(A.CONTINUE_PROMPT) && A.isTruncatedRecovery(A.CONTINUE_PROMPT));
+  assert.match(A.CONTINUE_PROMPT, /不要重复已经输出的部分/);
+  assert.strictEqual(A.shouldRecoverTruncated(truncated({ _interruptRequested: true }), {}), false);
+  assert.strictEqual(A.shouldRecoverTruncated(truncated(), { engine: 'claude' }), false);
+  assert.strictEqual(A.shouldRecoverTruncated(truncated(), { engine: 'gemini' }), false);
+  const again = {
+    status: 'completed',
+    items: [
+      { type: 'userMessage', content: [{ type: 'text', text: A.CONTINUE_PROMPT }] },
+      { type: 'agentMessage', text: '续写又断了\n\n[连接中断，回复可能不完整]' }
+    ]
+  };
+  assert.strictEqual(A.shouldRecoverTruncated(again, {}), false);
+});
+
+test('a cut-off marker is only recovered when it ends the final reply', () => {
+  const afterTool = truncated({
+    items: [
+      { type: 'userMessage', content: [{ type: 'text', text: '写一个报告' }] },
+      { type: 'agentMessage', text: '先说明一下\n\n[连接中断，回复可能不完整]' },
+      { type: 'toolCall', id: 'call_1' }
+    ]
+  });
+  assert.strictEqual(A.shouldRecoverTruncated(afterTool, {}), false);
+  const midText = truncated({
+    items: [
+      { type: 'userMessage', content: [{ type: 'text', text: '写一个报告' }] },
+      { type: 'agentMessage', text: '[连接中断，回复可能不完整]\n后面还有正文' }
+    ]
+  });
+  assert.strictEqual(A.shouldRecoverTruncated(midText, {}), false);
+});
+
+test('the app routes truncated replies through the continuation prompt', () => {
+  assert.ok(/shouldRecoverTruncated\(turn, view\.meta\)/.test(APP));
+  assert.ok(/sourceTurn\._truncatedReply \? window\.AutoContinue\.CONTINUE_PROMPT/.test(APP));
+});
+
 test('the announced-next-step carry-on is gone', () => {
   assert.strictEqual(A.shouldContinue, undefined);
   assert.strictEqual(A.PROMPT, undefined);

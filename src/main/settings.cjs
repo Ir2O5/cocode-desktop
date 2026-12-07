@@ -467,6 +467,10 @@ function normalizeMcpServers(list) {
       headers,
       enabledTools,
       approvalMode,
+      ...(startupTimeoutSec ? { startupTimeoutSec } : {}),
+      ...(toolTimeoutSec ? { toolTimeoutSec } : {}),
+      ...(m.supportsParallelToolCalls === true ? { supportsParallelToolCalls: true } : {}),
+      ...(scopes.length ? { scopes } : {}),
       ...(oauth ? { oauth } : {})
     });
   }
