@@ -4,6 +4,7 @@
   <p>面向软件开发与日常办公的跨平台桌面智能体工作台</p>
   <p>简体中文 | <a href="README.en.md">English</a></p>
   <p>
+    <a href="#界面预览">界面预览</a> ·
     <a href="#快速开始">快速开始</a> ·
     <a href="#核心能力">核心能力</a> ·
     <a href="#设计取舍">设计取舍</a> ·
@@ -44,6 +45,10 @@ CoCode 是一个基于 Electron 构建的桌面智能体应用（独立产品，
 <img width="100%" alt="模型按家族聚合" src="docs/screenshots/model-families.png">
 
 **模型选择按家族聚合。** Claude、GPT、Gemini、DeepSeek、Qwen、Kimi、GLM、MiniMax 各自成组，先选家族再选具体模型，推理强度在同一面板调整。
+
+<img width="100%" alt="按模型家族挂载提示词" src="docs/screenshots/prompts.png">
+
+**提示词按模型家族分别挂载。** 系统级规则所有模型共享；每个家族可以单独覆盖工具方言与工作流习惯。文件就是普通 Markdown，保存后对新对话生效。
 
 <img width="100%" alt="缓存命中与上下文构成" src="docs/screenshots/cache-hit.png">
 

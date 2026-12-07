@@ -4,6 +4,7 @@
   <p>Cross-platform desktop agent workbench for software development and everyday office work</p>
   <p><a href="README.md">简体中文</a> | English</p>
   <p>
+    <a href="#interface-preview">Interface Preview</a> ·
     <a href="#quick-start">Quick Start</a> ·
     <a href="#core-capabilities">Capabilities</a> ·
     <a href="#design-choices">Design Choices</a> ·
@@ -44,6 +45,10 @@ CoCode is an Electron-based desktop agent application (an independent product, n
 <img width="100%" alt="Models grouped by family" src="docs/screenshots/model-families.png">
 
 **Models are grouped by family.** Claude, GPT, Gemini, DeepSeek, Qwen, Kimi, GLM, and MiniMax each have their own group; pick a family, then a model, and adjust reasoning effort in the same panel.
+
+<img width="100%" alt="Per-family prompt mounts" src="docs/screenshots/prompts.png">
+
+**Prompts mount per model family.** Shared system rules apply to every model; each family can override its tool dialect and workflow habits. The files are plain Markdown and take effect on the next conversation.
 
 <img width="100%" alt="Cache hit and context breakdown" src="docs/screenshots/cache-hit.png">
 
