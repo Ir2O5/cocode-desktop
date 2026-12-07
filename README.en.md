@@ -29,19 +29,29 @@ CoCode is an Electron-based desktop agent application (an independent product, n
 
 > Screenshots use a demo project and demo conversations; the UI is rendered by the real client.
 
-| Workbench & conversations | File management & preview |
-| --- | --- |
-| ![Workbench](docs/screenshots/conversation.png) | ![File preview](docs/screenshots/file-preview.png) |
+<img width="100%" alt="Workbench and conversations" src="docs/screenshots/conversation.png">
 
-| Outputs panel | Models grouped by family |
-| --- | --- |
-| ![Outputs](docs/screenshots/outputs.png) | ![Model families](docs/screenshots/model-families.png) |
+**Projects, conversations, and the active chat live in one workbench.** The left column groups chats by project; opening a file, an output, or a web page never takes you away from the conversation. The project and messages shown are demo data.
 
-| Cache hit & context breakdown | Per-family prompt mounts |
-| --- | --- |
-| ![Cache hit](docs/screenshots/cache-hit.png) | ![Prompts](docs/screenshots/prompts.png) |
+<img width="100%" alt="File management and preview" src="docs/screenshots/file-preview.png">
 
-![CoBot workbench](docs/screenshots/cobot.png)
+**The file tree sits inside the right panel.** Open code or documents in place, then edit, reveal in folder, or open with the default app from the same row — no trip to Finder or an external editor.
+
+<img width="100%" alt="Outputs panel" src="docs/screenshots/outputs.png">
+
+**Files created or changed in each turn collect under Outputs.** New and modified files are labelled, and every item opens for review, preview, or annotation, so long sessions do not bury their own artifacts.
+
+<img width="100%" alt="Models grouped by family" src="docs/screenshots/model-families.png">
+
+**Models are grouped by family.** Claude, GPT, Gemini, DeepSeek, Qwen, Kimi, GLM, and MiniMax each have their own group; pick a family, then a model, and adjust reasoning effort in the same panel.
+
+<img width="100%" alt="Cache hit and context breakdown" src="docs/screenshots/cache-hit.png">
+
+**The context ring shows window usage, composition, and session cache hit rate.** Cache fields are only shown when the upstream reports them; an unreported cache is never presented as a zero hit, and the compaction threshold can be tuned per conversation.
+
+<img width="100%" alt="CoBot workbench" src="docs/screenshots/cobot.png">
+
+**Every CoBot has its own persona, avatar, workspace, and permission boundary.** Chat one-to-one or coordinate in a group; long-running work moves to the background without blocking the main conversation.
 
 ---
 

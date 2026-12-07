@@ -29,19 +29,29 @@ CoCode 是一个基于 Electron 构建的桌面智能体应用（独立产品，
 
 > 截图使用演示项目与演示对话，界面由真实客户端渲染。
 
-| 工作台与会话 | 文件管理与预览 |
-| --- | --- |
-| ![工作台](docs/screenshots/conversation.png) | ![文件预览](docs/screenshots/file-preview.png) |
+<img width="100%" alt="工作台与会话" src="docs/screenshots/conversation.png">
 
-| 成果面板 | 模型选择按家族聚合 |
-| --- | --- |
-| ![成果](docs/screenshots/outputs.png) | ![模型家族](docs/screenshots/model-families.png) |
+**项目、会话和对话在同一个工作台里。** 左侧按项目分组，右侧保持当前任务；打开文件、成果或网页时不会离开对话。截图中的项目与消息均为演示数据。
 
-| 缓存命中与上下文构成 | 按模型家族挂载提示词 |
-| --- | --- |
-| ![缓存命中](docs/screenshots/cache-hit.png) | ![提示词](docs/screenshots/prompts.png) |
+<img width="100%" alt="文件管理与预览" src="docs/screenshots/file-preview.png">
 
-![CoBot 独立工作台](docs/screenshots/cobot.png)
+**文件树直接嵌在右侧面板。** 点开代码或文档即可预览，编辑、在文件夹中显示、用默认应用打开都在同一行完成，不需要切换到 Finder 或编辑器。
+
+<img width="100%" alt="成果面板" src="docs/screenshots/outputs.png">
+
+**每轮生成或修改的文件会自动收进「成果」。** 按“新建 / 已修改”标记，点开就能继续查看、预览或批注，长会话里也不会找不到产物。
+
+<img width="100%" alt="模型按家族聚合" src="docs/screenshots/model-families.png">
+
+**模型选择按家族聚合。** Claude、GPT、Gemini、DeepSeek、Qwen、Kimi、GLM、MiniMax 各自成组，先选家族再选具体模型，推理强度在同一面板调整。
+
+<img width="100%" alt="缓存命中与上下文构成" src="docs/screenshots/cache-hit.png">
+
+**上下文环显示窗口占用、构成和会话缓存命中率。** 缓存字段由上游明确报告；未报告时不会伪装成零命中，压缩阈值也可以按对话单独调整。
+
+<img width="100%" alt="CoBot 独立工作台" src="docs/screenshots/cobot.png">
+
+**CoBot 有独立的人设、头像、工作区和权限边界。** 可以单独聊天，也可以在群聊里协作；长任务可以转后台继续跑，主对话不被阻塞。
 
 ---
 
