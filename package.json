@@ -111,7 +111,17 @@
         "to": "office-runtime/node_modules",
         "filter": [
           "**/*",
-          "!**/.bin/**"
+          "!**/.bin/**",
+          "!**/.env*",
+          "!**/*.bak*",
+          "!**/*.log",
+          "!**/auth.json",
+          "!**/account.json",
+          "!**/credentials.json",
+          "!**/sticky_store.json",
+          "!**/cache_ledger.json",
+          "!**/model_catalog.json",
+          "!**/MEMORY*.md"
         ]
       },
       {
