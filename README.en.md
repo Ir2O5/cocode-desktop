@@ -2,6 +2,7 @@
   <img src="build/icon.png" width="108" height="108" alt="CoCode Desktop" />
   <h1>CoCode Desktop</h1>
   <p>Cross-platform desktop client for AI-assisted development and document work</p>
+  <p><strong>Free client · Bring your own API key, or run on CoCode credits</strong></p>
   <p><a href="README.md">简体中文</a> | English</p>
   <p>
     <a href="#interface-preview">Interface Preview</a> ·
@@ -17,6 +18,7 @@
     <img src="https://img.shields.io/badge/Electron-33-47848F?style=flat-square&logo=electron&logoColor=white" alt="Electron 33" />
     <img src="https://img.shields.io/badge/Node.js-22-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node.js 22" />
     <img src="https://img.shields.io/badge/License-Source--Available-lightgrey?style=flat-square" alt="Source-Available" />
+    <img src="https://img.shields.io/badge/BYOK-supported-2ea44f?style=flat-square" alt="Bring your own API key" />
   </p>
 </div>
 

@@ -2,6 +2,7 @@
   <img src="build/icon.png" width="108" height="108" alt="CoCode Desktop" />
   <h1>CoCode Desktop</h1>
   <p>跨平台桌面 AI 编程与办公客户端</p>
+  <p><strong>客户端免费 · 支持自带第三方 API Key，也可使用 CoCode 额度</strong></p>
   <p>简体中文 | <a href="README.en.md">English</a></p>
   <p>
     <a href="#界面预览">界面预览</a> ·
@@ -17,6 +18,7 @@
     <img src="https://img.shields.io/badge/Electron-33-47848F?style=flat-square&logo=electron&logoColor=white" alt="Electron 33" />
     <img src="https://img.shields.io/badge/Node.js-22-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node.js 22" />
     <img src="https://img.shields.io/badge/License-Source--Available-lightgrey?style=flat-square" alt="Source-Available" />
+    <img src="https://img.shields.io/badge/BYOK-supported-2ea44f?style=flat-square" alt="Bring your own API key" />
   </p>
 </div>
 
