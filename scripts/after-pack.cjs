@@ -63,13 +63,19 @@ exports.default = async function afterPack(context, { copyClaude = copyClaudeBun
   const identity = pickIdentity();
   if (identity) {
     try {
-      execFileSync('codesign', ['--force', '--deep', '--sign', identity, '--identifier', id, appPath], { stdio: 'inherit' });
+      // Hardened Runtime needs the JIT/audio/Apple-Events entitlements, or the
+      // app crashes on launch after notarization.
+      const entitlements = path.join(__dirname, '..', 'build', 'entitlements.mac.plist');
+      execFileSync('codesign', ['--force', '--deep', '--sign', identity, '--identifier', id, '--options', 'runtime', '--timestamp', '--entitlements', entitlements, appPath], { stdio: 'inherit' });
       execFileSync('codesign', ['--verify', '--deep', '--strict', appPath], { stdio: 'inherit' });
       console.log(`[after-pack] signed ${appName} with "${identity}" — keychain approvals will survive rebuilds`);
       return;
     } catch (err) {
       console.error(`[after-pack] signing with "${identity}" failed, falling back to ad-hoc:`, err.message);
     }
+  }
+  if (process.env.COCODE_NOTARY_REQUIRED === '1') {
+    throw new Error('[after-pack] no Developer ID Application certificate; refusing to build an un-notarizable release');
   }
   try {
     execFileSync('codesign', ['--force', '--deep', '--sign', '-', '--identifier', id, appPath], { stdio: 'inherit' });
@@ -87,8 +93,12 @@ function pickIdentity() {
   try {
     const out = execFileSync('security', ['find-identity', '-v', '-p', 'codesigning'], { encoding: 'utf-8' });
     // Lines look like:  1) HASH "iPhone Distribution: Name (TEAM)"
-    const match = out.match(/\d+\)\s+[0-9A-F]{40}\s+"([^"]+)"/);
-    return match ? match[1] : '';
+    const names = [...out.matchAll(/\d+\)\s+[0-9A-F]{40}\s+"([^"]+)"/g)].map((m) => m[1]);
+    // A Mac app can only be notarized with a Developer ID Application
+    // certificate. An iOS distribution certificate looks valid to codesign but
+    // is rejected by the notary service, so keep looking instead of taking the
+    // first identity in the keychain.
+    return names.find((name) => name.startsWith('Developer ID Application:')) || '';
   } catch (_) {
     return '';
   }
