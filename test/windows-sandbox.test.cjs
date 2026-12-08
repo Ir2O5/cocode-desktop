@@ -97,12 +97,25 @@ test('Gemini: the shell patch wraps the spawn in codex sandbox and fails closed'
 
 test('win-sandbox builds a codex sandbox call with unelevated mode and writable roots', () => {
   const { wrapperFor } = require('../src/main/win-sandbox.cjs');
-  const app = { isPackaged: false };
-  const w = wrapperFor(app, ['-c', 'sandbox_mode="workspace-write"'], ['C:\\work\\out']);
-  assert.ok(path.basename(w.executable).startsWith('codex'));
-  assert.strictEqual(w.args[0], 'sandbox');
-  assert.ok(w.args.includes('windows.sandbox="unelevated"'));
-  assert.ok(w.args.includes('sandbox_workspace_write.writable_roots=["C:\\\\work\\\\out"]'));
+  // The wiring under test is platform-independent; only the codex binary lookup
+  // is not. Give it one on PATH instead of depending on a Windows install.
+  const binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cocode-codex-bin-'));
+  const exe = path.join(binDir, process.platform === 'win32' ? 'codex.exe' : 'codex');
+  fs.writeFileSync(exe, '');
+  fs.chmodSync(exe, 0o755);
+  const previousPath = process.env.PATH;
+  process.env.PATH = `${binDir}${path.delimiter}${previousPath || ''}`;
+  try {
+    const app = { isPackaged: false };
+    const w = wrapperFor(app, ['-c', 'sandbox_mode="workspace-write"'], ['C:\\work\\out']);
+    assert.ok(path.basename(w.executable).startsWith('codex'));
+    assert.strictEqual(w.args[0], 'sandbox');
+    assert.ok(w.args.includes('windows.sandbox="unelevated"'));
+    assert.ok(w.args.includes('sandbox_workspace_write.writable_roots=["C:\\\\work\\\\out"]'));
+  } finally {
+    process.env.PATH = previousPath;
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
 });
 
 test('Claude: Windows runs bash through PowerShell with the sandbox env', () => {

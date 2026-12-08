@@ -18,9 +18,15 @@
  */
 
 const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
 const path = require('path');
 
 const ROOT = path.join(__dirname, '..');
+// Settings live under CODEX_AGENT_HOME. Isolate the test from this machine's
+// saved interface language, otherwise the expected display names depend on who
+// runs the suite.
+process.env.CODEX_AGENT_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'cocode-skills-'));
 const { SkillsService } = require(path.join(ROOT, 'src/main/skills.cjs'));
 const BUNDLED = path.join(ROOT, 'skills');
 

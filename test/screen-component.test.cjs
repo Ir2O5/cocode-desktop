@@ -58,6 +58,12 @@ test('the server manifest carries the driver for all six platforms', () => {
 test('a new server manifest reaches clients within minutes despite the CDN', () => {
   // Cloudflare keeps /tools/manifest.json for hours; the query bucket bypasses that.
   assert.ok(/v=\$\{Math\.floor\(Date\.now\(\) \/ MANIFEST_TTL_MS\)\}/.test(read('src/main/native-tools.cjs')));
+  // The deploy script carries the production host and stays out of the public
+  // checkout; assert its contents only when it is there.
+  if (!fs.existsSync(path.join(ROOT, 'native-tools/deploy-to-server.sh'))) {
+    process.stdout.write('  skip deploy-script check (private server script not in this checkout)\n');
+    return;
+  }
   assert.ok(/SERVER_HOST="\$\{1:-172\.96\.19\.225\}"/.test(read('native-tools/deploy-to-server.sh')), 'deploys to the cocode.one host');
 });
 
