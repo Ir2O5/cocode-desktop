@@ -107,6 +107,14 @@
         ]
       },
       {
+        "from": "office-runtime/node_modules",
+        "to": "office-runtime/node_modules",
+        "filter": [
+          "**/*",
+          "!**/.bin/**"
+        ]
+      },
+      {
         "from": "skills",
         "to": "skills",
         "filter": [
