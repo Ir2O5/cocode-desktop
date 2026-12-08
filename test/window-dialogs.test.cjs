@@ -136,6 +136,44 @@ const tick = () => new Promise((r) => setImmediate(r));
     await p;
   });
 
+  await test('dialogs remember the last directory (Electron 43 defaults to Downloads)', async () => {
+    const seen = [];
+    const queue = [];
+    const record = (method) => async (a, b) => {
+      const opts = b === undefined ? a : b;
+      seen.push({ method, opts });
+      return queue.shift();
+    };
+    const dialog = {
+      showOpenDialog: record('open'),
+      showSaveDialog: record('save'),
+      showMessageBox: async () => ({ response: 0 })
+    };
+    const d = createWindowDialogs({ dialog, getWindow: () => fakeWindow() });
+
+    queue.push({ canceled: false, filePaths: ['/tmp/proj'] });
+    await d.open({ properties: ['openDirectory'] }, 'a');
+    queue.push({ canceled: false, filePaths: ['/tmp/proj2'] });
+    await d.open({ properties: ['openDirectory'] }, 'b');
+    assert.strictEqual(seen[1].opts.defaultPath, '/tmp/proj');
+
+    queue.push({ canceled: false, filePaths: ['/tmp/proj2/file.txt'] });
+    await d.open({ properties: ['openFile'] }, 'c');
+    queue.push({ canceled: false, filePaths: ['/tmp/proj2/file2.txt'] });
+    await d.open({ properties: ['openFile'] }, 'd');
+    assert.strictEqual(seen[3].opts.defaultPath, '/tmp/proj2');
+
+    queue.push({ canceled: false, filePath: '/tmp/out/report.md' });
+    await d.save({}, 'e');
+    queue.push({ canceled: false, filePath: '/tmp/out/report2.md' });
+    await d.save({}, 'f');
+    assert.strictEqual(seen[5].opts.defaultPath, '/tmp/out');
+
+    queue.push({ canceled: true, filePaths: [] });
+    await d.open({ defaultPath: '/explicit', properties: ['openDirectory'] }, 'g');
+    assert.strictEqual(seen[6].opts.defaultPath, '/explicit');
+  });
+
   console.log(`window-dialogs: ${passed} passed, ${failures.length} failed`);
   if (failures.length) {
     for (const f of failures) console.error(f);

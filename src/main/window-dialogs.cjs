@@ -17,6 +17,8 @@
  * front, where the open one is.
  */
 
+const path = require('path');
+
 const CANCELLED = {
   showOpenDialog: () => ({ canceled: true, filePaths: [] }),
   showSaveDialog: () => ({ canceled: true, filePath: '' })
@@ -29,6 +31,10 @@ const CANCELLED = {
 function createWindowDialogs({ dialog, getWindow }) {
   let tail = Promise.resolve();
   const busy = new Set();
+  // Electron 43 stopped letting the OS remember the last-used directory: when
+  // defaultPath is absent the dialog now opens in Downloads. Keep the old
+  // behaviour by remembering the last choice ourselves and feeding it back.
+  let lastDir = '';
 
   const live = () => {
     const w = getWindow();
@@ -43,6 +49,22 @@ function createWindowDialogs({ dialog, getWindow }) {
     w.focus();
   }
 
+  function withRememberedPath(method, opts) {
+    if (method === 'showMessageBox') return opts;
+    const next = { ...(opts || {}) };
+    if (!next.defaultPath && lastDir) next.defaultPath = lastDir;
+    return next;
+  }
+
+  function remember(method, opts, result) {
+    if (!result || result.canceled) return;
+    const file = method === 'showSaveDialog' ? result.filePath : (result.filePaths || [])[0];
+    if (!file) return;
+    const wantsDir = method === 'showOpenDialog'
+      && Array.isArray(opts && opts.properties) && opts.properties.includes('openDirectory');
+    lastDir = wantsDir ? file : path.dirname(file);
+  }
+
   function run(method, opts, key) {
     if (key && busy.has(key)) {
       toFront();
@@ -51,12 +73,16 @@ function createWindowDialogs({ dialog, getWindow }) {
     if (key) busy.add(key);
     // Without a window there is no sheet to collide with, but keeping the order
     // costs nothing and keeps the rule simple.
+    const callOpts = withRememberedPath(method, opts);
     const turn = tail.then(() => {
       const w = live();
-      return w ? dialog[method](w, opts) : dialog[method](opts);
+      return w ? dialog[method](w, callOpts) : dialog[method](callOpts);
     });
     tail = turn.catch(() => {});
-    return turn.finally(() => { if (key) busy.delete(key); });
+    return turn.then((result) => {
+      remember(method, opts, result);
+      return result;
+    }).finally(() => { if (key) busy.delete(key); });
   }
 
   return {
