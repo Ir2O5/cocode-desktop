@@ -1175,7 +1175,7 @@
     const fwd = h('button.mini-btn', { type: 'button', title: tr('前进'), html: icon('chevronRight') });
     const reload = h('button.mini-btn', { type: 'button', title: tr('刷新'), html: icon('refresh') });
     const addr = h('input.browser-addr', { type: 'text', value: tab.url, spellcheck: false, placeholder: tr('搜索或输入网址') });
-    const mobile = h('button.mini-btn', { type: 'button', title: tr('切换到手机模式'), html: icon('phone') });
+    const mobile = h('button.mini-btn', { type: 'button', title: tr('请求移动端网页'), html: icon('phone') });
     const inspect = h('button.mini-btn.browser-inspect', { type: 'button', title: tr('网页开发者工具'), 'aria-label': tr('网页开发者工具'), html: icon('terminal'), disabled: true });
     const ext = h('button.mini-btn', { type: 'button', title: tr('用默认浏览器打开'), html: icon('globe') });
     bar.append(back, fwd, reload, addr, mobile, inspect, ext);
@@ -1196,16 +1196,7 @@
     const phoneBody = h('div.browser-phone-body');
     const phoneScreen = h('div.browser-phone-screen');
     const phoneViewport = h('div.browser-phone-viewport');
-    const phoneStatus = h('div.browser-phone-status', { 'aria-hidden': 'true' });
-    const clock = new Date();
-    phoneStatus.innerHTML = `
-      <span class="browser-phone-time">${clock.getHours()}:${String(clock.getMinutes()).padStart(2, '0')}</span>
-      <span class="browser-phone-status-icons">
-        <svg viewBox="0 0 17.1 3.6" fill="currentColor" aria-hidden="true"><rect x="0" y=".9" width="2.3" height="1.8" rx=".9"/><rect x="3.7" y=".9" width="2.3" height="1.8" rx=".9"/><rect x="7.4" y=".9" width="2.3" height="1.8" rx=".9"/><rect x="11.1" y=".9" width="2.3" height="1.8" rx=".9"/><rect x="14.8" y=".9" width="2.3" height="1.8" rx=".9"/></svg>
-        <svg viewBox="0 0 17 12.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M1.35 5.05a10.7 10.7 0 0 1 14.3 0"/><path d="M4.35 8.2a6.1 6.1 0 0 1 8.3 0"/><circle cx="8.5" cy="11.3" r="1.05" fill="currentColor" stroke="none"/></svg>
-        <svg viewBox="0 0 27 13.5" fill="none" stroke="currentColor" aria-hidden="true"><rect x=".7" y=".7" width="24.1" height="12.1" rx="4" stroke-width="1.4"/><rect x="2.2" y="2.2" width="21.1" height="9.1" rx="2.4" fill="currentColor" stroke="none"/><path d="M26 4.8v3.9" stroke-width="1.6" stroke-linecap="round"/></svg>
-      </span>`;
-    phoneViewport.append(view, phoneStatus, h('span.browser-phone-island', { 'aria-hidden': 'true' }));
+    phoneViewport.append(view);
     phoneScreen.appendChild(phoneViewport);
     phoneBody.appendChild(phoneScreen);
     phone.appendChild(phoneBody);
@@ -1310,7 +1301,7 @@
     const applyMode = () => {
       pane.classList.toggle('mobile-mode', Boolean(tab.mobile));
       mobile.classList.toggle('active', Boolean(tab.mobile));
-      mobile.title = tab.mobile ? tr('切换到桌面模式') : tr('切换到手机模式');
+      mobile.title = tab.mobile ? tr('请求桌面网页') : tr('请求移动端网页');
       mobile.setAttribute('aria-pressed', tab.mobile ? 'true' : 'false');
     };
     mobile.addEventListener('click', async () => {

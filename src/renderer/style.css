@@ -1540,7 +1540,8 @@ a.md-path { color: var(--link); cursor: pointer; }
 
 /* In-app browser tab: address bar pinned above a full-bleed <webview>. */
 .browser-bar { display: flex; align-items: center; gap: 4px; padding: 8px 10px; border-bottom: 1px solid var(--border); flex-shrink: 0; }
-.browser-bar .browser-inspect:not(:disabled) { color: var(--text); background: var(--bg-hover); }
+.browser-bar .browser-inspect:not(:disabled) { color: var(--text); }
+.browser-bar .browser-inspect:not(:disabled):hover { background: var(--bg-hover); }
 .browser-bar .browser-inspect:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
 .browser-addr {
   flex: 1; min-width: 0; height: 28px; padding: 0 10px;
@@ -1593,11 +1594,14 @@ a.md-path { color: var(--link); cursor: pointer; }
    curvature transition on each side. The clips live in panel.js. */
 .panel-pane.mobile-mode .panel-webview-holder {
   justify-content: center; align-items: center; box-sizing: border-box;
-  padding: 18px 16px; background: var(--bg-subtle);
+  padding: 18px 16px; background: var(--bg-subtle); container-type: size;
 }
 .panel-pane.mobile-mode .browser-phone {
-  display: block; position: relative; flex: 0 1 404px; width: 404px; max-width: 100%;
-  height: min(100%, 858px); min-height: 0;
+  display: block; position: relative; flex: none;
+  /* Keep the phone at 404:858 no matter how wide the panel is dragged. */
+  --phone-h: min(858px, 100cqh, calc(100cqw * 858 / 404));
+  height: var(--phone-h); width: calc(var(--phone-h) * 404 / 858);
+  min-height: 0;
   filter: drop-shadow(0 32px 44px rgba(0, 0, 0, .34)) drop-shadow(0 6px 14px rgba(0, 0, 0, .2));
 }
 .panel-pane.mobile-mode .browser-phone-body {
@@ -1636,31 +1640,6 @@ a.md-path { color: var(--link); cursor: pointer; }
 .panel-pane.mobile-mode .browser-phone::after {
   right: -2px; top: 208px; height: 92px;
 }
-
-/* iOS status bar: 54 pt tall, 50 pt from the left edge, glyph baseline at
-   35 pt. The white glyphs use difference blending so they invert over the
-   page exactly like the system bar. */
-.panel-pane.mobile-mode .browser-phone-status {
-  position: absolute; inset: 0 0 auto; z-index: 3; height: 54px;
-  display: flex; align-items: center; justify-content: space-between;
-  padding: 4px 30px 0 34px; box-sizing: border-box; pointer-events: none;
-  color: #fff; font-size: 17px; font-weight: 600; letter-spacing: -.02em;
-  mix-blend-mode: difference;
-}
-.panel-pane.mobile-mode .browser-phone-time {
-  position: relative; top: -2px; font-variant-numeric: tabular-nums;
-}
-.panel-pane.mobile-mode .browser-phone-island {
-  position: absolute; left: 50%; top: 11px; z-index: 4; width: 126px; height: 37px;
-  margin-left: -63px; border-radius: 20px; background: #050506;
-}
-.panel-pane.mobile-mode .browser-phone-status-icons {
-  display: flex; align-items: center; gap: 7px; height: 14px;
-}
-.panel-pane.mobile-mode .browser-phone-status-icons svg { display: block; height: auto; width: auto; }
-.panel-pane.mobile-mode .browser-phone-status-icons svg:nth-child(1) { width: 17px; }
-.panel-pane.mobile-mode .browser-phone-status-icons svg:nth-child(2) { width: 17px; }
-.panel-pane.mobile-mode .browser-phone-status-icons svg:nth-child(3) { width: 26px; }
 
 /* A box annotation inside a page. The box lives in the page; this card is the
    note editor in the panel, anchored beside it. */
