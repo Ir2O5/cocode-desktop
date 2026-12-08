@@ -1,15 +1,15 @@
 <div align="center">
   <img src="build/icon.png" width="108" height="108" alt="CoCode Desktop" />
   <h1>CoCode Desktop</h1>
-  <p>面向软件开发与日常办公的跨平台桌面智能体工作台</p>
+  <p>跨平台桌面 AI 编程与办公客户端</p>
   <p>简体中文 | <a href="README.en.md">English</a></p>
   <p>
     <a href="#界面预览">界面预览</a> ·
+    <a href="#主要功能">主要功能</a> ·
+    <a href="#架构说明">架构说明</a> ·
     <a href="#快速开始">快速开始</a> ·
-    <a href="#核心能力">核心能力</a> ·
-    <a href="#设计取舍">设计取舍</a> ·
-    <a href="#源码导航">源码导航</a> ·
-    <a href="#已知边界">已知边界</a> ·
+    <a href="#目录结构">目录结构</a> ·
+    <a href="#当前限制">当前限制</a> ·
     <a href="#许可与致谢">许可与致谢</a>
   </p>
   <p>
@@ -20,90 +20,92 @@
   </p>
 </div>
 
-CoCode 是一个基于 Electron 构建的桌面智能体应用（独立产品，并非任何模型提供方的官方客户端）。它把多模型原生内核适配、三平台沙箱隔离、代码与办公文档预览、内置浏览器以及多角色协作（CoBot）整合到同一个工作台内。
+CoCode 是一个基于 Electron 的桌面智能体客户端（独立开发，非任何模型厂商的官方应用）。它把 Codex、Claude、Gemini 等命令行智能体引擎、跨平台权限沙箱、代码与办公文档预览、内置浏览器以及多角色协作（CoBot）集成到同一个窗口里，减少在终端、编辑器和文档工具之间频繁切换的成本。
 
 > [!NOTE]
-> **授权与仓库边界**：本仓库为 CoCode 桌面端的**源码可见（Source-Available）发布候选**，不含服务端、账号数据、模型权重及预编译引擎二进制文件。
-> 官方桌面客户端免费供个人与企业用于日常工作和商业项目交付，支持在设置中使用自有第三方 API Key，不要求购买平台额度；未经权利人事先书面授权，不得商业分发、白标贴牌，或移除/替换官方商业入口、品牌与版权标识后再向第三方分发。详见 [LICENSE.md](LICENSE.md) 与 [licenses/NOTICE.md](licenses/NOTICE.md)。
+> **授权与仓库说明**：本仓库是 CoCode 桌面端的**源码可见（Source-Available）发布快照**，不包含服务端代码、账号数据、模型权重及预编译引擎二进制文件。
+> 官方桌面客户端免费用于个人与企业日常工作及商业项目交付，支持在设置中填写自有第三方 API Key，不强制购买平台额度；未经权利人事先书面授权，不得进行商业分发、白标贴牌，或移除、替换官方入口、品牌与版权标识后再向第三方分发。完整条款见 [LICENSE.md](LICENSE.md) 与 [licenses/NOTICE.md](licenses/NOTICE.md)。
 
 ## 界面预览
 
-> 截图使用演示项目与演示对话，界面由真实客户端渲染。
+> 以下截图均来自真实客户端渲染，所示项目与对话为演示数据。
 
-<img width="100%" alt="工作台与会话" src="docs/screenshots/conversation.png">
+<img width="100%" alt="项目与会话窗口" src="docs/screenshots/conversation.png">
 
-**项目、会话和对话在同一个工作台里。** 左侧按项目分组，右侧保持当前任务；打开文件、成果或网页时不会离开对话。截图中的项目与消息均为演示数据。
+左侧按项目归类会话，右侧保留当前对话流；查看代码、文档或网页时在侧边标签页打开，不打断当前工作区上下文。
 
-<img width="100%" alt="文件管理与预览" src="docs/screenshots/file-preview.png">
+<img width="100%" alt="右侧文件树与本地预览" src="docs/screenshots/file-preview.png">
 
-**文件树直接嵌在右侧面板。** 点开代码或文档即可预览，编辑、在文件夹中显示、用默认应用打开都在同一行完成，不需要切换到 Finder 或编辑器。
+工作区文件树直接嵌在右侧面板中，支持原地预览代码与常见文档，也可以在同一行完成编辑、定位文件夹或用系统默认应用打开。
 
-<img width="100%" alt="成果面板" src="docs/screenshots/outputs.png">
+<img width="100%" alt="本轮产物自动归档" src="docs/screenshots/outputs.png">
 
-**每轮生成或修改的文件会自动收进「成果」。** 按“新建 / 已修改”标记，点开就能继续查看、预览或批注，长会话里也不会找不到产物。
+每轮对话新建或修改的文件会自动归入「成果」列表并标注状态，长会话中不需要向上翻找路径即可查看、预览或批注。
 
-<img width="100%" alt="模型按家族聚合" src="docs/screenshots/model-families.png">
+<img width="100%" alt="按家族分组的模型选择器" src="docs/screenshots/model-families.png">
 
-**模型选择按家族聚合。** Claude、GPT、Gemini、DeepSeek、Qwen、Kimi、GLM、MiniMax 各自成组，先选家族再选具体模型，推理强度在同一面板调整。
+模型按所属家族（Claude、GPT、Gemini、DeepSeek、Qwen、Kimi、GLM、MiniMax）分组展示，选定模型后可在同一面板调整推理强度。
 
-<img width="100%" alt="按模型家族挂载提示词" src="docs/screenshots/prompts.png">
+<img width="100%" alt="按模型家族分别配置提示词" src="docs/screenshots/prompts.png">
 
-**提示词按模型家族分别挂载。** 系统级规则所有模型共享；每个家族可以单独覆盖工具方言与工作流习惯。文件就是普通 Markdown，保存后对新对话生效。
+系统规则由所有模型共用，针对不同模型家族的工作流与工具习惯可以分别挂载独立的 Markdown 提示词，修改保存后在新对话中生效。
 
-<img width="100%" alt="缓存命中与上下文构成" src="docs/screenshots/cache-hit.png">
+<img width="100%" alt="上下文占用与缓存命中率" src="docs/screenshots/cache-hit.png">
 
-**上下文环显示窗口占用、构成和会话缓存命中率。** 缓存字段由上游明确报告；未报告时不会伪装成零命中，压缩阈值也可以按对话单独调整。
+状态环用于查看当前上下文窗口占用、构成比例以及会话缓存命中情况；上游接口未返回缓存统计时保持空置，不以 0% 填充。压缩阈值支持按对话单独设置。
 
 <img width="100%" alt="CoBot 独立工作台" src="docs/screenshots/cobot.png">
 
-**CoBot 有独立的人设、头像、工作区和权限边界。** 可以单独聊天，也可以在群聊里协作；长任务可以转后台继续跑，主对话不被阻塞。
+CoBot 支持独立配置人设、头像、工作目录与权限范围，既可单独对话也可以在群聊中协同处理任务；耗时较长的任务可以转入后台运行，不阻塞主会话。
 
 ---
 
-## 核心能力
+## 主要功能
 
-### 多引擎原生适配与平滑交接
+### 多引擎接入与会话切换
 
-- **Codex 通用通道**：基于 [Codex](https://github.com/openai/codex) `app-server`，支持流式思考展示、工作区 Diff 面板、单轮文件改动追踪、推理强度调节与 GPT 快速模式切换。
-- **Claude 原生通道**：通过 ACP 接入定制适配版 [opencode](https://github.com/anomalyco/opencode)，直连 `/v1/messages` 接口，支持提示词缓存、工具调用间思考链保留及 Claude 风格工具参数映射。
-- **Gemini 原生通道**：通过 ACP 接入补丁版 [Gemini CLI](https://github.com/google-gemini/gemini-cli)，保留原生文件读写与搜索工具语义，并支持运行中流式插入引导（`session/inject`）与按轮次边界精确分支（`session/fork`）。
-- **跨引擎交接与模型家族调优**：按模型家族自动注入适配提示词、过滤不兼容参数、动态维护上下文窗口与压缩阈值；对话中途切换不同引擎的模型时，自动携带前序对话摘要与改动文件清单创建新引擎会话。
+不同模型对工具调用格式和上下文结构有各自习惯，CoCode 按模型家族接入对应的原生运行时，并在切换引擎时自动处理衔接：
 
-### 沙箱隔离与运行稳定性
+- **Codex 通道**：基于 [Codex](https://github.com/openai/codex) `app-server`，支持思考过程流式展示、工作区 Diff 面板、单轮文件改动追踪、推理强度调节和 GPT Fast 模式。
+- **Claude 原生通道**：通过 ACP 接入适配后的 [opencode](https://github.com/anomalyco/opencode)，直连 `/v1/messages` 接口，保留提示词缓存、工具调用间的思考链以及 Claude 原生工具参数语义。
+- **Gemini 原生通道**：通过 ACP 接入打了补丁的 [Gemini CLI](https://github.com/google-gemini/gemini-cli)，保留原生文件读写与搜索语义，并补充了运行中流式插入指令（`session/inject`）与按轮次边界分叉（`session/fork`）。
+- **家族适配与跨引擎交接**：启动前按模型家族追加适配提示词、剔除不兼容的请求参数并维护上下文窗口与压缩阈值；在对话中途切换到其他引擎的模型时，会自动提取前序对话摘要和涉及的文件清单，直接在新引擎会话中继续。
 
-- **统一三档权限沙箱**：三个引擎通道的命令行执行统一收口至 Codex 跨平台沙箱（macOS / Windows / Linux），提供**只读**、**默认权限**（工作区可写、默认关闭沙箱联网）与**完全访问**三档边界，并对危险命令与工作区外修改保留交互式审批。
-- **运行期容错护栏**：
-  - **流式复读与断流续写**（`repeat-guard` + `auto-continue`）：检测到短词或句式变体复读循环，或回复途中网络中断截断时，可自动触发断点续写；
-  - **空转与报错循环拦截**（`explore-guard` + `account/loop-guard`）：限制只读不产出的无效探索和同一报错工具的重复重试；
-  - **静默看门狗**（`stall-guard`）：上游流无报错长时间静默时自动中止（长耗时构建或命令运行期间自动避让）；
-  - **窗口学习与溢出恢复**（`context-guard` + `overflow`）：记录第三方服务商实际上下文上限，遇超限报错时按家族策略压缩后重试一次；本地网关同时对首块异常推理泄露片段做嗅探拦截与重试。
+### 沙箱边界与运行期保护
 
-### 工程工作流与办公文档工作台
+- **统一的三档权限沙箱**：无论是 Codex、Claude 还是 Gemini 通道，命令行执行最终都收口到 Codex 跨平台沙箱（macOS / Windows / Linux），提供「只读」、「默认权限」（仅当前工作区可写，默认关闭网络）和「完全访问」三档策略；高危命令和工作区外修改需要经过用户确认。
+- **异常流与循环保护**：本地运行时会持续监测模型输出状态——遇到短语或句式复读循环时及时止损，回复因网络波动中断时自动接续；限制只读空转和同一报错工具的连续重试；在上游长时间静默无响应时触发超时中止（执行长耗时本地命令期间会自动避让）。
+- **窗口上限学习与代理容错**：当第三方接口返回上下文超限错误时，记录实际可用上限并在允许范围内按家族策略压缩后重试一次；本地代理同时会对响应首块异常泄露的推理片段进行拦截与重发。
 
-- **Git Worktree 隔离开发**：单个会话可在独立的 `git worktree` 副本与 `cocode/…` 分支上运行（同步带上 `.env` 等本地启动配置），便于多任务并行修改同一仓库而不影响主工作区。
-- **跨对话全文检索**：在独立进程中索引各引擎历史对话，剥离工具日志与系统指令，快速检索历史问答。
-- **免额外环境的办公运行时**：依托内置 Electron 运行时提供纯 JS `office-runtime`（Word / Excel / PPT / PDF 读写）、主进程 HTML 转 PDF 渲染队列，以及 `websearch`、`webfetch`、`ocr`、`edit`、`bgjob` 等跨平台命令，不强依赖本机 Python、Node.js 或 Office。
-- **长任务转后台**：耗时命令可转入后台继续执行，工作台内查看运行状态与输出，主对话不被阻塞。
-- **多格式预览与框选批注**：每轮自动追踪工作区产物，侧边标签页与全窗视图支持 CodeMirror 6（含 Diff）、PDF.js 逐页渲染、PPT 版式还原、Word / Excel / Markdown 与 KaTeX 离线公式；按住快捷键在文档或本地网页中拖拽框选区域，即可自动附加裁切截图、页码与页内百分比坐标发给模型修改。
-- **内置浏览器标签页**：支持桌面与手机视口（390px + 移动 UA）切换；经用户确认后，智能体可通过内置 `cocode_browser` 工具在标签页内打开网页、读取可交互元素与正文，并执行点击、输入、滚动、截图等操作，后台标签按内存预算自动休眠并在切回时恢复。
+### 开发辅助与文档处理
 
-### 协作、自动化与本地扩展
+- **Git Worktree 隔离**：支持为单个会话分配独立的 `git worktree` 目录和 `cocode/…` 分支（并同步本地 `.env` 等环境文件），方便同时推进多个改动而互不干扰。
+- **跨会话全文检索**：在独立进程中为各引擎历史会话建立索引，自动过滤工具调用日志与系统指令，快速定位过往问答。
+- **内置办公与基础命令行**：利用随附的 Electron 运行时提供纯 JS `office-runtime`（读写 Word / Excel / PPT / PDF）、HTML 转 PDF 渲染队列，以及 `websearch`、`webfetch`、`ocr`、`edit`、`bgjob` 等基础工具，不要求用户本机预先安装 Python、Node.js 或 Office 套件；耗时命令可直接转入后台查看输出。
+- **多格式预览与框选批注**：右侧面板与全窗视图内置 CodeMirror 6（含 Diff 对比）、PDF.js 分页渲染、PPT 版式还原、Word / Excel / Markdown 渲染及离线 KaTeX 公式。在文档或本地网页预览中按住快捷键拖拽框选区域，即可将裁切截图、页码与页内相对坐标附带到下一条指令中。
+- **内置浏览器标签页**：支持桌面视口与 390px 移动视口切换。经用户首次确认后，智能体可通过 `cocode_browser` 工具在内置标签页里访问页面、读取可交互元素并执行点击、输入、滚动和截图；后台标签页在超出内存预算时自动休眠，切回时恢复现场。
 
-- **子智能体与自定义角色**：内置「快速 / 标准 / 深度」跨通道三档路由，兼容 `~/.codex-agent/agents/*.md` 格式定义自定义子智能体，并强制限制为单层委派以防止递归失控。
-- **CoBot 独立工作台**：支持创建多个拥有独立头像、人设、可回溯版本记忆、工作区与权限边界的 CoBot；支持群聊协同、运行时校验身份的单次私聊咨询、`cobot-policy.json` 启动前审批以及本机定时调度（重启按 6 小时窗口自动补跑）。
-- **连接器与插件**：支持本地 / Streamable HTTP MCP 服务器热加载、基于 `@wecom/cli` 的企业微信一键扫码接入，以及沙箱化运行的 DeepSeek Harness 插件宿主。
-- **本地隐私与可选桌面辅助**：支持基于 `whisper-tiny` + Transformers.js + ONNX Runtime Web 的纯本地离线语音输入、基于 WordNet 派生词库的分层本地记忆检索；在「完全访问」下经二次确认可开启受限白名单的 [Cua Driver](https://github.com/trycua/cua) 后台屏幕操控，并配合非侵入式全局 `Esc` 键监听实现随时急停。
+### 协作、定时任务与本地扩展
+
+- **子智能体与自定义角色**：内置 `quick` / `standard` / `deep` 三档跨通道模型路由；支持在 `~/.codex-agent/agents/*.md` 中编写自定义角色（格式兼容 Claude Code 与 Gemini CLI），并在系统层限制为单层委派，防止递归派生失控。
+- **CoBot 与本地定时调度**：支持创建多个互不干扰的 CoBot，各自维护人设、可回溯记忆、工作目录和 `cobot-policy.json` 运行审批策略；支持群聊协同、带身份校验的私聊单次咨询，以及定时任务调度（应用退出期间错过的任务，在 6 小时内重启会自动补跑）。
+- **外部连接器与插件**：支持本地 stdio 或 Streamable HTTP 协议的 MCP 服务器热加载、基于 `@wecom/cli` 的企业微信扫码接入，以及沙箱隔离的 DeepSeek Harness 插件运行宿主。
+- **本地语音与可选桌面操控**：集成基于 `whisper-tiny` + Transformers.js + ONNX Runtime Web 的纯离线语音输入和 WordNet 派生词库本地记忆检索。在「完全访问」模式下经用户二次确认，可开启受限白名单的 [Cua Driver](https://github.com/trycua/cua) 后台桌面操控，并支持随时通过全局 `Esc` 键中止执行。
 
 ---
 
-## 设计取舍
+## 架构说明
 
-CoCode 在架构上做了几项明确的权衡，以适应多模型混用与桌面端复合场景：
+在实现上有几项核心取舍：
 
-1. **按家族接入原生内核，而非单一协议抹平**：不同模型在训练时习惯的工具签名差异较大，让不同引擎各自处理自己熟悉的 tool schema 与上下文格式，比用单一壳层强行转换更容易保持稳定；切换模型时的上下文衔接则通过摘要交接层完成。
-2. **命令行执行统一收口进 Codex 沙箱**：ACP / 开源 CLI 自身的隔离能力在不同操作系统上并不一致，因此 CoCode 将外部引擎的 shell 工具统一包装进 Codex 的跨平台沙箱（macOS Seatbelt / Linux / Windows 受限令牌），尽量保持三端权限语义统一。
-3. **随包内置基础工具与运行时**：在受限沙箱环境下，系统自带的联网或脚本工具常会因权限或 TLS 栈限制而失效（例如 Windows 受限环境中部分原生网络请求），因此通过内置 Electron Node 运行时提供 `office`、`webfetch`、`edit`、`bgjob` 等基础命令行，降低环境依赖。
-4. **把“看、圈、改”收进同一窗口**：相比让用户在终端、PDF 阅读器和浏览器之间来回切换、截图粘贴，把多格式渲染和局部坐标回传做进工作台，更适合高频的文档修改与前端页面调试。
+1. **保留各家原生引擎，不在外部强行统一 Tool Schema**
+   不同家族模型在训练阶段依赖的工具定义与推理格式差异明显，强行用单一适配层做双向转换往往会导致工具调用准确率下降。因此 CoCode 选择分别维护 Codex、opencode 和 Gemini CLI 三个贴近原生的执行通道，只在切换模型时由摘要交接层传递上下文。
+2. **所有通道的 Shell 执行统一进入 Codex 沙箱**
+   各类开源 CLI 本身在不同操作系统上的权限隔离程度参差不齐。CoCode 将外部引擎的命令执行统一封装进 Codex 沙箱原语（macOS Seatbelt、Linux 命名空间及 Windows 受限令牌），确保三端在只读与工作区隔离上的行为一致。
+3. **随客户端内置基础命令行运行时**
+   在受限沙箱或部分 Windows 环境下，外部脚本和系统工具常会因 TLS 栈或权限不足而失败。基于内置 Electron Node 环境提供 `office`、`webfetch`、`edit`、`bgjob` 等基础命令，可以减少环境依赖，避免工具在沙箱内频繁报错。
+4. **将预览、框选与修改放在同一工作流内**
+   文档排版和前端页面调试通常需要反复确认视觉细节，比起在阅读器、浏览器和终端之间反复截图粘贴，直接在同一窗口内完成渲染预览、局部框选和坐标回传更为高效。
 
 ---
 
@@ -112,98 +114,98 @@ CoCode 在架构上做了几项明确的权衡，以适应多模型混用与桌�
 ### 环境要求
 
 - **Node.js**：22.x
-- **包管理器**：`pnpm`（锁文件基于 pnpm 12.21.0）
-- **支持平台**：macOS（arm64 / x64）、Windows（x64 / arm64）、Linux（x64 / arm64）
+- **包管理器**：`pnpm`（锁文件基于 `12.21.0`）
+- **操作系统**：macOS（arm64 / x64）、Windows（x64 / arm64）、Linux（x64 / arm64）
 
 ### 从源码运行
 
 ```sh
-# 1. 安装依赖（保留锁文件）
+# 1. 安装依赖
 pnpm install --frozen-lockfile
 
-# 2. 构建内置 CodeMirror 编辑器资源
+# 2. 准备内置 CodeMirror 编辑器资源
 pnpm editor:prepare
 
 # 3. 运行核心冒烟测试
 pnpm test:smoke
 
-# 4. 启动桌面窗口
+# 4. 启动应用
 pnpm start
 ```
 
 ### 可选准备与完整测试
 
 ```sh
-pnpm office:install    # 安装纯 JS 办公文档处理依赖（exceljs / docx / pdf-lib / pptxgenjs 等）
-pnpm voice:prepare     # 联网下载并校验离线语音识别运行时与 whisper-tiny 模型
-pnpm test              # 运行桌面端 Node 测试（部分平台用例依赖外部二进制或完整环境）
+pnpm office:install    # 安装纯 JS 办公文档依赖（exceljs / docx / pdf-lib / pptxgenjs 等）
+pnpm voice:prepare     # 下载并校验离线语音模型（whisper-tiny）与运行时
+pnpm test              # 运行完整 Node 测试集（部分平台用例需本地二进制或对应系统环境）
 ```
 
 > [!IMPORTANT]
-> **运行对话前提**：`pnpm start` 可启动界面与本地配置，但发起实际对话还需在 `bin/<os>-<arch>/` 或 `PATH` 中提供兼容的 `codex` 可执行文件（或配置对应原生引擎），并在应用内登录或填写可用的 API Key。
-> 开发调试时建议通过环境变量 `CODEX_AGENT_HOME` 指定独立数据目录，避免与日常 `~/.codex-agent` 数据混淆。
+> **对话运行前提**：`pnpm start` 可以启动界面和配置管理，但要正常发起对话，需要在 `bin/<os>-<arch>/` 或系统 `PATH` 中准备兼容版本的 `codex` 可执行文件（或配置对应原生引擎），并在应用内登录账号或配置 API Key。
+> 开发调试期间建议通过环境变量 `CODEX_AGENT_HOME` 指定单独的数据目录，以免影响日常使用的 `~/.codex-agent`。
 
 ---
 
-## 源码导航
+## 目录结构
 
 ```text
 src/
-├── main.cjs                 # Electron 入口：窗口、菜单与生命周期
-├── preload.cjs              # 主进程与渲染层 IPC 桥接
+├── main.cjs                 # Electron 主进程入口：窗口、菜单与生命周期
+├── preload.cjs              # 主进程与渲染层 IPC 通信桥接
 ├── main/
-│   ├── engine.cjs           # Codex app-server 生命周期管理
-│   ├── claude-engine/       # Claude 原生通道（opencode ACP + 沙箱包装）
-│   ├── gemini-engine/       # Gemini 原生通道（Gemini CLI ACP + 沙箱包装）
-│   ├── account/             # 账号接口、本地网关代理与流式/循环兼容层
-│   ├── *-guard.cjs          # 复读、空转、静默看门狗与上下文恢复护栏
-│   ├── worktree.cjs         # Git Worktree 会话隔离管理
-│   ├── thread-search.cjs    # 独立进程跨会话全文检索
-│   ├── cobot*.cjs           # CoBot 人设、记忆、群聊、策略与运行调度
+│   ├── engine.cjs           # Codex app-server 进程管理
+│   ├── claude-engine/       # Claude 原生通道（opencode ACP 与沙箱封装）
+│   ├── gemini-engine/       # Gemini 原生通道（Gemini CLI ACP 与沙箱封装）
+│   ├── account/             # 账号协议、本地网关代理及流式兼容层
+│   ├── *-guard.cjs          # 复读、空转、静默超时与上下文溢出保护
+│   ├── worktree.cjs         # Git Worktree 会话隔离
+│   ├── thread-search.cjs    # 独立进程跨对话全文检索
+│   ├── cobot*.cjs           # CoBot 人设、记忆、群聊协同、策略与调度
 │   ├── automations.cjs      # 本机定时任务调度器
-│   ├── custom-agents.cjs    # 跨通道自定义子智能体
-│   ├── browser-agent.cjs    # 内置浏览器智能体后端
-│   ├── outputs.cjs          # 工作区产物扫描、预览与标注
-│   ├── plugin-*.cjs         # DeepSeek Harness 插件宿主与安装器
-│   ├── memory*.cjs          # 分层本地记忆与离线检索
-│   ├── wecom.cjs            # 企业微信 CLI 一键扫码连接
-│   ├── esc-watch.cjs        # 非侵入式全局 Esc 监听
-│   └── screen-control.cjs   # Cua Driver 屏幕操控集成与工具白名单
-├── renderer/                # 聊天界面、标签面板、编辑器、预览与语音输入
-├── plugin-host/             # 插件隔离执行入口
-├── plugin-stage/            # 插件前端隔离容器
-└── shared/                  # 主/渲染进程共享工具与协议定义
-tools/                       # 随附命令（websearch, webfetch, ocr, edit, bgjob, dsh）
-hooks/                       # 工具执行前后钩子
+│   ├── custom-agents.cjs    # 跨引擎自定义子智能体
+│   ├── browser-agent.cjs    # 内置浏览器控制后端
+│   ├── outputs.cjs          # 产物扫描、预览与局部批注
+│   ├── plugin-*.cjs         # DeepSeek Harness 插件宿主与安装管理
+│   ├── memory*.cjs          # 分层本地记忆与离线词库检索
+│   ├── wecom.cjs            # 企业微信 CLI 扫码连接
+│   ├── esc-watch.cjs        # 全局 Esc 急停监听
+│   └── screen-control.cjs   # Cua Driver 屏幕操控接入与工具白名单
+├── renderer/                # 聊天界面、标签页、编辑器、文档预览与语音输入
+├── plugin-host/             # 插件隔离运行入口
+├── plugin-stage/            # 插件前端沙箱容器
+└── shared/                  # 主进程与渲染进程共享工具及协议定义
+tools/                       # 随包提供的命令行工具（websearch, webfetch, ocr, edit, bgjob, dsh）
+hooks/                       # 工具调用前后钩子
 office-runtime/              # 纯 JS 办公文档读写运行时
 skills/                      # 内置技能包
-native-tools/                # 原生 CLI 补丁与清单
-scripts/release/             # 资源准备、隐私与打包校验脚本
+native-tools/                # 原生 CLI 补丁与构建清单
+scripts/release/             # 资源构建、隐私检查与打包脚本
 test/                        # Node 单元测试与 Electron 集成测试
-licenses/                    # 第三方组件许可与台账
+licenses/                    # 第三方组件许可与声明清单
 ```
 
 ---
 
-## 已知边界
+## 当前限制
 
-- **Claude 原生通道限制**：暂不支持在运行中向当前轮次追加引导（`turn/steer`）、编辑已发送消息或执行引擎侧原生会话分叉（分支仅复制本地历史）；自带 API Key 模式下需所填端点支持 `/v1/messages`，否则可在设置中关闭「Claude 原生引擎」回退至通用通道。
-- **屏幕操控实验性边界**：仅在「完全访问」权限下经二次确认才可开启，离开该权限档位会自动关闭；已禁用结束进程、读取剪贴板、文件传输等高危工具。
-- **平台 OCR 依赖**：macOS 与 Windows 使用系统/内置 OCR 组件；Linux 需本机安装 `tesseract`。
-- **源码与安装包差异**：`dist:*` 打包流程依赖各平台已校验的引擎归档、辅助程序与模型清单，在缺少这些二进制产物的纯源码仓库中，打包校验会按预期拦截。
+- **Claude 原生通道**：暂不支持在生成过程中插入补充指令（`turn/steer`）、编辑已发送的历史消息或引擎侧原生分叉（目前分支操作会复制本地历史记录）；使用自定义 API Key 时，服务端点需支持 `/v1/messages`，否则可在设置中关闭「Claude 原生引擎」以回退到通用通道。
+- **屏幕操控**：目前为实验性能力，仅限「完全访问」模式下经二次确认后开启，切出该模式时会自动关闭；高危工具（终止进程、读取剪贴板、本地文件传输、执行任意脚本等）均不在开放列表中。
+- **OCR 识别**：macOS 与 Windows 直接调用系统原生能力，Linux 环境需要自行安装 `tesseract`。
+- **源码仓库与正式安装包**：`dist:*` 打包脚本需要对应平台的签名引擎归档、辅助二进制与模型清单，在纯源码仓库中直接执行会被校验步骤拦截。
 
 ---
 
 ## 许可与致谢
 
-CoCode 桌面端由原创代码与多家优秀的开源组件共同构成：
+CoCode 桌面端由自研代码和以下开源项目共同支撑：
 
-- [openai/codex](https://github.com/openai/codex)（Apache-2.0）— 智能体内核与跨平台沙箱基础
-- [anomalyco/opencode](https://github.com/anomalyco/opencode)（MIT）— Claude 原生通道的 ACP 引擎基础
-- [google-gemini/gemini-cli](https://github.com/google-gemini/gemini-cli)（Apache-2.0）— Gemini 原生通道的 ACP 引擎基础
-- [trycua/cua](https://github.com/trycua/cua)（MIT）— 可选后台屏幕操控能力
-- [WecomTeam/wecom-cli](https://github.com/WecomTeam/wecom-cli)（MIT）— 企业微信连接器
-- [Transformers.js](https://github.com/huggingface/transformers.js)（Apache-2.0）& [ONNX Runtime](https://github.com/microsoft/onnxruntime)（MIT）— 纯本地离线语音转写
-- [PDF.js](https://github.com/mozilla/pdf.js)、[CodeMirror 6](https://codemirror.net/)、[KaTeX](https://katex.org/)、[office-runtime](office-runtime/package.json) 生态组件，以及 [CherryHQ/cherry-studio](https://github.com/CherryHQ/cherry-studio) 提供的部分界面交互设计参考。
+- [openai/codex](https://github.com/openai/codex)（Apache-2.0）— 智能体核心运行时与跨平台沙箱
+- [anomalyco/opencode](https://github.com/anomalyco/opencode)（MIT）— Claude 原生通道的 ACP 基础引擎
+- [google-gemini/gemini-cli](https://github.com/google-gemini/gemini-cli)（Apache-2.0）— Gemini 原生通道的 ACP 基础引擎
+- [trycua/cua](https://github.com/trycua/cua)（MIT）— 可选的后台桌面操控能力
+- [WecomTeam/wecom-cli](https://github.com/WecomTeam/wecom-cli)（MIT）— 企业微信连接工具
+- [Transformers.js](https://github.com/huggingface/transformers.js)（Apache-2.0）& [ONNX Runtime](https://github.com/microsoft/onnxruntime)（MIT）— 本地离线语音转写
+- [PDF.js](https://github.com/mozilla/pdf.js)、[CodeMirror 6](https://codemirror.net/)、[KaTeX](https://katex.org/)、[office-runtime](office-runtime/package.json) 相关开源库，以及界面交互上参考了 [CherryHQ/cherry-studio](https://github.com/CherryHQ/cherry-studio) 的部分设计。
 
-所有第三方组件的版本、来源与完整许可文本均记录于 [licenses/NOTICE.md](licenses/NOTICE.md)；CoCode 原创代码与分发边界见 [LICENSE.md](LICENSE.md)。
+所有第三方组件的版本信息、来源与完整许可文本详见 [licenses/NOTICE.md](licenses/NOTICE.md)；CoCode 原创代码的使用与分发条款见 [LICENSE.md](LICENSE.md)。

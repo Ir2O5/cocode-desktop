@@ -1,15 +1,15 @@
 <div align="center">
   <img src="build/icon.png" width="108" height="108" alt="CoCode Desktop" />
   <h1>CoCode Desktop</h1>
-  <p>Cross-platform desktop agent workbench for software development and everyday office work</p>
+  <p>Cross-platform desktop client for AI-assisted development and document work</p>
   <p><a href="README.md">简体中文</a> | English</p>
   <p>
     <a href="#interface-preview">Interface Preview</a> ·
+    <a href="#features">Features</a> ·
+    <a href="#architecture-notes">Architecture Notes</a> ·
     <a href="#quick-start">Quick Start</a> ·
-    <a href="#core-capabilities">Capabilities</a> ·
-    <a href="#design-choices">Design Choices</a> ·
     <a href="#source-structure">Source Structure</a> ·
-    <a href="#known-limitations">Known Limitations</a> ·
+    <a href="#current-limitations">Current Limitations</a> ·
     <a href="#licenses-and-acknowledgements">Licenses &amp; Acknowledgements</a>
   </p>
   <p>
@@ -20,90 +20,88 @@
   </p>
 </div>
 
-CoCode is an Electron-based desktop agent application (an independent product, not an official client of any model provider). It brings together multi-engine model adapters, cross-platform sandboxing, code and office document previews, an embedded browser, and multi-agent collaboration (CoBot) in a single workbench.
+CoCode is an Electron-based desktop agent client (independently developed and not affiliated with any model provider). It combines Codex, Claude, and Gemini CLI engines, cross-platform sandboxing, code and Office document previews, an embedded browser, and multi-role automation (CoBot) inside one window, avoiding constant context switching across terminals, editors, and document viewers.
 
 > [!NOTE]
-> **Licensing & Repository Scope**: This repository is a **source-available** release tree of the CoCode desktop client. It does not include server-side services, account data, model weights, or prebuilt engine binaries.
-> The official desktop client is free for individuals and organizations for everyday work and commercial project delivery, and supports using your own third-party API keys without purchasing platform credits. Commercial distribution, white-labeling, or redistributing modified versions with official commercial entrypoints, branding, or copyright notices removed or replaced is not permitted without prior written authorization. See [LICENSE.md](LICENSE.md) and [licenses/NOTICE.md](licenses/NOTICE.md) for details.
+> **Licensing & Repository Scope**: This repository is a **source-available** snapshot of the CoCode desktop client. It excludes server-side services, account data, model weights, and prebuilt engine binaries.
+> The official desktop build is free for individuals and organizations for daily work and commercial project delivery, and supports bring-your-own third-party API keys without purchasing platform credits. Commercial redistribution, white-labeling, or distributing modified builds with official entrypoints, branding, or copyright notices removed or replaced requires prior written permission. See [LICENSE.md](LICENSE.md) and [licenses/NOTICE.md](licenses/NOTICE.md) for full terms.
 
 ## Interface Preview
 
-> Screenshots use a demo project and demo conversations; the UI is rendered by the real client.
+> Screenshots are captured from the actual client using demo projects and sample conversations.
 
-<img width="100%" alt="Workbench and conversations" src="docs/screenshots/conversation.png">
+<img width="100%" alt="Projects and conversations" src="docs/screenshots/conversation.png">
 
-**Projects, conversations, and the active chat live in one workbench.** The left column groups chats by project; opening a file, an output, or a web page never takes you away from the conversation. The project and messages shown are demo data.
+Conversations are grouped by project on the left while keeping the active thread in view. Files, generated outputs, and web pages open in side tabs without leaving the current workspace.
 
-<img width="100%" alt="File management and preview" src="docs/screenshots/file-preview.png">
+<img width="100%" alt="File tree and in-place preview" src="docs/screenshots/file-preview.png">
 
-**The file tree sits inside the right panel.** Open code or documents in place, then edit, reveal in folder, or open with the default app from the same row — no trip to Finder or an external editor.
+The workspace file tree sits inside the right panel, supporting inline code and document previews alongside quick actions to edit, reveal in folder, or open with the default system app.
 
-<img width="100%" alt="Outputs panel" src="docs/screenshots/outputs.png">
+<img width="100%" alt="Per-turn outputs panel" src="docs/screenshots/outputs.png">
 
-**Files created or changed in each turn collect under Outputs.** New and modified files are labelled, and every item opens for review, preview, or annotation, so long sessions do not bury their own artifacts.
+Files created or modified in each turn are collected automatically under Outputs with status labels, making them easy to inspect or annotate in long sessions.
 
-<img width="100%" alt="Models grouped by family" src="docs/screenshots/model-families.png">
+<img width="100%" alt="Model selector grouped by family" src="docs/screenshots/model-families.png">
 
-**Models are grouped by family.** Claude, GPT, Gemini, DeepSeek, Qwen, Kimi, GLM, and MiniMax each have their own group; pick a family, then a model, and adjust reasoning effort in the same panel.
+Models are organized by family (Claude, GPT, Gemini, DeepSeek, Qwen, Kimi, GLM, MiniMax), with reasoning effort controls available in the same selector panel.
 
-<img width="100%" alt="Per-family prompt mounts" src="docs/screenshots/prompts.png">
+<img width="100%" alt="Per-family prompt overrides" src="docs/screenshots/prompts.png">
 
-**Prompts mount per model family.** Shared system rules apply to every model; each family can override its tool dialect and workflow habits. The files are plain Markdown and take effect on the next conversation.
+Shared system instructions apply across all models, while each model family can mount its own Markdown prompt file for specific tool conventions and workflows. Changes take effect on the next new thread.
 
-<img width="100%" alt="Cache hit and context breakdown" src="docs/screenshots/cache-hit.png">
+<img width="100%" alt="Context window and cache hit indicator" src="docs/screenshots/cache-hit.png">
 
-**The context ring shows window usage, composition, and session cache hit rate.** Cache fields are only shown when the upstream reports them; an unreported cache is never presented as a zero hit, and the compaction threshold can be tuned per conversation.
+The context ring tracks window usage, token composition, and session cache hits. When an upstream API omits cache metrics, the field stays unset rather than showing 0%. Compaction thresholds can be adjusted per thread.
 
-<img width="100%" alt="CoBot workbench" src="docs/screenshots/cobot.png">
+<img width="100%" alt="CoBot workspace" src="docs/screenshots/cobot.png">
 
-**Every CoBot has its own persona, avatar, workspace, and permission boundary.** Chat one-to-one or coordinate in a group; long-running work moves to the background without blocking the main conversation.
-
----
-
-## Core Capabilities
-
-### Native Multi-Engine Adapters & Cross-Engine Handoff
-
-- **Codex General Channel**: Built on [Codex](https://github.com/openai/codex) `app-server`, supporting streaming reasoning display, workspace diff inspection, per-turn file change tracking, reasoning effort controls, and GPT priority/fast mode toggling.
-- **Claude Native Channel**: Connects via ACP to a patched [opencode](https://github.com/anomalyco/opencode) runtime using the native `/v1/messages` API, with prompt caching, interleaved reasoning retention across tool calls, and Claude-style tool parameter mapping.
-- **Gemini Native Channel**: Connects via ACP to a patched [Gemini CLI](https://github.com/google-gemini/gemini-cli), preserving native file and search tool semantics while adding mid-turn prompt injection (`session/inject`) and turn-boundary session forking (`session/fork`).
-- **Handoff & Family Profiles**: Automatically applies model-family instructions, filters unsupported parameters, and manages context windows and compaction thresholds. When switching between models on different engines mid-thread, CoCode carries over a bounded conversation digest and touched-file summary into a fresh engine session.
-
-### Sandboxing & Runtime Reliability Guards
-
-- **Unified Three-Tier Sandbox**: Shell execution across all three engine channels is routed through the Codex cross-platform sandbox (macOS, Windows, and Linux), offering **Read-only**, **Default** (workspace-writable, sandbox network off by default), and **Full Access** modes, with interactive approvals for out-of-workspace edits and high-risk commands.
-- **Runtime Guards**:
-  - **Repeat-Loop & Dropped-Stream Continuation** (`repeat-guard` + `auto-continue`): Detects token/sentence-variant repetition loops and mid-reply network truncation, automatically issuing a continuation turn from the interruption point;
-  - **Idle-Exploration & Error-Loop Guards** (`explore-guard` + `account/loop-guard`): Caps non-productive read-only exploration drift and repeated failing tool calls;
-  - **Silence Watchdog** (`stall-guard`): Interrupts upstream turns that silently stall without error while backing off during active long-running commands;
-  - **Window Learning & Overflow Recovery** (`context-guard` + `overflow`): Learns actual context limits from provider errors and performs bounded compaction retries when permitted; the local proxy also sniffs and retries malformed leading reasoning leaks (`stream-leak`).
-
-### Developer Workflows & Office Workbench
-
-- **Git Worktree Isolation**: Individual conversations can run inside isolated `git worktree` checkouts on `cocode/…` branches (carrying over local startup files such as `.env`), allowing parallel tasks in the same repository without touching the user's main working tree.
-- **Cross-Thread Full-Text Search**: Indexes conversation histories across engines in a separate utility process, stripping tool noise and injected directives to surface actual Q&A matches.
-- **Zero-Setup Office Runtime & Built-in CLI Tools**: Uses the bundled Electron runtime to power a pure-JS `office-runtime` (Word, Excel, PowerPoint, and PDF read/write), a main-process HTML-to-PDF render queue, and cross-platform CLI helpers (`websearch`, `webfetch`, `ocr`, `edit`, and `bgjob`) without requiring external Python, Node.js, or Microsoft Office installations.
-- **Background Long-Running Tasks**: Long commands can move to the background, with status and output visible in the workbench while the main conversation stays responsive.
-- **Multi-Format Preview & Region Annotation**: Automatically collects per-turn workspace outputs for side-panel or full-window viewing—CodeMirror 6 (with diffs), page-by-page PDF.js rendering, layout-preserved PPT slides, Word/Excel/Markdown, and offline KaTeX math. Holding the shortcut key lets you drag-select any region on a document or local web preview to attach a cropped screenshot, page number, and relative coordinates directly to your next prompt.
-- **Embedded Browser Tabs**: Supports desktop and mobile (390px + mobile UA) viewport toggling. After user confirmation, the agent can open pages, read interactive elements and body text, and perform clicks, typing, scrolling, and screenshots through the built-in `cocode_browser` tools inside the workbench without hijacking the system browser; inactive tabs hibernate under a memory budget and restore on switch.
-
-### Collaboration, Automation & Local Privacy
-
-- **Sub-Agent Routing & Custom Roles**: Provides three-tier cross-channel routing (`quick` / `standard` / `deep`), supports custom role definitions under `~/.codex-agent/agents/*.md` (compatible with Claude Code and Gemini CLI role files), and enforces single-level delegation to prevent recursive spawning.
-- **CoBot Workbench**: Supports multiple CoBots with distinct avatars, personas, versioned per-bot memories, workspace bounds, group chat coordination, identity-verified peer consultations, pre-run policy gates (`cobot-policy.json`), and local scheduled tasks (with a 6-hour catch-up window on restart).
-- **Connectors & Extensions**: Hot-loads local stdio or Streamable HTTP MCP servers, integrates WeCom via QR-code authorization using `@wecom/cli`, and hosts sandboxed DeepSeek Harness plugins (`dsh`).
-- **Local Privacy & Optional Desktop Control**: Includes offline voice input (`whisper-tiny` via Transformers.js + ONNX Runtime Web, transcribed locally), layered local memory with offline WordNet-derived lexicon recall, optional allowlisted background GUI control via [Cua Driver](https://github.com/trycua/cua) (gated behind Full Access and explicit confirmation), and non-intrusive global `Esc` cancellation.
+CoBots have independent personas, avatars, workspaces, and permission boundaries. They work in direct chats or group threads, and long-running tasks run in the background without blocking the main chat.
 
 ---
 
-## Design Choices
+## Features
 
-CoCode makes several deliberate architectural trade-offs for multi-model desktop workflows:
+### Multi-Engine Support & Handoff
 
-1. **Native Engine Adapters Over One-Size-Fits-All Schemas**: Rather than translating every model through a single tool format, each model family runs on an engine aligned with its native tool schemas and caching behavior, while a lightweight digest layer bridges cross-engine switches.
-2. **Unified OS Sandboxing via Codex**: Because ACP backends and standalone CLIs vary in sandboxing coverage across operating systems, shell execution across all channels is wrapped into Codex's cross-platform sandbox primitives to keep permission boundaries consistent across macOS, Windows, and Linux.
-3. **Bundled Electron-Backed CLI Helpers**: Inside restricted OS sandboxes (such as unelevated Windows sandboxes), standard network or scripting tools frequently fail on TLS or pipe constraints. Shipping `office`, `webfetch`, `edit`, and `bgjob` on top of the bundled Electron runtime keeps core workflows functional without external dependencies.
-4. **Tight Preview-and-Annotate Feedback Loops**: Integrating document renderers, diffs, and a local browser with region-coordinate capture reduces context switching and manual screenshot pasting during iterative document and UI edits.
+Because different model families rely on different tool schemas and reasoning conventions, CoCode connects to native engines per family and manages transitions between them:
+
+- **Codex Channel**: Built on [Codex](https://github.com/openai/codex) `app-server`, providing streaming reasoning blocks, workspace diffs, per-turn file change tracking, reasoning effort controls, and GPT priority/fast mode.
+- **Claude Native Channel**: Connects over ACP to a patched [opencode](https://github.com/anomalyco/opencode) runtime targeting `/v1/messages` directly, preserving prompt caching, interleaved reasoning across tool calls, and native Claude tool semantics.
+- **Gemini Native Channel**: Connects over ACP to a patched [Gemini CLI](https://github.com/google-gemini/gemini-cli), keeping native file and search semantics while adding mid-turn prompt injection (`session/inject`) and turn-boundary forking (`session/fork`).
+- **Family Profiles & Handoff**: Automatically appends family-specific instructions, strips unsupported parameters, and manages context limits and compaction. Switching to a model on a different engine mid-thread carries a summary of prior turns and touched files into a fresh engine session.
+
+### Sandboxing & Runtime Guards
+
+- **Unified Three-Tier Sandbox**: Shell commands from all three engines run inside the Codex cross-platform sandbox (macOS, Windows, and Linux), enforcing **Read-only**, **Default** (workspace-writable, network disabled by default), and **Full Access** modes, with interactive confirmation for high-risk commands or edits outside the workspace.
+- **Stream & Loop Protections**: The runtime monitors model output to stop repetitive token loops, resumes dropped streams automatically after transient network errors, caps unproductive read-only loops and repeated failing tool calls, and interrupts silent upstream stalls (backing off while long local commands are running).
+- **Context Limit Learning & Proxy Checks**: When a third-party provider rejects a request for exceeding its context limit, CoCode records the effective cap and retries once after compacting according to family rules. The local proxy also detects and retries malformed reasoning text leaked at the start of a response.
+
+### Developer Workflows & Document Tools
+
+- **Git Worktree Isolation**: Individual threads can run in dedicated `git worktree` checkouts on `cocode/…` branches (copying local files such as `.env`), allowing parallel tasks in the same repository without altering the main working tree.
+- **Cross-Thread Search**: Indexes conversation history across engines in a background utility process, stripping tool noise and system prompts for fast Q&A search.
+- **Zero-Setup Office & CLI Helpers**: Uses the bundled Electron runtime to run a pure-JS `office-runtime` (Word, Excel, PowerPoint, and PDF read/write), an HTML-to-PDF render queue, and built-in tools (`websearch`, `webfetch`, `ocr`, `edit`, `bgjob`) without requiring system Python, Node.js, or Microsoft Office. Long commands can move to the background while keeping the chat responsive.
+- **Multi-Format Previews & Region Annotation**: Side tabs and full-window previews support CodeMirror 6 (with diffs), page-by-page PDF.js rendering, layout-preserved PPT slides, Word/Excel/Markdown, and offline KaTeX math. Holding the shortcut key lets you drag-select any region on a document or local web preview to attach a cropped screenshot, page number, and relative coordinates directly to your next prompt.
+- **Embedded Browser Tabs**: Supports desktop and 390px mobile viewports. Once approved by the user, the agent can navigate pages, inspect interactive elements, click, type, scroll, and capture screenshots via `cocode_browser`; inactive tabs hibernate under a memory budget and restore on switch.
+
+### Collaboration, Scheduling & Local Extensions
+
+- **Sub-Agent Routing & Custom Roles**: Includes three-tier cross-channel routing (`quick`, `standard`, `deep`), supports custom roles in `~/.codex-agent/agents/*.md` (compatible with Claude Code and Gemini CLI role files), and enforces single-level delegation to prevent recursive spawning.
+- **CoBot & Local Scheduling**: Supports multiple CoBots with separate personas, versioned memories, workspace limits, and `cobot-policy.json` pre-run approval rules. CoBots support group coordination, identity-verified peer consultations, and scheduled runs (missed runs are caught up within a 6-hour window on restart).
+- **Connectors & Plugins**: Hot-loads local stdio and Streamable HTTP MCP servers, integrates WeCom via QR-code login (`@wecom/cli`), and runs sandboxed DeepSeek Harness plugins (`dsh`).
+- **Local Speech & Optional Desktop Control**: Includes offline voice transcription (`whisper-tiny` via Transformers.js and ONNX Runtime Web) and layered local memory with offline WordNet-derived lexicon matching. Under Full Access mode with explicit confirmation, users can enable allowlisted background GUI actions via [Cua Driver](https://github.com/trycua/cua), paired with a global `Esc` key listener to stop execution at any time.
+
+---
+
+## Architecture Notes
+
+Several design decisions shape how CoCode handles multi-model desktop workflows:
+
+1. **Native Engine Adapters Over a Single Universal Schema**: Model families are trained against distinct tool schemas and reasoning conventions. Rather than translating everything through one wrapper, CoCode runs Codex, opencode, and Gemini CLI close to their native formats and bridges cross-engine switches with a compact handoff summary.
+2. **Routing All Shell Commands Through the Codex Sandbox**: Built-in isolation varies widely across standalone CLIs and operating systems. Wrapping shell execution across all channels into Codex's sandbox primitives (macOS Seatbelt, Linux namespaces, and Windows restricted tokens) keeps permission boundaries consistent across platforms.
+3. **Bundling Basic CLI Helpers with Electron**: Inside restricted OS sandboxes—especially on Windows—standard network and scripting binaries often fail on TLS or permission checks. Running `office`, `webfetch`, `edit`, and `bgjob` on top of the bundled Electron Node runtime avoids external environment issues.
+4. **Keeping Previews and Annotations Inside the App**: Iterative document formatting and UI tweaks involve constant visual checks. Putting document renderers, local browser tabs, and coordinate-aware region capture in the same window removes the back-and-forth of manual screenshots.
 
 ---
 
@@ -112,13 +110,13 @@ CoCode makes several deliberate architectural trade-offs for multi-model desktop
 ### Prerequisites
 
 - **Node.js**: 22.x
-- **Package Manager**: `pnpm` (lockfile generated with pnpm 12.21.0)
-- **Platforms**: macOS (arm64 / x64), Windows (x64 / arm64), Linux (x64 / arm64)
+- **Package Manager**: `pnpm` (lockfile generated with `12.21.0`)
+- **Supported Platforms**: macOS (arm64 / x64), Windows (x64 / arm64), Linux (x64 / arm64)
 
 ### Run from Source
 
 ```sh
-# 1. Install dependencies (preserve the lockfile)
+# 1. Install dependencies
 pnpm install --frozen-lockfile
 
 # 2. Build bundled CodeMirror editor assets
@@ -131,17 +129,17 @@ pnpm test:smoke
 pnpm start
 ```
 
-### Optional Setup & Full Test Suite
+### Optional Setup & Full Tests
 
 ```sh
 pnpm office:install    # Install pure-JS Office read/write dependencies (exceljs, docx, pdf-lib, pptxgenjs, etc.)
 pnpm voice:prepare     # Download and verify offline speech runtime and whisper-tiny weights
-pnpm test              # Run full Node test suite (platform-specific tests may require local binaries/environments)
+pnpm test              # Run the Node test suite (some platform tests require local binaries or native environments)
 ```
 
 > [!IMPORTANT]
-> **Engine Requirements**: `pnpm start` launches the desktop UI and local configuration, but starting model conversations requires a compatible `codex` binary in `bin/<os>-<arch>/` or on your `PATH` (or configured native engine runtimes), along with an account login or valid API key.
-> During development, set `CODEX_AGENT_HOME` to a separate directory so tests do not touch your everyday `~/.codex-agent` data.
+> **Engine Requirements**: `pnpm start` opens the UI and local configuration, but running model conversations requires a compatible `codex` binary in `bin/<os>-<arch>/` or on your `PATH` (or configured native engine runtimes), along with an account login or API key.
+> During development, set `CODEX_AGENT_HOME` to an isolated directory so tests do not touch your everyday `~/.codex-agent` data.
 
 ---
 
@@ -149,25 +147,25 @@ pnpm test              # Run full Node test suite (platform-specific tests may r
 
 ```text
 src/
-├── main.cjs                 # Electron entry point: windows, menus, lifecycle
+├── main.cjs                 # Electron entry point: windows, menus, and lifecycle
 ├── preload.cjs              # Main-to-renderer IPC bridge
 ├── main/
-│   ├── engine.cjs           # Codex app-server process lifecycle
-│   ├── claude-engine/       # Claude native adapter (opencode ACP + sandbox wrappers)
-│   ├── gemini-engine/       # Gemini native adapter (Gemini CLI ACP + sandbox wrappers)
-│   ├── account/             # Account providers, local gateway proxy, stream/loop guards
-│   ├── *-guard.cjs          # Repeat, exploration, stall, and context-overflow guards
+│   ├── engine.cjs           # Codex app-server lifecycle management
+│   ├── claude-engine/       # Claude native channel (opencode ACP + sandbox wrappers)
+│   ├── gemini-engine/       # Gemini native channel (Gemini CLI ACP + sandbox wrappers)
+│   ├── account/             # Account providers, local gateway proxy, stream compatibility
+│   ├── *-guard.cjs          # Repeat, idle-exploration, stall, and context-overflow guards
 │   ├── worktree.cjs         # Per-thread Git Worktree isolation
 │   ├── thread-search.cjs    # Utility-process cross-thread full-text search
-│   ├── cobot*.cjs           # CoBot personas, memories, group routing, policies, runner
+│   ├── cobot*.cjs           # CoBot personas, memories, group routing, policies, scheduler
 │   ├── automations.cjs      # Local scheduled task runner
-│   ├── custom-agents.cjs    # Cross-channel custom sub-agent definitions
-│   ├── browser-agent.cjs    # Embedded browser agent backend
+│   ├── custom-agents.cjs    # Cross-engine custom sub-agent definitions
+│   ├── browser-agent.cjs    # Embedded browser control backend
 │   ├── outputs.cjs          # Turn output scanner, preview, and region annotation
 │   ├── plugin-*.cjs         # DeepSeek Harness plugin installer and sandboxed host
 │   ├── memory*.cjs          # Layered local memory and offline lexicon recall
 │   ├── wecom.cjs            # On-demand WeCom CLI QR-code integration
-│   ├── esc-watch.cjs        # Non-intrusive global Esc key watcher
+│   ├── esc-watch.cjs        # Non-intrusive global Esc cancellation listener
 │   └── screen-control.cjs   # Cua Driver integration and allowlisted GUI tool filter
 ├── renderer/                # Chat UI, side tabs, editor, previews, handoff, voice input
 ├── plugin-host/             # Isolated plugin backend runner
@@ -177,7 +175,7 @@ tools/                       # Bundled CLI helpers (websearch, webfetch, ocr, ed
 hooks/                       # Pre/post tool execution hooks
 office-runtime/              # Pure-JS Office document runtime
 skills/                      # Built-in agent skills
-native-tools/                # Native CLI patches and manifests
+native-tools/                # Native CLI patches and build manifests
 scripts/release/             # Asset preparation, privacy checks, and packaging scripts
 test/                        # Node unit tests and Electron integration tests
 licenses/                    # Third-party license texts and inventory
@@ -185,18 +183,18 @@ licenses/                    # Third-party license texts and inventory
 
 ---
 
-## Known Limitations
+## Current Limitations
 
-- **Claude Native Channel**: Does not yet support mid-turn steering (`turn/steer`), editing previously sent user messages, or engine-side native session forking (forking copies local history only). Using your own API key requires an endpoint compatible with `/v1/messages`; otherwise disable the Claude native engine in Settings to fall back to the general engine.
-- **Experimental Screen Control**: Available only under Full Access mode after explicit confirmation, automatically disabled when leaving Full Access, and intentionally excludes process termination, clipboard reading, file transfer, and arbitrary script execution tools.
-- **Platform OCR Dependencies**: macOS and Windows use built-in/system OCR components; Linux requires a local `tesseract` installation.
-- **Source vs. Official Installers**: Packaging scripts (`dist:*`) require platform-matched, checksum-verified engine archives, helper binaries, and model manifests that are intentionally excluded from this source-visible tree.
+- **Claude Native Channel**: Mid-turn steering (`turn/steer`), editing previously sent user messages, and engine-side native session forking are not yet supported (forking copies local history only). Bring-your-own API keys must target an endpoint supporting `/v1/messages`; otherwise disable the Claude native engine in Settings to fall back to the general engine.
+- **Experimental Screen Control**: Available only under Full Access mode after explicit confirmation, automatically disabled when switching back, and intentionally omits high-risk actions such as process termination, clipboard reading, file transfers, and arbitrary script execution.
+- **OCR Dependencies**: macOS and Windows use built-in system OCR; Linux requires a local `tesseract` installation.
+- **Source Tree vs. Official Installers**: Packaging commands (`dist:*`) expect platform-specific, checksum-verified engine archives, helper binaries, and model manifests that are intentionally excluded from this source-visible tree.
 
 ---
 
 ## Licenses and Acknowledgements
 
-CoCode Desktop combines original code with third-party open-source components:
+CoCode Desktop combines original code with the following open-source projects:
 
 - [openai/codex](https://github.com/openai/codex) (Apache-2.0) — Core agent engine and cross-platform sandbox
 - [anomalyco/opencode](https://github.com/anomalyco/opencode) (MIT) — ACP base for the Claude native channel
@@ -204,6 +202,6 @@ CoCode Desktop combines original code with third-party open-source components:
 - [trycua/cua](https://github.com/trycua/cua) (MIT) — Optional background desktop control
 - [WecomTeam/wecom-cli](https://github.com/WecomTeam/wecom-cli) (MIT) — WeCom connector CLI
 - [Transformers.js](https://github.com/huggingface/transformers.js) (Apache-2.0) & [ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT) — Local offline speech-to-text
-- [PDF.js](https://github.com/mozilla/pdf.js), [CodeMirror 6](https://codemirror.net/), [KaTeX](https://katex.org/), [office-runtime](office-runtime/package.json) libraries, and UI interaction ideas inspired by [CherryHQ/cherry-studio](https://github.com/CherryHQ/cherry-studio).
+- [PDF.js](https://github.com/mozilla/pdf.js), [CodeMirror 6](https://codemirror.net/), [KaTeX](https://katex.org/), [office-runtime](office-runtime/package.json) libraries, and UI interaction patterns inspired by [CherryHQ/cherry-studio](https://github.com/CherryHQ/cherry-studio).
 
 Full component versions, provenance, and license texts are listed in [licenses/NOTICE.md](licenses/NOTICE.md). Original CoCode code and distribution terms are governed by [LICENSE.md](LICENSE.md).
