@@ -93,13 +93,20 @@ function scanBytes(name, bytes, terms, own = true) {
   // an icon file can carry a build credential or a home path. Keep the private
   // key / API key checks for them, skip the text patterns.
   const iconAsset = /(?:^|\/)src\/renderer\/assets\/models\/[^/]+\.svg$/.test(name);
+  // Chromium's license bundle embeds version strings such as `4.1.1.4` that the
+  // IPv4 heuristic reads as public addresses. Vendor notices are third-party
+  // text, not our configuration: skip the path/address heuristics for them but
+  // keep the credential checks below.
+  const vendorNotice = /(?:^|\/)(?:LICENSES?\.(?:chromium|electron)(?:\.html)?|THIRD_PARTY_NOTICES[^/]*)$/i.test(name);
   if (own && !iconAsset && !bytes.subarray(0, 4096).includes(0)) {
     const pathText = bytes.toString('utf8');
-    for (const m of pathText.matchAll(/(?<![\w./-])(?:\/Users\/|\/home\/|[A-Za-z]:\\Users\\)([^/\\\s"'`<>),;]+)/g)) {
-      if (!genericUsers.has(m[1].toLowerCase())) add('personal-home-path', Buffer.byteLength(pathText.slice(0, m.index), 'utf8'));
-    }
-    for (const m of text.matchAll(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g)) {
-      if (publicAddress(m[0])) add('server-ip-literal', m.index);
+    if (!vendorNotice) {
+      for (const m of pathText.matchAll(/(?<![\w./-])(?:\/Users\/|\/home\/|[A-Za-z]:\\Users\\)([^/\\\s"'`<>),;]+)/g)) {
+        if (!genericUsers.has(m[1].toLowerCase())) add('personal-home-path', Buffer.byteLength(pathText.slice(0, m.index), 'utf8'));
+      }
+      for (const m of text.matchAll(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g)) {
+        if (publicAddress(m[0])) add('server-ip-literal', m.index);
+      }
     }
     for (const m of text.matchAll(/\b(?:https?|socks5h?|postgres(?:ql)?|mysql|redis):\/\/[^/\s:@]+:[^/\s@]+@/g)) {
       add('credential-in-url', m.index);
