@@ -967,6 +967,7 @@ body.sidebar-dragging * {
 .user-bubble {
   max-width: 82%; background: var(--bg-user); border-radius: 18px; padding: 9px 15px;
   white-space: pre-wrap; word-break: break-word;
+  position: relative;
 }
 .peer-msg { display: flex; justify-content: flex-start; margin: 0 0 14px; }
 .peer-bubble {
@@ -2290,20 +2291,35 @@ a.md-path { color: var(--link); cursor: pointer; }
 @media (prefers-reduced-motion: reduce) {
   .shimmer-text { animation: none; background: none; -webkit-text-fill-color: var(--text-3); }
 }
-/* A sent message is uncovered from the right edge, like ink spreading. Only
-   clip-path changes: no movement, scaling or blur, so it stays smooth and does
-   not disturb the layout around it. The bubble is animated, not the row, and
-   `backwards` fill leaves its opacity to the `.sending` rule below. */
+/* A sent message is uncovered from the right edge, like ink spreading. The
+   cover is a pseudo-element sliding left on `transform`, which the compositor
+   can run on its own: a busy main thread may drop a frame, but it can never
+   leave the bubble stuck half-clipped the way a clip-path animation did while
+   a long thread streamed and re-rendered markdown. The cover matches the page
+   background, so the un-revealed half is as invisible as it was under
+   clip-path. `both` keeps the cover down through the inherited catch-up delay
+   and out of sight once the reveal has finished. */
 @keyframes msg-send {
-  from { clip-path: inset(0 0 0 100% round 18px); }
-  to { clip-path: inset(0 0 0 0 round 18px); }
+  from { transform: translate3d(0, 0, 0); }
+  to { transform: translate3d(-101%, 0, 0); }
 }
 /* 520ms: thread.js keeps the `enter` class for as long (SEND_ENTER_MS), or morph would cut it short. */
 .user-msg.enter { animation: none; }
-.user-msg.enter .user-bubble { animation: msg-send 520ms var(--ease-out) backwards; animation-delay: inherit; }
-/* `inherit` matters: thread.js puts the catch-up delay (-elapsed ms) on the row.
-   Without it a bubble rebuilt mid-reveal (thread created, engine echo) started
-   its clip from zero again, or was cut off when the row was replaced. */
+.user-msg.enter .user-bubble { animation: none; animation-delay: inherit; overflow: hidden; }
+.user-msg.enter .user-bubble::after {
+  content: '';
+  position: absolute; inset: 0;
+  border-radius: inherit;
+  background: var(--bg);
+  pointer-events: none;
+  will-change: transform;
+  animation: msg-send 520ms var(--ease-out) both;
+  animation-delay: inherit;
+}
+/* `inherit` matters: thread.js puts the catch-up delay (-elapsed ms) on the row,
+   and the bubble passes it down to the cover. Without it a bubble rebuilt
+   mid-reveal (thread created, engine echo) started its reveal from zero again,
+   or was cut off when the row was replaced. */
 /* The placeholder bubble is shown before the engine has accepted it. */
 .user-msg.sending .user-bubble { opacity: 0.72; transition: opacity 240ms ease; }
 /* Welcome entrance: staggered and gentle.
