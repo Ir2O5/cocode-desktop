@@ -22,11 +22,7 @@
   </p>
 </div>
 
-CoCode is an Electron-based desktop agent client (independently developed and not affiliated with any model provider). It combines Codex, Claude, and Gemini CLI engines, cross-platform sandboxing, code and Office document previews, an embedded browser, and multi-role automation (CoBot) inside one window, avoiding constant context switching across terminals, editors, and document viewers.
-
-> [!NOTE]
-> **Licensing & Repository Scope**: This repository is a **source-available** snapshot of the CoCode desktop client. It excludes server-side services, account data, model weights, and prebuilt engine binaries.
-> The official desktop build is free for individuals and organizations for daily work and commercial project delivery, and supports bring-your-own third-party API keys without purchasing platform credits. Commercial redistribution, white-labeling, or distributing modified builds with official entrypoints, branding, or copyright notices removed or replaced requires prior written permission. See [LICENSE.md](LICENSE.md) and [licenses/NOTICE.md](licenses/NOTICE.md) for full terms.
+CoCode is an Electron-based desktop agent client. It combines Codex, Claude, and Gemini CLI engines, cross-platform sandboxing, code and Office document previews, an embedded browser, and multi-role automation (CoBot) inside one window, avoiding constant context switching across terminals, editors, and document viewers.
 
 ## Interface Preview
 
@@ -195,6 +191,10 @@ licenses/                    # Third-party license texts and inventory
 ---
 
 ## Licenses and Acknowledgements
+
+CoCode Desktop is released as source-available, not as an OSI open-source project. This repository excludes server-side code, account data, model weights, and prebuilt engine binaries.
+
+The client is free for personal and commercial use, works with your own third-party API key, and does not require platform credits. Redistribution, white-labeling, or removing branding and copyright notices requires written permission. See [LICENSE.md](LICENSE.md) for the full terms.
 
 CoCode Desktop combines original code with the following open-source projects:
 
