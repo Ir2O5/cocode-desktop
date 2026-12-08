@@ -33,3 +33,25 @@ jobs:
         run: pnpm editor:prepare
       - name: Smoke tests
         run: pnpm test:smoke
+
+  full:
+    name: Full test suite (macOS)
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.21.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install app dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build editor assets
+        run: pnpm editor:prepare
+      - name: Install office runtime dependencies
+        run: npm run office:install
+      - name: Full test suite
+        run: npm test
