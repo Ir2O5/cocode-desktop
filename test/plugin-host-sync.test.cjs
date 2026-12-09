@@ -11,7 +11,32 @@
 const test = require('node:test');
 const assert = require('assert');
 
-const { PluginHost } = require('../src/main/plugin-host.cjs');
+const hostPath = require.resolve('../src/main/plugin-host.cjs');
+const nativeHost = require(hostPath);
+// sync's process launcher is already a stub. Run the same supported-host
+// state transitions on CI without pretending that the Linux sandbox exists.
+function macHost() {
+  if (process.platform === 'darwin') return nativeHost.PluginHost;
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  const saved = require.cache[hostPath];
+  try {
+    delete require.cache[hostPath];
+    Object.defineProperty(process, 'platform', { value: 'darwin' });
+    return require(hostPath).PluginHost;
+  } finally {
+    Object.defineProperty(process, 'platform', platform);
+    require.cache[hostPath] = saved;
+  }
+}
+const PluginHost = macHost();
+
+test('the real platform gate does not enable the plugin sandbox on Linux or Windows', () => {
+  assert.strictEqual(nativeHost.PluginHost.supported, process.platform === 'darwin');
+  if (!nativeHost.PluginHost.supported) {
+    const host = new nativeHost.PluginHost({ app: {}, settings: () => ({}) });
+    assert.deepStrictEqual(host.wanted(), []);
+  }
+});
 
 function makeHost() {
   const starts = [];

@@ -11,6 +11,16 @@ const roots = new Set();
 const tests = [];
 const test = (name, fn) => tests.push({ name, fn });
 
+function macCopyEnv(dir) {
+  if (process.platform === 'darwin') return process.env;
+  const bin = path.join(dir, 'mac-fixture-bin');
+  fs.mkdirSync(bin);
+  // The fixture contains just regular files and executable mode bits. macOS
+  // exercises ditto itself; Linux still performs the copy, rename and rollback.
+  fs.writeFileSync(path.join(bin, 'ditto'), '#!/bin/sh\nexec cp -pR "$1" "$2"\n', { mode: 0o755 });
+  return { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` };
+}
+
 function fixture(kind = 'mac') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cocode-update-test-'));
   roots.add(dir);
@@ -159,7 +169,7 @@ test('mac helper stages beside the app and keeps a same-filesystem rollback bund
     waitPid: 99999999, probeSeconds: 1, verifySignature: false
   }));
   assert.strictEqual(spawnSync('/bin/sh', ['-n', script]).status, 0);
-  const result = spawnSync('/bin/sh', [script], { timeout: 10000 });
+  const result = spawnSync('/bin/sh', [script], { env: macCopyEnv(dir), timeout: 10000 });
   try {
     assert.strictEqual(result.status, 0, String(result.stderr || ''));
     assert.strictEqual(fs.readFileSync(path.join(dir, 'launch.txt'), 'utf8'), 'new');
@@ -187,7 +197,7 @@ test('an incomplete staged bundle leaves the current app untouched', () => {
   fs.writeFileSync(script, updater._script(live, staged, tmp, {
     waitPid: 99999999, probeSeconds: 1, verifySignature: false
   }));
-  const result = spawnSync('/bin/sh', [script], { timeout: 10000 });
+  const result = spawnSync('/bin/sh', [script], { env: macCopyEnv(dir), timeout: 10000 });
   assert.notStrictEqual(result.status, 0);
   assert.ok(fs.existsSync(path.join(liveMac, 'CoCode')), 'live app is still in place');
   assert.ok(!fs.readdirSync(dir).some((name) => name.startsWith('CoCode.app.cocode-old-')), 'nothing was moved');
@@ -215,7 +225,7 @@ test('mac helper restores and reopens the previous app when the replacement exit
     waitPid: 99999999, probeSeconds: 1, verifySignature: false
   }));
   const result = spawnSync('/bin/sh', [script], {
-    env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}`, COCODE_TEST_REOPENED: reopened },
+    env: { ...process.env, PATH: `${bin}${path.delimiter}${macCopyEnv(dir).PATH}`, COCODE_TEST_REOPENED: reopened },
     timeout: 10000
   });
   assert.strictEqual(result.status, 1);
