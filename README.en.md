@@ -5,6 +5,11 @@ This repository publishes a source snapshot for each desktop release. The full d
   <h1>CoCode Desktop</h1>
   <p>Cross-platform desktop client for AI-assisted development and document work</p>
   <p><strong>Free client · Bring your own API key, or run on CoCode credits</strong></p>
+  <p>
+    <a href="https://github.com/Ir2O5/cocode-desktop/releases/latest"><strong>Download the latest release</strong></a>
+    ·
+    <a href="#get-started">First launch: use your API key</a>
+  </p>
   <p><a href="README.md">简体中文</a> | English</p>
   <p>
     <a href="#interface-preview">Interface Preview</a> ·
@@ -25,6 +30,13 @@ This repository publishes a source snapshot for each desktop release. The full d
 </div>
 
 CoCode is an Electron-based desktop agent client. It combines Codex, Claude, and Gemini CLI engines, cross-platform sandboxing, code and Office document previews, an embedded browser, and multi-role automation (CoBot) inside one window, avoiding constant context switching across terminals, editors, and document viewers.
+
+## Get started
+
+1. Download the installer for your platform from [Releases](https://github.com/Ir2O5/cocode-desktop/releases/latest) (macOS / Windows / Linux).
+2. Open CoCode. On the welcome screen, switch to the **API Key** tab and enter your own API URL, key, and model — or sign in to use CoCode credits.
+
+> Building from source? See [Quick Start](#quick-start).
 
 ## Interface Preview
 

@@ -5,6 +5,11 @@
   <h1>CoCode Desktop</h1>
   <p>跨平台桌面 AI 编程与办公客户端</p>
   <p><strong>客户端免费 · 支持自带第三方 API Key，也可使用 CoCode 额度</strong></p>
+  <p>
+    <a href="https://github.com/Ir2O5/cocode-desktop/releases/latest"><strong>下载最新版</strong></a>
+    ·
+    <a href="#开始使用">首次启动：用 API Key</a>
+  </p>
   <p>简体中文 | <a href="README.en.md">English</a></p>
   <p>
     <a href="#界面预览">界面预览</a> ·
@@ -25,6 +30,13 @@
 </div>
 
 CoCode 是一个基于 Electron 的桌面智能体客户端。它把 Codex、Claude、Gemini 等命令行智能体引擎、跨平台权限沙箱、代码与办公文档预览、内置浏览器以及多角色协作（CoBot）集成到同一个窗口里，减少在终端、编辑器和文档工具之间频繁切换的成本。
+
+## 开始使用
+
+1. 从 [Releases](https://github.com/Ir2O5/cocode-desktop/releases/latest) 下载对应平台的安装包（macOS / Windows / Linux）。
+2. 安装并打开 CoCode。首次启动的欢迎页有「账号登录 / API Key」两个标签；选择 **API Key**，填入自己的 API 地址、Key 和模型即可开始，也可以登录使用 CoCode 额度。
+
+> 想从源码构建？见 [快速开始](#快速开始)。
 
 ## 界面预览
 
