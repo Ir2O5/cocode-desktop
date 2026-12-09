@@ -31,6 +31,18 @@ function portAnswers(port, timeoutMs = 800) {
 }
 
 /**
+ * One line per configured server. When a connector is missing from a
+ * conversation, this is the first place to look: it shows exactly which servers
+ * the generated config.toml handed to codex and whether each one is enabled.
+ * Credentials never appear here — only names, transports and on/off.
+ */
+function logMcpServers(settings, extra) {
+  const all = [...(Array.isArray(settings.mcpServers) ? settings.mcpServers : []), ...extra];
+  const list = all.map((s) => `${s.name}(${s.transport === 'http' ? 'http' : 'stdio'}${s.enabled === false ? ',off' : ''})`);
+  console.log(`[mcp] ${path.join(CODEX_HOME, 'config.toml')} · ${all.length} server(s): ${list.join(' ') || '(none)'}`);
+}
+
+/**
  * GUI apps on macOS/Linux start with a minimal PATH, so tools installed through
  * Homebrew, nvm, pyenv… would be invisible to the agent's shell. Resolve the PATH a
  * login shell would see, once.
@@ -90,6 +102,7 @@ class Engine extends EventEmitter {
   /** Regenerate CODEX_HOME/config.toml; new threads pick it up without a restart. */
   writeConfig() {
     const settings = loadSettings();
+    const extra = [screenControl.mcpServer(settings), ...this.extraServers(settings)].filter(Boolean);
     writeCodexConfig(settings, {
       accountGatewayUrl: this.gatewayProxy.baseUrl,
       apiGatewayUrl: this.apiProxy ? this.apiProxy.baseUrl : null,
@@ -104,9 +117,10 @@ class Engine extends EventEmitter {
       // Built-in servers next to the user's connectors. Web search stays a shell
       // command (`websearch`, see tools/): every model already has exec_command,
       // so it works even on channels the tool-shape adapter does not cover.
-      extraMcpServers: [screenControl.mcpServer(settings), ...this.extraServers(settings)].filter(Boolean),
+      extraMcpServers: extra,
       hooksToml: renderHooksToml(settings, this.app)
     });
+    logMcpServers(settings, extra);
   }
 
   /** Skill roots codex should scan: the app bundle plus the user's external folder. */

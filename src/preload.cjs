@@ -351,6 +351,8 @@ contextBridge.exposeInMainWorld('agent', {
   mcp: {
     save: (list) => call('mcp:save', list),
     status: () => call('mcp:status'),
+    inspect: () => call('mcp:inspect'),
+    reload: () => call('mcp:reload'),
     test: (name) => call('mcp:test', name),
     prepare: () => call('mcp:prepare'),
     importConfig: (text) => call('mcp:import', text),
