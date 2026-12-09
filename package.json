@@ -21,7 +21,10 @@
     "dist:linux-arm64": "electron-builder --linux --arm64",
     "office:install": "cd office-runtime && npm ci --omit=optional --ignore-scripts --no-audit --no-fund && node prune.cjs",
     "claude:report": "node src/main/claude-engine/compat/report.cjs",
-    "privacy:check": "node scripts/release/privacy.cjs"
+    "privacy:check": "node scripts/release/privacy.cjs",
+    "lint": "oxlint src test scripts",
+    "check:sources": "node scripts/check-sources.cjs --syntax-only",
+    "check:all": "node scripts/check-sources.cjs && oxlint src test scripts"
   },
   "codexAgent": {
     "accountServerUrl": "https://cocode.one",
@@ -263,7 +266,8 @@
     "codemirror": "^6.0.2",
     "electron": "^43.9.1",
     "electron-builder": "^26.18.0",
-    "esbuild": "^0.28.2"
+    "esbuild": "^0.28.2",
+    "oxlint": "1.97.0"
   },
   "dependencies": {
     "zod": "4.6.7"

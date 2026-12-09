@@ -1,0 +1,22 @@
+{
+  "categories": {
+    "correctness": "error"
+  },
+  "ignorePatterns": [
+    "src/renderer/vendor/**",
+    "native-tools/**",
+    "office-runtime/**",
+    "dist/**",
+    "CoCoDe-GitHub/**"
+  ],
+  "rules": {
+    "no-unused-vars": "off",
+    "no-unused-expressions": "off",
+    "no-useless-escape": "off",
+    "no-control-regex": "off",
+    "unicorn/no-useless-spread": "off",
+    "unicorn/no-useless-fallback-in-spread": "off",
+    "unicorn/prefer-string-starts-ends-with": "off",
+    "unicorn/no-thenable": "off"
+  }
+}

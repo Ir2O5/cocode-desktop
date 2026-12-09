@@ -55,3 +55,51 @@ jobs:
         run: npm run office:install
       - name: Full test suite
         run: npm test
+
+  # Packaging stays in the private release pipeline: bin/<os>-<arch> engine
+  # binaries and native-tools/out are build products, not part of this repo.
+  windows:
+    name: Windows static checks
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.21.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Build editor assets
+        run: pnpm editor:prepare
+      - name: Lint
+        run: pnpm lint
+      - name: Source checks
+        run: pnpm check:sources
+
+  linux:
+    name: Full test suite (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.21.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Build editor assets
+        run: pnpm editor:prepare
+      - name: Install office runtime dependencies
+        run: npm run office:install
+      - name: Lint and source checks
+        run: pnpm check:all
+      - name: Full test suite
+        run: npm test

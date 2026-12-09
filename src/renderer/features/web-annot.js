@@ -534,6 +534,9 @@
   // No app.js helpers are needed: the page function is self-contained and the
   // panel only calls inject(). Kept as a factory so renderer-features.test.cjs
   // can hold every feature to the same dependency rule.
+  // The factory takes no dependencies; the empty pattern keeps the shared
+  // feature signature that renderer-features.test.cjs enforces.
+  // oxlint-disable-next-line no-empty-pattern
   features.webAnnot = function ({}) {
     return { page, inject };
   };

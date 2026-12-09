@@ -371,6 +371,8 @@
         if (st === 'running' || st === 'error' || st === 'blocked') break;
         await new Promise((r) => setTimeout(r, 500));
       }
+      // Reassigning src is the reliable way to reload the preview iframe here.
+      // oxlint-disable-next-line no-self-assign
       if (panelFrame === pf) pf.src = pf.src;
     }
 
