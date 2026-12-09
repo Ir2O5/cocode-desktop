@@ -12,6 +12,9 @@
   let worker;
   let modelReady = false;
   let loadHintShown = false;
+  let loadTip = null;
+  let loadTipAnchor = null;
+  let loadTipTimer = null;
   const consentKey = 'cocode.voiceConsent';
   const languageKey = 'cocode.voiceLanguage';
   let consentPrompt;
@@ -64,6 +67,41 @@
     stream?.getTracks().forEach((track) => track.stop());
   }
 
+  function placeLoadTip() {
+    if (!loadTip || !loadTipAnchor) return;
+    const r = loadTipAnchor.getBoundingClientRect();
+    loadTip.style.right = `${Math.max(8, window.innerWidth - r.right)}px`;
+    loadTip.style.bottom = `${Math.max(8, window.innerHeight - r.top + 10)}px`;
+    loadTip.style.setProperty('--tip-arrow-right', `${Math.max(12, r.width / 2 - 6)}px`);
+  }
+
+  function dismissLoadTip() {
+    clearTimeout(loadTipTimer);
+    loadTipTimer = null;
+    window.removeEventListener('resize', placeLoadTip);
+    if (!loadTip) return;
+    const el = loadTip;
+    loadTip = null;
+    loadTipAnchor = null;
+    el.classList.add('leaving');
+    setTimeout(() => el.remove(), 160);
+  }
+
+  /** A quiet, self-dismissing hint beside the mic; never a toast. */
+  function showLoadTip(run) {
+    if (loadTip || !run.button.isConnected) return;
+    const el = document.createElement('div');
+    el.className = 'voice-tip';
+    el.setAttribute('role', 'status');
+    el.textContent = run.tr('首次使用需在本机加载语音模型，通常几秒；之后可离线转写。');
+    document.body.appendChild(el);
+    loadTip = el;
+    loadTipAnchor = run.button;
+    placeLoadTip();
+    window.addEventListener('resize', placeLoadTip);
+    loadTipTimer = setTimeout(dismissLoadTip, 10000);
+  }
+
   function paint(run, state) {
     const { button, tr } = run;
     const label = tr({
@@ -82,6 +120,7 @@
   function finish(run, { cancelWorker = false } = {}) {
     if (job !== run) return;
     job = null;
+    if (loadTipAnchor === run.button) dismissLoadTip();
     clearTimeout(run.timer);
     clearTimeout(run.deadline);
     clearTimeout(run.captureTimeout);
@@ -157,6 +196,7 @@
       if (data.unavailable) return fail(run, '本地语音识别组件不可用，请重新安装 CoCode。');
       if (data.error) return fail(run, MODEL_FAILURE);
       if (data.ready) {
+        dismissLoadTip();
         if (run.resolveModel) {
           clearTimeout(run.deadline);
           modelReady = true;
@@ -274,7 +314,7 @@
         }
         if (!run.native && !modelReady && !loadHintShown) {
           loadHintShown = true;
-          run.toast(run.tr('正在加载本地语音模型，第一次需要几秒…'), { kind: 'info' });
+          showLoadTip(run);
         }
         if (!run.native && !await watchWorker(run)) return;
       } catch (_) {

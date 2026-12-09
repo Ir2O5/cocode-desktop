@@ -2009,6 +2009,22 @@ a.md-path { color: var(--link); cursor: pointer; }
   transition: transform 95ms cubic-bezier(.16, .72, .29, 1);
 }
 .voice-input:is([data-voice-state="starting"], [data-voice-state="transcribing"]) .voice-spinner { animation: voice-orbit 1.5s infinite; }
+/* First-use speech model hint: a quiet bubble beside the mic, never a toast. */
+.voice-tip {
+  position: fixed; z-index: 60; max-width: 236px;
+  padding: 8px 11px; border-radius: 10px;
+  background: var(--bg-elev); border: 1px solid var(--border);
+  box-shadow: var(--shadow); color: var(--text-3);
+  font-size: 12px; line-height: 1.45; pointer-events: none;
+  animation: model-tip-in 180ms var(--ease-out) both;
+}
+.voice-tip::after {
+  content: ''; position: absolute; bottom: -5px; right: var(--tip-arrow-right, 16px);
+  width: 9px; height: 9px; background: var(--bg-elev);
+  border-right: 1px solid var(--border); border-bottom: 1px solid var(--border);
+  transform: rotate(45deg);
+}
+.voice-tip.leaving { animation: model-tip-out 150ms ease-in forwards; }
 @keyframes voice-orbit {
   0% { transform: rotate(0deg); stroke-dasharray: 8 33; animation-timing-function: cubic-bezier(.38, .05, .5, .92); }
   38% { transform: rotate(82deg); stroke-dasharray: 18 23; animation-timing-function: cubic-bezier(.25, .05, .2, 1); }

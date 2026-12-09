@@ -197,7 +197,7 @@ window.I18N_EN = {
   "语音识别语言": "Voice recognition language",
   "中文": "Chinese",
   "默认跟随系统语言。用中文说话时不要选 English。": "Defaults to the system language. Do not choose English when you speak Chinese.",
-  "正在加载本地语音模型，第一次需要几秒…": "Loading the local speech model. The first run takes a few seconds…",
+  "首次使用需在本机加载语音模型，通常几秒；之后可离线转写。": "The speech model loads locally on first use (a few seconds); after that, dictation works offline.",
   "麦克风连接已断开，请重新点击语音输入": "The microphone disconnected. Click voice input again.",
   "开启语音输入？": "Use voice input?",
   "草稿已达长度上限": "The draft has reached its length limit.",
