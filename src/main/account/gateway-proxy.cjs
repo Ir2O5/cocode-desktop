@@ -596,16 +596,24 @@ class GatewayProxy {
         console.log('[request-guard] normalized agent transport (' + model + ')');
       }
     }
-    // Codex treats the local proxy as a custom provider, so it advertises the
-    // collaboration tools without the `encrypted` marker. OpenAI reserves those
-    // names and rejects any other schema ("Function 'collaboration.followup_task'
-    // is reserved for use by this model"); restore the native annotation for
-    // OpenAI-family models. Third-party channels keep the plaintext form.
+    // OpenAI reserves the `collaboration` namespace and requires its exact
+    // schema, which also encrypts every task message server-side. Rename the
+    // namespace on the way out so the tasks stay plaintext and a third-party
+    // child can read them; the response is mapped back below. If there is
+    // nothing to alias, fall back to restoring the native schema.
+    let plaintextCollab = false;
     if (hasBody && /\/responses$/.test(route) && !this.adaptTools(model)) {
-      const native = toolShape.restoreNativeSchema(full);
-      if (native.changed) {
-        full = native.buffer;
-        console.log(`[request-guard] restored reserved collaboration schema (${model})`);
+      const aliased = toolShape.aliasCollaborationRequest(full);
+      if (aliased.changed) {
+        full = aliased.buffer;
+        plaintextCollab = Boolean(aliased.aliased);
+        console.log(`[request-guard] aliased collaboration tools for plaintext delivery (${model})`);
+      } else {
+        const native = toolShape.restoreNativeSchema(full);
+        if (native.changed) {
+          full = native.buffer;
+          console.log(`[request-guard] restored reserved collaboration schema (${model})`);
+        }
       }
     }
     // Third-party models cannot call codex's namespaced (MCP) tools; flatten them
@@ -888,11 +896,11 @@ class GatewayProxy {
     const resolveSpawnModel = responsesRoute && upstreamRes.ok
       ? (name) => resolveCatalogSlug(name, slugs ??= readCatalogSlugs())
       : null;
-    const adaptCalls = toolMap || resolveSpawnModel;
+    const adaptCalls = toolMap || resolveSpawnModel || plaintextCollab;
     if ((adaptCalls || wrapShell) && upstreamRes.body && !sse) {
       // A non-streaming answer is small; buffer it so the calls can be rewritten.
       const raw = Buffer.from(await upstreamRes.arrayBuffer());
-      let fixed = adaptCalls ? toolShape.restoreJson(raw, toolMap, resolveSpawnModel) : raw;
+      let fixed = adaptCalls ? toolShape.restoreJson(raw, toolMap, resolveSpawnModel, plaintextCollab) : raw;
       if (wrapShell && upstreamRes.status < 400) fixed = autoBg.wrapJson(fixed);
       if (cacheKeys.length && responsesRoute) {
         const tap = new CacheUsageTap(false, (reported) => this._recordCacheReport(cacheKeys, reported));
@@ -1013,7 +1021,7 @@ class GatewayProxy {
     let out = bodyStream;
     // Upstream keep-alive comments end Gemini CLI streams in "Incomplete JSON segment at the end".
     if (gemini && sse) out = out.pipe(stripSseComments());
-    if (adaptCalls && sse) out = out.pipe(toolShape.restoreStream(toolMap, resolveSpawnModel));
+    if (adaptCalls && sse) out = out.pipe(toolShape.restoreStream(toolMap, resolveSpawnModel, plaintextCollab));
     if (wrapShell && sse) out = out.pipe(autoBg.wrapStream());
     if (responsesRoute && sse) out = out.pipe(overflow.fixStream(reportOverflow, progress));
     // GPT web replies carry ChatGPT's citation markers; they are metadata, not text.

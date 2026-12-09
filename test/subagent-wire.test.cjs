@@ -8,7 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { gunzipSync } = require('node:zlib');
 
-async function run({ binary, home, parent, child, childOverride = child, native = false, nativeParent = false, blockedChild = false }) {
+async function run({ binary, home, parent, child, childOverride = child, native = false, aliasParent = false }) {
   const { ensureAppDirs, CODEX_HOME } = require('../src/main/paths.cjs');
   const { writeCatalog } = require('../src/main/model-catalog.cjs');
   const { GatewayProxy } = require('../src/main/account/gateway-proxy.cjs');
@@ -28,6 +28,7 @@ async function run({ binary, home, parent, child, childOverride = child, native 
   let advertisedName;
   let portable = false;
   let nativeMail = false;
+  let aliasSeen = false;
   const upstream = http.createServer(async (req, res) => {
     if (req.method !== 'POST' || req.url !== '/v1/responses') {
       res.writeHead(404).end();
@@ -59,15 +60,17 @@ async function run({ binary, home, parent, child, childOverride = child, native 
     send('response.created', { response: { ...response, status: 'in_progress' } });
     if (body.model === parent && !parentStarted) {
       parentStarted = true;
-      const mail = nativeParent ? body.tools.find((t) => t.name === 'collaboration')?.tools : body.tools;
-      const prefix = nativeParent ? '' : 'collaboration__';
+      const group = body.tools.find((t) => t.type === 'namespace' && (t.name === 'collaboration' || t.name === 'cocode_collaboration'));
+      const mail = group ? group.tools : body.tools;
+      const prefix = group ? '' : 'collaboration__';
       const field = (name) => mail?.find((t) => t.name === prefix + name)?.parameters?.properties?.message;
+      aliasSeen = group?.name === 'cocode_collaboration';
       portable = ['spawn_agent', 'followup_task', 'send_message'].every((name) => field(name)?.type === 'string' && !field(name).encrypted);
       nativeMail = ['spawn_agent', 'followup_task', 'send_message'].every((name) => field(name)?.type === 'string' && field(name).encrypted === true);
       advertisedName = mail?.find((tool) => tool.name === prefix + 'spawn_agent')?.name;
       for (let i = 0; i < fanout; i++) {
         const args = JSON.stringify({ task_name: `wire_child_${i}`, message: field('spawn_agent')?.encrypted ? 'gAAAAA' + 'A'.repeat(160) : task(i), model: childOverride, fork_turns: 'none' });
-        const call = { type: 'function_call', id: `fc_spawn_${i}`, name: advertisedName, ...(nativeParent && { namespace: 'collaboration' }), call_id: `call_spawn_test_${i}`, arguments: args };
+        const call = { type: 'function_call', id: `fc_spawn_${i}`, name: advertisedName, ...(group && { namespace: group.name }), call_id: `call_spawn_test_${i}`, arguments: args };
         send('response.output_item.added', { output_index: i, item: { ...call, arguments: '' } });
         send('response.function_call_arguments.delta', { output_index: i, item_id: call.id, delta: args });
         send('response.function_call_arguments.done', { output_index: i, item_id: call.id, arguments: args });
@@ -144,18 +147,10 @@ async function run({ binary, home, parent, child, childOverride = child, native 
       completed
     ]);
     assert.equal(turn.status, 'completed', turn.error?.message);
-    assert.equal(advertisedName, nativeParent ? 'spawn_agent' : 'collaboration__spawn_agent');
-    assert.equal(nativeMail, nativeParent, 'an OpenAI parent must keep the reserved encrypted schema');
-    assert.equal(portable, !nativeParent, 'third-party sends keep the portable plaintext schema');
-    if (blockedChild) {
-      // OpenAI encrypts the brief because its reserved schema marks `message`
-      // encrypted. A third-party child cannot read that ciphertext, so the proxy
-      // refuses the handoff (openai/codex#34833); the child must never start.
-      await new Promise((resolve) => setTimeout(resolve, 500));
-      assert.equal(requests.filter((m) => m === child).length, 0, 'ciphertext brief must not reach a third-party child');
-      console.log(`ok: ${parent} keeps the reserved collaboration schema; ciphertext brief blocked for ${child}`);
-      return;
-    }
+    assert.equal(advertisedName, aliasParent ? 'spawn_agent' : 'collaboration__spawn_agent');
+    assert.equal(aliasSeen, aliasParent, 'OpenAI parents must use the non-reserved collaboration namespace');
+    assert.equal(nativeMail, false, 'task messages must stay plaintext');
+    assert.ok(portable, 'every parent advertises portable message fields');
     assert.match(JSON.stringify(toolResults), /wire_child/);
     assert.doesNotMatch(JSON.stringify(toolResults), /unknown model/i);
     while (requests.filter((m) => m === child).length < expectedChildren) {
@@ -200,7 +195,7 @@ async function main() {
     await run({ binary, home, parent: deepseek, child: 'GPT-6.2-Sol', childOverride: 'GPT6.2sol', native: true });
     if (!process.env.COCODE_TEST_SPAWN_FANOUT) {
       await run({ binary, home, parent: 'kimi-k2.7-code', child: deepseek });
-      await run({ binary, home, parent: 'GPT-6.2-Sol', child: deepseek, nativeParent: true, blockedChild: true });
+      await run({ binary, home, parent: 'GPT-6.2-Sol', child: deepseek, childOverride: 'Deepseek v4.1 flash', aliasParent: true });
     }
   } finally {
     fs.rmSync(home, { recursive: true, force: true });

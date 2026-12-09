@@ -79,8 +79,88 @@ function restoreNativeMailTools(tools) {
   return changed;
 }
 
+const COLLAB_NAMESPACE = 'collaboration';
+// OpenAI reserves the `collaboration` namespace and validates its tool schemas
+// byte for byte, which also makes the server encrypt every task message. A
+// third-party child cannot read that ciphertext. Renaming the namespace on the
+// OpenAI wire keeps the tools ordinary functions, so arguments stay plaintext;
+// `restoreCollaborationAlias` puts the real namespace back for codex.
+const COLLAB_ALIAS = 'cocode_collaboration';
+
+function isCollaborationMail(name) {
+  return NATIVE_MAIL_TOOLS.has(name);
+}
+
+/**
+ * Alias the collaboration namespace for an OpenAI-family request and make the
+ * three message fields portable. Historical calls are rewritten the same way so
+ * the transcript and the advertised tools agree.
+ * @returns {{ buffer: Buffer, changed: boolean }}
+ */
+function aliasCollaborationRequest(buffer) {
+  if (!buffer?.length || !buffer.includes('collaboration')) return { buffer, changed: false };
+  let body;
+  try { body = JSON.parse(buffer.toString('utf8')); } catch (_) { return { buffer, changed: false }; }
+  if (!body || typeof body !== 'object') return { buffer, changed: false };
+  let changed = portableMailTools(body.tools);
+  let aliased = false;
+  if (Array.isArray(body.tools)) {
+    for (const tool of body.tools) {
+      if (tool?.type === 'namespace' && tool.name === COLLAB_NAMESPACE) {
+        tool.name = COLLAB_ALIAS;
+        aliased = true;
+        changed = true;
+      }
+    }
+  }
+  const visit = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { node.forEach(visit); return; }
+    if (node.type === 'function_call' && node.namespace === COLLAB_NAMESPACE) {
+      node.namespace = COLLAB_ALIAS;
+      delete node.encrypted_function_args;
+      aliased = true;
+      changed = true;
+    }
+    for (const key of ['item', 'response', 'output']) if (node[key]) visit(node[key]);
+  };
+  visit(body.input);
+  const choice = body.tool_choice;
+  if (choice && typeof choice === 'object' && choice.namespace === COLLAB_NAMESPACE) {
+    choice.namespace = COLLAB_ALIAS;
+    aliased = true;
+    changed = true;
+  }
+  if (!changed) return { buffer, changed: false };
+  return { buffer: Buffer.from(JSON.stringify(body)), changed: true, aliased };
+}
+
+/**
+ * Put the real collaboration namespace back on a model response and mark the
+ * three message tools as direct plaintext. Codex switches to
+ * `AgentMessage::Plaintext` when `encrypted_function_args` is an empty list, so
+ * the task text stays readable for a child on any provider.
+ */
+function restoreCollaborationAlias(value) {
+  let changed = false;
+  const visit = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { node.forEach(visit); return; }
+    if (node.type === 'function_call' && node.namespace === COLLAB_ALIAS) {
+      node.namespace = COLLAB_NAMESPACE;
+      if (isCollaborationMail(node.name)) node.encrypted_function_args = [];
+      changed = true;
+    }
+    for (const key of ['item', 'response', 'output']) if (node[key]) visit(node[key]);
+  };
+  visit(value);
+  return changed;
+}
+
 /**
  * Restore the reserved collaboration tool schema on an OpenAI-family request.
+ * Kept as a fallback for a request that carries no namespaced collaboration
+ * tools to alias.
  * @returns {{ buffer: Buffer, changed: boolean }}
  */
 function restoreNativeSchema(buffer) {
@@ -213,8 +293,11 @@ function normalizeSpawnArguments(args, resolveModel) {
 }
 
 /** Restore namespaced calls and resolve spawn_agent model shorthand against the catalog. */
-function restore(value, map, resolveSpawnModel) {
+function restore(value, map, resolveSpawnModel, aliasCollab) {
   let changed = false;
+  // The alias must be gone before spawn_agent model shorthands are resolved:
+  // isSpawnCall only matches the real `collaboration` namespace.
+  if (aliasCollab && restoreCollaborationAlias(value)) changed = true;
   const visit = (node) => {
     if (!node || typeof node !== 'object') return;
     if (Array.isArray(node)) {
@@ -243,7 +326,7 @@ function restore(value, map, resolveSpawnModel) {
 }
 
 /** Rewrite one SSE event block (without its trailing blank line). */
-function restoreEvent(block, map, resolveSpawnModel, spawnItems) {
+function restoreEvent(block, map, resolveSpawnModel, spawnItems, aliasCollab) {
   if (block.indexOf('function_call') === -1) return block;
   const lines = block.split(/\r?\n/);
   const data = lines.filter((l) => l.startsWith('data:')).map((l) => l.slice(5).replace(/^ /, '')).join('\n');
@@ -254,7 +337,7 @@ function restoreEvent(block, map, resolveSpawnModel, spawnItems) {
   } catch (_) {
     return block;
   }
-  let changed = restore(parsed, map, resolveSpawnModel);
+  let changed = restore(parsed, map, resolveSpawnModel, aliasCollab);
   if (resolveSpawnModel) {
     const item = parsed?.item;
     // Arguments-only events have no tool name; only rewrite a known spawn item.
@@ -273,7 +356,7 @@ function restoreEvent(block, map, resolveSpawnModel, spawnItems) {
 }
 
 /** Transform stream for an SSE response: emits whole events with completed calls restored. */
-function restoreStream(map, resolveSpawnModel) {
+function restoreStream(map, resolveSpawnModel, aliasCollab) {
   let pending = '';
   const spawnItems = resolveSpawnModel ? new Set() : null;
   // StringDecoder keeps a multi-byte character that straddles two chunks whole.
@@ -285,23 +368,23 @@ function restoreStream(map, resolveSpawnModel) {
       for (;;) {
         const m = /\r?\n\r?\n/.exec(pending);
         if (!m) break;
-        out += `${restoreEvent(pending.slice(0, m.index), map, resolveSpawnModel, spawnItems)}${m[0]}`;
+        out += `${restoreEvent(pending.slice(0, m.index), map, resolveSpawnModel, spawnItems, aliasCollab)}${m[0]}`;
         pending = pending.slice(m.index + m[0].length);
       }
       done(null, out || undefined);
     },
     flush(done) {
       pending += decoder.end();
-      done(null, pending ? restoreEvent(pending, map, resolveSpawnModel, spawnItems) : undefined);
+      done(null, pending ? restoreEvent(pending, map, resolveSpawnModel, spawnItems, aliasCollab) : undefined);
     }
   });
 }
 
 /** Rewrite a buffered (non-streaming) JSON response. */
-function restoreJson(buffer, map, resolveSpawnModel) {
+function restoreJson(buffer, map, resolveSpawnModel, aliasCollab) {
   try {
     const parsed = JSON.parse(buffer.toString('utf8'));
-    return restore(parsed, map, resolveSpawnModel) ? Buffer.from(JSON.stringify(parsed)) : buffer;
+    return restore(parsed, map, resolveSpawnModel, aliasCollab) ? Buffer.from(JSON.stringify(parsed)) : buffer;
   } catch (_) {
     return buffer;
   }
@@ -360,4 +443,4 @@ function normalizeAgentMessages(buffer) {
   return changed ? { buffer: Buffer.from(JSON.stringify(body)), changed: true } : { buffer, changed: false };
 }
 
-module.exports = { flatName, shapeRequest, normalizeAgentMessages, restoreNativeSchema, restore, restoreEvent, restoreStream, restoreJson, ToolMap };
+module.exports = { flatName, shapeRequest, normalizeAgentMessages, restoreNativeSchema, aliasCollaborationRequest, restoreCollaborationAlias, restore, restoreEvent, restoreStream, restoreJson, ToolMap };

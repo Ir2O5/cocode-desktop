@@ -61,6 +61,35 @@ test('OpenAI-family requests get the reserved encrypted marker back', () => {
   assert.equal(shape.restoreNativeSchema(result.buffer).changed, false);
 });
 
+test('OpenAI collaboration tools are aliased so task text stays plaintext', () => {
+  const fn = (name) => ({ type: 'function', name, parameters: { properties: {
+    message: { type: 'string', encrypted: true }
+  } } });
+  const raw = Buffer.from(JSON.stringify({
+    input: [{ type: 'function_call', name: 'spawn_agent', namespace: 'collaboration', arguments: '{}', encrypted_function_args: ['cipher'] }],
+    tool_choice: { type: 'function', name: 'spawn_agent', namespace: 'collaboration' },
+    tools: [{ type: 'namespace', name: 'collaboration', tools: ['spawn_agent', 'followup_task'].map(fn) }]
+  }));
+  const result = shape.aliasCollaborationRequest(raw);
+  assert.equal(result.changed, true);
+  assert.equal(result.aliased, true);
+  const body = JSON.parse(result.buffer);
+  assert.equal(body.tools[0].name, 'cocode_collaboration');
+  assert.equal(body.tools[0].tools[0].parameters.properties.message.encrypted, undefined);
+  assert.equal(body.input[0].namespace, 'cocode_collaboration');
+  assert.equal('encrypted_function_args' in body.input[0], false);
+  assert.equal(body.tool_choice.namespace, 'cocode_collaboration');
+
+  const restored = { response: { output: [
+    { type: 'function_call', name: 'spawn_agent', namespace: 'cocode_collaboration', arguments: '{"message":"任务"}' },
+    { type: 'function_call', name: 'wait_agent', namespace: 'cocode_collaboration', arguments: '{}' }
+  ] } };
+  assert.equal(shape.restore(restored, null, null, true), true);
+  assert.equal(restored.response.output[0].namespace, 'collaboration');
+  assert.deepEqual(restored.response.output[0].encrypted_function_args, []);
+  assert.equal(restored.response.output[1].namespace, 'collaboration');
+  assert.equal('encrypted_function_args' in restored.response.output[1], false);
+});
 test('third-party delivery rejects an opaque current assignment without forwarding it as visible text', () => {
   const token = 'gAAAAA' + 'B'.repeat(160);
   const old = { type: 'agent_message', content: [{ type: 'encrypted_content', encrypted_content: token }] };
