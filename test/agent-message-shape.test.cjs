@@ -7,7 +7,19 @@ const shape = require('../src/main/account/tool-shape.cjs');
 const body = (input) => Buffer.from(JSON.stringify({ input }));
 const parse = (buffer) => JSON.parse(buffer.toString('utf8')).input;
 
-test('only the three inter-agent message fields negotiate portable text, before any child request', () => {
+test('native OpenAI requests keep the reserved collaboration schema exactly', () => {
+  const fn = (name) => ({ type: 'function', name, parameters: { properties: {
+    message: { type: 'string', encrypted: true }, other: { type: 'string', encrypted: true }
+  } } });
+  const raw = Buffer.from(JSON.stringify({ input: 'start', tools: [
+    { type: 'namespace', name: 'collaboration', tools: ['spawn_agent', 'followup_task', 'send_message'].map(fn) }
+  ] }));
+  const result = shape.normalizeAgentMessages(raw);
+  assert.equal(result.changed, false);
+  assert.equal(result.buffer, raw);
+});
+
+test('third-party shaping makes only the three inter-agent message fields portable', () => {
   const fn = (name) => ({ type: 'function', name, parameters: { properties: {
     message: { type: 'string', encrypted: true }, other: { type: 'string', encrypted: true }
   } } });
@@ -17,13 +29,36 @@ test('only the three inter-agent message fields negotiate portable text, before 
     { type: 'namespace', name: 'other', tools: [fn('send_message')] },
     fn('collaboration__followup_task')
   ] }));
-  const result = shape.normalizeAgentMessages(raw);
+  const result = shape.shapeRequest(raw);
   const tools = JSON.parse(result.buffer).tools;
-  assert.deepEqual(tools[0].tools.map((f) => f.parameters.properties.message.encrypted), [undefined, undefined, undefined, true]);
-  assert.ok(tools[0].tools.every((f) => f.parameters.properties.other.encrypted));
-  assert.equal(tools[1].tools[0].parameters.properties.message.encrypted, true);
-  assert.equal(tools[2].parameters.properties.message.encrypted, undefined);
-  assert.equal(shape.normalizeAgentMessages(result.buffer).buffer, result.buffer);
+  const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]));
+  for (const name of ['spawn_agent', 'followup_task', 'send_message']) {
+    assert.equal(byName[`collaboration__${name}`].parameters.properties.message.encrypted, undefined);
+    assert.ok(byName[`collaboration__${name}`].parameters.properties.other.encrypted);
+  }
+  assert.equal(byName.collaboration__unrelated.parameters.properties.message.encrypted, true);
+  assert.equal(byName.other__send_message.parameters.properties.message.encrypted, true);
+  assert.equal(byName.collaboration__followup_task.parameters.properties.message.encrypted, undefined);
+});
+
+test('OpenAI-family requests get the reserved encrypted marker back', () => {
+  const fn = (name) => ({ type: 'function', name, parameters: { properties: {
+    message: { type: 'string' }, other: { type: 'string' }
+  } } });
+  const raw = Buffer.from(JSON.stringify({ input: 'start', tools: [
+    { type: 'namespace', name: 'collaboration', tools: ['spawn_agent', 'followup_task', 'send_message', 'wait_agent'].map(fn) },
+    fn('collaboration__followup_task')
+  ] }));
+  const result = shape.restoreNativeSchema(raw);
+  const parsed = JSON.parse(result.buffer).tools;
+  const namespaced = parsed[0].tools;
+  const field = (name) => namespaced.find((tool) => tool.name === name).parameters.properties.message;
+  for (const name of ['spawn_agent', 'followup_task', 'send_message']) {
+    assert.equal(field(name).encrypted, true, `${name} must carry the reserved encrypted marker`);
+  }
+  assert.equal(field('wait_agent').encrypted, undefined);
+  assert.equal(parsed[1].parameters.properties.message.encrypted, true);
+  assert.equal(shape.restoreNativeSchema(result.buffer).changed, false);
 });
 
 test('third-party delivery rejects an opaque current assignment without forwarding it as visible text', () => {

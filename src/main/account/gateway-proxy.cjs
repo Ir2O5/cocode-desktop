@@ -596,6 +596,18 @@ class GatewayProxy {
         console.log('[request-guard] normalized agent transport (' + model + ')');
       }
     }
+    // Codex treats the local proxy as a custom provider, so it advertises the
+    // collaboration tools without the `encrypted` marker. OpenAI reserves those
+    // names and rejects any other schema ("Function 'collaboration.followup_task'
+    // is reserved for use by this model"); restore the native annotation for
+    // OpenAI-family models. Third-party channels keep the plaintext form.
+    if (hasBody && /\/responses$/.test(route) && !this.adaptTools(model)) {
+      const native = toolShape.restoreNativeSchema(full);
+      if (native.changed) {
+        full = native.buffer;
+        console.log(`[request-guard] restored reserved collaboration schema (${model})`);
+      }
+    }
     // Third-party models cannot call codex's namespaced (MCP) tools; flatten them
     // here and restore the namespace on the way back (see tool-shape.cjs).
     let toolMap = null;

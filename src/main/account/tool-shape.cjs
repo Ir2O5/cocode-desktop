@@ -51,6 +51,47 @@ function portableMailTools(tools) {
   return changed;
 }
 
+const NATIVE_MAIL_TOOLS = new Set(['spawn_agent', 'send_message', 'followup_task']);
+
+/**
+ * Codex talks to the local proxy as a custom provider and therefore advertises
+ * the collaboration tools in their plaintext form (no `encrypted` marker).
+ * OpenAI's Responses API reserves these names and rejects any other shape:
+ * "Function 'collaboration.followup_task' is reserved for use by this model and
+ * must match the configured schema." Put the native annotation back before a
+ * request reaches an OpenAI-family upstream; third-party channels keep plaintext.
+ */
+function restoreNativeMailTools(tools) {
+  let changed = false;
+  for (const tool of Array.isArray(tools) ? tools : []) {
+    const ns = tool?.type === 'namespace' && tool.name === 'collaboration';
+    for (const fn of ns ? (Array.isArray(tool.tools) ? tool.tools : []) : [tool]) {
+      const name = fn?.name;
+      if ((fn?.type && fn.type !== 'function') || typeof name !== 'string') continue;
+      const bare = ns ? name : (name.startsWith('collaboration__') ? name.slice('collaboration__'.length) : null);
+      if (!bare || !NATIVE_MAIL_TOOLS.has(bare)) continue;
+      const message = fn.parameters?.properties?.message;
+      if (message?.type !== 'string' || message.encrypted === true) continue;
+      message.encrypted = true;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+/**
+ * Restore the reserved collaboration tool schema on an OpenAI-family request.
+ * @returns {{ buffer: Buffer, changed: boolean }}
+ */
+function restoreNativeSchema(buffer) {
+  if (!buffer?.length || !buffer.includes('collaboration')) return { buffer, changed: false };
+  let body;
+  try { body = JSON.parse(buffer.toString('utf8')); } catch (_) { return { buffer, changed: false }; }
+  if (!body || typeof body !== 'object') return { buffer, changed: false };
+  if (!restoreNativeMailTools(body.tools)) return { buffer, changed: false };
+  return { buffer: Buffer.from(JSON.stringify(body)), changed: true };
+}
+
 function flatName(namespace, name) {
   const joined = namespace.endsWith('_') ? `${namespace}${name}` : `${namespace}__${name}`;
   const safe = joined.replace(/[^A-Za-z0-9_-]/g, '_');
@@ -91,7 +132,7 @@ class ToolMap {
  * @returns {{ buffer: Buffer, map: ToolMap|null }} map is null when no tools need name restoration.
  */
 function shapeRequest(buffer) {
-  if (!buffer?.length || (!buffer.includes('"namespace"') && !buffer.includes('"agent_message"'))) {
+  if (!buffer?.length || (!buffer.includes('"namespace"') && !buffer.includes('"agent_message"') && !buffer.includes('"encrypted"'))) {
     return { buffer, map: null };
   }
   let body;
@@ -103,7 +144,7 @@ function shapeRequest(buffer) {
   if (!body || typeof body !== 'object') return { buffer, map: null };
 
   const map = new ToolMap();
-  let changed = false;
+  let changed = portableMailTools(body.tools);
   let unreadableMail = false;
   if (Array.isArray(body.tools)) {
     const tools = [];
@@ -303,7 +344,7 @@ function normalizeAgentMessages(buffer) {
   let body;
   try { body = JSON.parse(buffer.toString('utf8')); } catch (_) { return { buffer, changed: false }; }
   if (!body || typeof body !== 'object') return { buffer, changed: false };
-  let changed = portableMailTools(body.tools);
+  let changed = false;
   if (Array.isArray(body.input)) body.input = body.input.map((item) => {
     if (!item || typeof item !== 'object') return item;
     if (item.type === 'agent_message' && Array.isArray(item.content)) {
@@ -319,4 +360,4 @@ function normalizeAgentMessages(buffer) {
   return changed ? { buffer: Buffer.from(JSON.stringify(body)), changed: true } : { buffer, changed: false };
 }
 
-module.exports = { flatName, shapeRequest, normalizeAgentMessages, restore, restoreEvent, restoreStream, restoreJson, ToolMap };
+module.exports = { flatName, shapeRequest, normalizeAgentMessages, restoreNativeSchema, restore, restoreEvent, restoreStream, restoreJson, ToolMap };
