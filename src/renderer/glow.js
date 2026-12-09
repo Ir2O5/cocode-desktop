@@ -39,8 +39,8 @@
   // Brightness and band width (a scale of --fade) from gathered to open. Orange
   // is the quieter look, so its band moves less.
   const LOOKS = {
-    rainbow: { opacity: [0.6, 0.96], spread: [0.68, 1] },
-    orange: { opacity: [0.55, 0.92], spread: [0.8, 1] }
+    rainbow: { opacity: [0.55, 0.98], spread: [0.64, 1] },
+    orange: { opacity: [0.52, 0.94], spread: [0.76, 1] }
   };
   const SIDES = ['top', 'right', 'bottom', 'left'];
 

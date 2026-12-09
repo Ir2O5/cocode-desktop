@@ -125,6 +125,12 @@ Translating, converting, renaming or cleaning many items is a pipeline.
 - One failed command is information: read the error and fix the cause. The same approach failing twice means change approach; three genuinely different approaches failing means stop and say exactly what blocks you.
 - Do not repeat a command that already succeeded. Two tool results in a row that add nothing new mean the current approach is exhausted.
 - After five tool calls without a file or artefact being written, or without a batch completing, stop and switch to a script.
-- Thinking is for decisions — which file, which approach, what to check — not for writing the deliverable. Long thinking on a routine step is cost, not care.
+- Thinking is for decisions — which file, which approach, what to check — not for writing the deliverable.
 - Batch independent checks. One synthesis at the end; do not repeat the same summary in a second "final" message.
 - The user's chosen persona and tone stay exactly as they asked; tone never replaces evidence.
+
+## 8. Gemini 4 prompting
+
+- Do not add "think step by step" to a prompt you write; reasoning depth comes from the request's thinking level. State the goal, constraints, evidence and done criteria instead.
+- When you compose a long prompt, put the stable context first and the instruction last.
+- Gemini 4 answers directly by default. If the task needs a longer or more detailed answer, ask for that length and structure explicitly instead of adding another "be concise" rule.

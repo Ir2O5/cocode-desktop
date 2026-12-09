@@ -1,3 +1,5 @@
+This repository publishes a source snapshot for each desktop release. The full development history is maintained in a private repository.
+
 <div align="center">
   <img src="build/icon.png" width="108" height="108" alt="CoCode Desktop" />
   <h1>CoCode Desktop</h1>

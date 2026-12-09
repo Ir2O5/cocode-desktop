@@ -42,6 +42,25 @@
     return { x, y, width: Math.min(width, vw - x), height: Math.min(height, vh - y) };
   }
 
+  // Self-contained: the browser guest receives this function, not the host API.
+  function placeBubble(r, width, height, b) {
+    const gap = 8;
+    const fit = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+    const points = [
+      [r.x + r.width + gap, r.y], [r.x - width - gap, r.y],
+      [r.x, r.y + r.height + gap], [r.x, r.y - height - gap]
+    ];
+    let best;
+    for (const [x, y] of points) {
+      const left = fit(x, b.left, b.right - width);
+      const top = fit(y, b.top, b.bottom - height);
+      const overlap = Math.max(0, Math.min(r.x + r.width, left + width) - Math.max(r.x, left)) *
+        Math.max(0, Math.min(r.y + r.height, top + height) - Math.max(r.y, top));
+      if (!best || overlap < best.overlap) best = { left, top, overlap };
+    }
+    return best;
+  }
+
   /** Percentages with one decimal, for a note a human can also read. */
   function percentages(rect, viewport) {
     const vw = num(viewport && viewport.width, 0);
@@ -92,5 +111,5 @@
     return `ann-${id}-${ts.getFullYear()}${pad(ts.getMonth() + 1)}${pad(ts.getDate())}-${pad(ts.getHours())}${pad(ts.getMinutes())}${pad(ts.getSeconds())}-${String(ts.getMilliseconds()).padStart(3, '0')}.png`;
   }
 
-  return { MIN_SIZE, normalizeRect, percentages, describeLocation, formatNote, fileName };
+  return { MIN_SIZE, normalizeRect, placeBubble, percentages, describeLocation, formatNote, fileName };
 });

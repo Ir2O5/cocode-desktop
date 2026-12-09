@@ -177,7 +177,7 @@ async function preview(file, roots, officeRuntimeDir) {
   const st = await fs.promises.stat(file);
   if (!st.isFile()) throw new Error(t('不是文件'));
   const ext = path.extname(file).toLowerCase();
-  const base = { name: path.basename(file), size: st.size };
+  const base = { path: file, name: path.basename(file), size: st.size };
   if (st.size > PREVIEW_LIMIT) return { ...base, kind: 'unsupported', tooLarge: true };
 
   if (IMAGE_EXT.has(ext)) return { ...base, kind: 'image', url: pathToFileURL(file).href };

@@ -40,6 +40,15 @@ const VP = { width: 1200, height: 800 };
 
 process.stdout.write('\ngeometry\n');
 
+test('narrow previews place notes above or below without obscuring the selection', () => {
+  const b = { left: 540, right: 840, top: 80, bottom: 740 };
+  for (const y of [100, 600]) {
+    const p = PA.placeBubble({ x: 550, y, width: 280, height: 80 }, 250, 120, b);
+    assert.equal(p.overlap, 0);
+    assert.ok(p.left >= b.left && p.left + 250 <= b.right && p.top >= b.top && p.top + 120 <= b.bottom);
+  }
+});
+
 test('反向拖动也得到同一个矩形', () => {
   const a = PA.normalizeRect({ x: 100, y: 80 }, { x: 340, y: 260 }, VP);
   const b = PA.normalizeRect({ x: 340, y: 260 }, { x: 100, y: 80 }, VP);

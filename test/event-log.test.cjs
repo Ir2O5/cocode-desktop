@@ -1,7 +1,7 @@
 'use strict';
 
 /*
- * The diagnostic trail keeps at most 30 days, never leaks credentials, and the
+ * The diagnostic trail keeps at most 7 days, never leaks credentials, and the
  * Claude engine writes to it when an approval is requested and answered.
  */
 
@@ -16,11 +16,11 @@ const test = (name, fn) => tests.push({ name, fn });
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'cocode-evlog-'));
 const lines = (file) => fs.readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
 
-test('retention is one month', () => {
-  assert.strictEqual(RETENTION_DAYS, 30);
+test('retention is one week', () => {
+  assert.strictEqual(RETENTION_DAYS, 7);
 });
 
-test('day files older than 30 days are deleted, newer ones and foreign files stay', () => {
+test('day files older than 7 days are deleted, newer ones and foreign files stay', () => {
   const dir = tmp();
   const clock = new Date(2026, 10, 9, 12, 0, 0);
   const day = (offset) => {
@@ -28,15 +28,15 @@ test('day files older than 30 days are deleted, newer ones and foreign files sta
     d.setDate(d.getDate() - offset);
     return `events-${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}.jsonl`;
   };
-  for (const n of [45, 31, 30, 1]) fs.writeFileSync(path.join(dir, day(n)), '{}\n');
+  for (const n of [45, 8, 7, 1]) fs.writeFileSync(path.join(dir, day(n)), '{}\n');
   fs.writeFileSync(path.join(dir, 'gateway.log'), 'keep');
   fs.writeFileSync(path.join(dir, 'events-notes.txt'), 'keep');
 
   const log = createEventLog({ dir, now: () => clock });
   log.record('t', 'first');
   const left = fs.readdirSync(dir).sort();
-  assert.ok(!left.includes(day(45)) && !left.includes(day(31)), 'older than the window must go');
-  assert.ok(left.includes(day(30)), 'exactly 30 days old is still kept');
+  assert.ok(!left.includes(day(45)) && !left.includes(day(8)), 'older than the window must go');
+  assert.ok(left.includes(day(7)), 'exactly 7 days old is still kept');
   assert.ok(left.includes(day(1)) && left.includes('gateway.log') && left.includes('events-notes.txt'));
 });
 

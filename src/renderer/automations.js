@@ -8,6 +8,7 @@
   const { h, icon, toast, dialog } = window.UI;
   const api = window.agent;
 
+  const DEFAULT_BOT = 'cobot_default';
   const WEEKDAYS = [tr('日'), tr('一'), tr('二'), tr('三'), tr('四'), tr('五'), tr('六')];
   const INTERVALS = [[1, tr('1 小时')], [2, tr('2 小时')], [4, tr('4 小时')], [8, tr('8 小时')], [12, tr('12 小时')], [24, tr('24 小时')]];
 
@@ -35,6 +36,7 @@
   const renderedText = new WeakMap();
   const seenBots = new Set();
   let botsPrimed = false;
+  const archiving = new Set();
   const drafts = new Map();
   const attachmentDrafts = new Map();
   const quoteDrafts = new Map();
@@ -173,7 +175,12 @@
       updateEntrance();
       if (surface().hidden) return;
       const lostSelection = botId && !activeBot();
-      if (!activeBot()) botId = bots[0]?.id || null;
+      if (!activeBot()) botId = bots.find((bot) => bot.id === DEFAULT_BOT)?.id || bots[0]?.id || null;
+      if (view === 'groups' && groupId && !activeGroup()) {
+        groupId = null;
+        selectView('chat');
+        return;
+      }
       if (lostSelection && view === 'chat') { panelTab = null; resetTaskPanel(); paintBotPanel(); }
       paintNavigation();
       if (view === 'approvals') paintApprovals();
@@ -332,30 +339,51 @@
     if (conversations.move(conversationRows(), id, target, after)) paintNavigation();
   }
 
-  function rowMenu(row, key) {
+  function conversationMenu(anchor, key, align = 'start') {
     const pinned = conversations.pinned(key);
     const rows = conversationRows();
     const peers = rows.filter((other) => conversations.pinned(other.key) === pinned);
     const index = peers.findIndex((other) => other.key === key);
     const target = rows.find((other) => other.key === key);
-    const entry = target?.entry;
-    const muted = !target?.group && entry?.notifyEnabled === false;
-    window.UI.popover(row, { items: [
+    if (!target) return;
+    const { entry, group } = target;
+    const muted = !group && entry.notifyEnabled === false;
+    const popup = window.UI.popover(anchor, { align, items: [
       { label: tr(pinned ? '取消置顶对话' : '置顶对话'), icon: 'pin', onClick: () => { conversations.pin(key); paintNavigation(); } },
       { label: tr('上移对话'), disabled: index < 1, onClick: () => reorder(key, peers[index - 1]?.key, false) },
       { label: tr('下移对话'), disabled: index === peers.length - 1, onClick: () => reorder(key, peers[index + 1]?.key, true) },
       { label: tr('按最近消息排列'), icon: 'clock', onClick: arrangeByRecent },
       'separator',
-      ...(target?.group ? [
+      ...(group ? [
         { label: tr('群管理'), icon: 'users', onClick: () => openManagement(key, 'members') },
-        { label: tr('重命名群聊'), icon: 'pencil', onClick: () => renameGroup(entry) },
-        'separator',
-        { label: tr('解散群聊…'), icon: 'trash', danger: true, onClick: () => archiveGroup(entry) }
-      ] : entry ? [
+        { label: tr('重命名群聊'), icon: 'pencil', onClick: () => renameGroup(entry) }
+      ] : [
         { label: tr('CoBot 资料'), icon: 'user', onClick: () => openManagement(key, 'profile') },
         { label: tr(muted ? '取消静音' : '静音此 CoBot'), icon: 'bell', onClick: () => setMuted(entry, !muted) }
-      ] : [])
+      ]),
+      ...(group || entry.id !== DEFAULT_BOT ? ['separator', {
+        label: tr(group ? '解散群聊…' : '移除 CoBot…'), icon: 'trash', danger: true,
+        onClick: () => archiveConversation(entry, group, anchor)
+      }] : [])
     ] });
+    if (!popup) return;
+    const items = [...popup.querySelectorAll('.menu-item')];
+    items.forEach((item) => item.setAttribute('role', 'menuitem'));
+    const enabled = items.filter((item) => !item.disabled);
+    enabled[0]?.focus({ preventScroll: true });
+    popup.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') {
+        event.stopPropagation();
+        window.UI.closePopover();
+        anchor.focus({ preventScroll: true });
+      } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+        event.preventDefault();
+        const current = enabled.indexOf(document.activeElement);
+        const next = event.key === 'Home' ? 0 : event.key === 'End' ? enabled.length - 1 :
+          (current + (event.key === 'ArrowDown' ? 1 : -1) + enabled.length) % enabled.length;
+        enabled[next]?.focus({ preventScroll: true });
+      }
+    });
   }
 
   function openManagement(key, tab) {
@@ -378,15 +406,29 @@
     catch (err) { toast(err.message, { kind: 'error' }); }
   }
 
-  async function archiveGroup(group) {
-    if (!(await dialog({ title: tr('解散「{0}」？', [group.name]),
-      body: tr('群聊会从列表移除，群任务会被归档。聊天记录保留在本机档案里，成员 CoBot 不受影响。'),
-      confirmText: tr('解散群聊'), danger: true }))) return;
+  async function archiveConversation(entry, group, anchor) {
+    if (!group && entry.id === DEFAULT_BOT) return;
+    const key = `${group ? 'group' : 'bot'}:${entry.id}`;
+    if (archiving.has(key)) return;
+    archiving.add(key);
     try {
-      await api.cobot.archiveGroup(group.id);
-      if (groupId === group.id) { groupId = null; botId = bots[0]?.id || botId; selectView('chat'); }
+      const confirmed = await dialog({
+        title: tr(group ? '解散「{0}」？' : '移除「{0}」？', [entry.name]),
+        body: tr(group ? '群聊会从列表移除，群任务会被归档。聊天记录保留在本机档案里，成员 CoBot 不受影响。' :
+          '此 CoBot 会从列表和所在群聊移除，任务将归档，聊天记录保留在本机。'),
+        confirmText: tr(group ? '解散群聊' : '移除 CoBot'), danger: true
+      });
+      if (!confirmed) { anchor.focus({ preventScroll: true }); return; }
+      if (group) await api.cobot.archiveGroup(entry.id);
+      else await api.cobot.remove(entry.id);
       await refresh();
-    } catch (err) { toast(err.message, { kind: 'error' }); }
+      toast(tr(group ? '已解散群聊' : '已移除 CoBot'));
+    } catch (err) {
+      toast(err.message, { kind: 'error' });
+      anchor.focus({ preventScroll: true });
+    } finally {
+      archiving.delete(key);
+    }
   }
 
   /** One-off: put the unpinned and pinned rows each in order of their latest message. */
@@ -607,9 +649,9 @@
               botId = entry.id; selectView('chat');
             }
           },
-          oncontextmenu: (e) => { e.preventDefault(); rowMenu(row, key); },
+          oncontextmenu: (e) => { e.preventDefault(); conversationMenu(row, key); },
           onkeydown: (e) => {
-            if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) { e.preventDefault(); rowMenu(row, key); }
+            if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) { e.preventDefault(); conversationMenu(row, key); }
           },
           ondragstart: (e) => { draggingKey = key; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', key); },
           ondragend: () => { draggingKey = null; sidebar.querySelectorAll('.drop-before,.drop-after').forEach((el) => el.classList.remove('drop-before','drop-after')); },
@@ -703,6 +745,8 @@
       toggle.title = tr(view === 'groups' ? '群管理' : 'CoBot 管理');
       toggle.setAttribute('aria-label', toggle.title);
     }
+    const menu = surface().querySelector('[data-cobot-conversation-menu]');
+    if (menu) menu.hidden = !activeGroup() && !(view === 'chat' && activeBot());
   }
 
   function createBot() {
@@ -982,26 +1026,8 @@
     form.append(h('div.cobot-actions', null, save));
     if (profile && bot && typeof api.cobot.runtimeInstructions === 'function') form.append(runtimePreview(bot));
     if (tab === 'memory' && api.cobot.memoryHistory && api.cobot.restoreMemory) form.append(memoryHistory(bot, entries));
-    if (profile && bot && bot.id !== 'cobot_default') {
-      const remove = action(tr('移除 CoBot'), async () => {
-        if (!(await dialog({ title: tr('移除「{0}」？', [bot.name]), body: tr('将从通讯录移除此 CoBot，暂停其任务并保留档案。'),
-          confirmText: tr('移除 CoBot'), danger: true }))) return;
-        remove.disabled = true;
-        try {
-          await api.cobot.remove(bot.id);
-          const profiles = await api.cobot.list();
-          if (!surface().hidden && view === 'chat' && panelTab === 'profile' && form.isConnected) {
-            bots = profiles;
-            botId = bots.find((item) => item.id === 'cobot_default')?.id || bots[0]?.id;
-            panelTab = null;
-            selectView('chat');
-          }
-          await refresh();
-        } catch (err) { toast(err.message, { kind: 'error' }); }
-        finally { remove.disabled = false; }
-      }, { class: 'cobot-remove-profile' });
-      form.append(remove);
-    }
+    if (profile && bot && bot.id !== DEFAULT_BOT) form.append(action(tr('移除 CoBot'),
+      (event) => archiveConversation(bot, false, event.currentTarget), { class: 'cobot-remove-profile' }));
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
       save.disabled = true;
@@ -2726,6 +2752,11 @@
       }),
       h('span.cobot-toolbar-title', { text: 'CoBot' }),
       h('div.topbar-actions.cobot-toolbar-actions.no-drag', null,
+        iconAction('对话操作', 'more', (event) => {
+          const group = activeGroup();
+          if (group) conversationMenu(event.currentTarget, `group:${group.id}`, 'end');
+          else if (view === 'chat' && activeBot()) conversationMenu(event.currentTarget, `bot:${botId}`, 'end');
+        }, { 'data-cobot-conversation-menu': '', 'aria-haspopup': 'menu', hidden: true }),
         iconAction('CoBot 管理', 'panelRight', togglePanel,
           { 'data-cobot-panel-toggle': '', class: 'panel-toggle-btn', 'aria-controls': 'cobot-bot-panel', 'aria-expanded': 'false' })));
     const content = h('div.cobot-content', null, h('div.cobot-body', null, h('p.cobot-empty', { text: tr('加载中…') })));

@@ -68,7 +68,11 @@
   /* ---- rainbow: colours flowing clockwise around the edge. Each strip holds
      a band twice its length that slides by half, so the loop is seamless. -- */
   #rainbow .edge { opacity: 0.92; }
-  #rainbow i { position: absolute; will-change: transform; }
+  /* The band is deliberately not promoted with will-change. A composited
+     200%-long gradient shows a 1px seam at a tile edge, and the seam travels
+     with the flow — a visible flicker at the top-left corner. Repainting four
+     thin strips at 30fps costs less than that artifact. */
+  #rainbow i { position: absolute; }
   #rainbow .top i, #rainbow .bottom i {
     top: 0; bottom: 0; left: 0; width: 200%;
     background: repeating-linear-gradient(to right, #bc82f3, #f5b9ea, #ff6778, #ffba71, #f5b9ea, #8d9fff, #4fc3f7, #aa6eee, #bc82f3 50%);
@@ -84,8 +88,8 @@
     height: calc(var(--screen-h, 100%) * 2);
   }
 
-  /* Let the compositor drop the long gradient layers while nothing is showing. */
-  html:not(.on) #glow .edge, html:not(.on) #rainbow i { will-change: auto; }
+  /* Let the compositor drop the edge layers while nothing is showing. */
+  html:not(.on) #glow .edge { will-change: auto; }
   /* Another application owns the screen: step aside completely, not just fade. */
   html.calm #glow { opacity: 0; transition: opacity 120ms linear; }
 

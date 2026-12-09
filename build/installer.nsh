@@ -10,6 +10,25 @@
 ;    shortcut the user deleted on purpose stays deleted.
 ; 3. After an in-app update (`--updated`), start CoCode again.
 
+; Kill engine children left behind by a crash or a slow shutdown, but only when
+; their executable lives under this installation. Killing by image name
+; (codex.exe / opencode.exe) would also terminate the user's own Codex or
+; opencode sessions, which is why that approach was removed.
+!macro cocodeCloseInstallDirProcesses
+  InitPluginsDir
+  Push $0
+  FileOpen $0 "$PLUGINSDIR\cocode-close-install-dir.ps1" w
+  FileWrite $0 'param([string]$$root)$\r$\n'
+  FileWrite $0 '$$ErrorActionPreference = "Stop"; if ([string]::IsNullOrWhiteSpace($$root) -or ![IO.Path]::IsPathRooted($$root)) { exit 0 }$\r$\n'
+  FileWrite $0 '$$root = [IO.Path]::GetFullPath($$root).TrimEnd("\") + "\"; if ($$root -eq [IO.Path]::GetPathRoot($$root)) { exit 0 }$\r$\n'
+  FileWrite $0 'if (!(Test-Path -LiteralPath ($$root + "CoCode.exe") -PathType Leaf) -or !(Test-Path -LiteralPath ($$root + "resources\app.asar") -PathType Leaf)) { exit 0 }$\r$\n'
+  FileWrite $0 '$$owned = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $$_.Id -ne $$PID -and $$_.Path -and $$_.Path.StartsWith($$root, [StringComparison]::OrdinalIgnoreCase) }); foreach ($$p in $$owned) { if ($$p.MainWindowHandle -ne 0) { [void]$$p.CloseMainWindow() } }; if ($$owned.Count) { Start-Sleep -Milliseconds 1200 }; $$owned | Where-Object { !$$_.HasExited } | Stop-Process -Force -ErrorAction SilentlyContinue'
+  FileClose $0
+  Pop $0
+  nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\cocode-close-install-dir.ps1" "$INSTDIR"'
+  Sleep 300
+!macroend
+
 !macro customInit
   Var /GLOBAL cocodeHadDesktopLink
   StrCpy $cocodeHadDesktopLink "0"
@@ -19,24 +38,7 @@
 
   ; The update helper waits for the old PID to exit. First-time/manual installs
   ; still close CoCode, but must never kill another application's agent engines.
-  ${GetParameters} $R0
-  ClearErrors
-  ${GetOptions} $R0 "--updated" $R1
-  ${If} ${Errors}
-    nsExec::Exec 'taskkill /IM "CoCode.exe" /T'
-    Sleep 1500
-    nsExec::Exec 'taskkill /F /IM "CoCode.exe" /T'
-    Sleep 500
-  ${Else}
-    ; An in-app update: the helper already waited for the main process, but a
-    ; renderer, GPU or background-shell process can outlive it and keep
-    ; app.asar mapped. Left alone, the installer schedules the replacement for
-    ; the next boot, so the user has to shut the machine down to finish.
-    nsExec::Exec 'taskkill /IM "CoCode.exe" /T'
-    Sleep 800
-    nsExec::Exec 'taskkill /F /IM "CoCode.exe" /T'
-    Sleep 300
-  ${EndIf}
+  !insertmacro cocodeCloseInstallDirProcesses
 !macroend
 
 ; Never wait for OK when electron-builder's old-uninstaller check fails in a silent update.

@@ -36,6 +36,7 @@ body:not(.platform-darwin) .cobot-toolbar { padding-right: var(--caption-safe-ri
 .cobot-toolbar-title > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cobot-toolbar-actions, .cobot-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .cobot-toolbar-actions { margin-inline-start: auto; flex: none; flex-wrap: nowrap; }
+.cobot-toolbar-actions [data-cobot-conversation-menu][hidden] { display: none; }
 .cobot-toolbar-actions button, .cobot-actions button { white-space: nowrap; }
 .cobot-icon-action { flex: none; }
 .cobot-icon-action > span { display: inline-flex; }

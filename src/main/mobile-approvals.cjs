@@ -15,6 +15,16 @@ class HttpError extends Error {
   }
 }
 
+function mcpNeedsDesktop(params) {
+  if (params._meta?.codex_approval_kind === 'mcp_tool_call') return false;
+  if (params.mode != null && params.mode !== 'form') return true;
+  const schema = params.requestedSchema;
+  if (schema == null) return false;
+  return schema.type !== 'object' || !schema.properties || typeof schema.properties !== 'object'
+    || Array.isArray(schema.properties) || Object.keys(schema.properties).length > 0
+    || (schema.required != null && (!Array.isArray(schema.required) || schema.required.length > 0));
+}
+
 function approvalView(id, method, params, extra = {}) {
   const p = params || {};
   const common = { id, method, threadId: extra.threadId || p.threadId || '', createdAt: Date.now() };
@@ -65,12 +75,17 @@ function approvalView(id, method, params, extra = {}) {
   }
   // MCP elicitation: only the approval-shaped form can be answered from a phone.
   const meta = p._meta || {};
+  const needsDesktop = mcpNeedsDesktop(p);
   return {
     ...common,
     kind: 'mcp',
     title: `${p.serverName || 'MCP'}：${p.message || '请求确认'}`,
-    detail: (meta.tool_params_display || []).map((x) => `${x.display_name || x.name} = ${typeof x.value === 'string' ? x.value : JSON.stringify(x.value)}`).join('\n'),
-    actions: [
+    detail: needsDesktop ? '请在电脑端填写表单或打开链接。'
+      : (meta.tool_params_display || []).map((x) => `${x.display_name || x.name} = ${typeof x.value === 'string' ? x.value : JSON.stringify(x.value)}`).join('\n'),
+    actions: needsDesktop ? [
+      { key: 'decline', label: '拒绝', style: 'default' },
+      { key: 'cancel', label: '取消', style: 'danger' }
+    ] : [
       { key: 'accept', label: '允许', style: 'primary' },
       { key: 'decline', label: '拒绝', style: 'danger' }
     ]
@@ -92,7 +107,10 @@ function approvalResult(method, params, decision) {
     throw new HttpError(400, 'bad_decision', '不支持的审批选项');
   }
   if (method === 'mcpServer/elicitation/request') {
-    if (decision === 'accept') return { action: 'accept', content: {}, _meta: null };
+    if (decision === 'accept') {
+      if (mcpNeedsDesktop(p)) throw new HttpError(400, 'not_approvable', '这种请求需要在电脑上回答');
+      return { action: 'accept', content: {}, _meta: null };
+    }
     if (decision === 'decline') return { action: 'decline', content: null, _meta: null };
     if (decision === 'cancel') return { action: 'cancel', content: null, _meta: null };
     throw new HttpError(400, 'bad_decision', '不支持的审批选项');

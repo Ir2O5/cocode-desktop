@@ -7,6 +7,36 @@ const shape = require('../src/main/account/tool-shape.cjs');
 const body = (input) => Buffer.from(JSON.stringify({ input }));
 const parse = (buffer) => JSON.parse(buffer.toString('utf8')).input;
 
+test('only the three inter-agent message fields negotiate portable text, before any child request', () => {
+  const fn = (name) => ({ type: 'function', name, parameters: { properties: {
+    message: { type: 'string', encrypted: true }, other: { type: 'string', encrypted: true }
+  } } });
+  const names = ['spawn_agent', 'followup_task', 'send_message', 'unrelated'];
+  const raw = Buffer.from(JSON.stringify({ input: 'start', tools: [
+    { type: 'namespace', name: 'collaboration', tools: names.map(fn) },
+    { type: 'namespace', name: 'other', tools: [fn('send_message')] },
+    fn('collaboration__followup_task')
+  ] }));
+  const result = shape.normalizeAgentMessages(raw);
+  const tools = JSON.parse(result.buffer).tools;
+  assert.deepEqual(tools[0].tools.map((f) => f.parameters.properties.message.encrypted), [undefined, undefined, undefined, true]);
+  assert.ok(tools[0].tools.every((f) => f.parameters.properties.other.encrypted));
+  assert.equal(tools[1].tools[0].parameters.properties.message.encrypted, true);
+  assert.equal(tools[2].parameters.properties.message.encrypted, undefined);
+  assert.equal(shape.normalizeAgentMessages(result.buffer).buffer, result.buffer);
+});
+
+test('third-party delivery rejects an opaque current assignment without forwarding it as visible text', () => {
+  const token = 'gAAAAA' + 'B'.repeat(160);
+  const old = { type: 'agent_message', content: [{ type: 'encrypted_content', encrypted_content: token }] };
+  assert.equal(shape.shapeRequest(body([old])).unreadableMail, true);
+  const followup = { type: 'agent_message', content: [{ type: 'input_text', text: 'New brief\n新的任务' }] };
+  const retried = shape.shapeRequest(body([old, followup]));
+  assert.ok(!retried.unreadableMail);
+  assert.ok(!retried.buffer.toString().includes(token));
+  assert.deepEqual(parse(retried.buffer)[1], followup);
+});
+
 test('plaintext in an agent message becomes input_text for every model family', () => {
   const raw = body([{
     type: 'agent_message',

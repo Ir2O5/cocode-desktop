@@ -1,0 +1,11 @@
+File	SHA-256	Source
+buffers-0.1.1-copyright.txt	7ed63688e5bc3c442bcebf756f04a4be5337a51ec8d4b51804349977a9667f0a	Debian node-buffers 0.1.1-5; upstream commit 1b745ee35d33eb166e15ef1866073a07c6d7de87; index.js blob 86a9696898b4f9fa85874da1de83cec7298461d5
+chainsaw-0.1.0-copyright.txt	bd34bc03a00662f25c448882c33a467aec2834cb2abe3be410822af63fb5f803	https://deb.debian.org/debian/pool/main/n/node-chainsaw/node-chainsaw_0.1.0-5.debian.tar.xz
+saxes-5.0.1-LICENSE	0fac2374380621b22e6b50451057721a9c52935b02d16d106a9f04897f061d0e	https://github.com/lddubeau/saxes/blob/v5.0.1/LICENSE
+undici-types-5.26.5-LICENSE	a6db8096b2707bc0102d256917d4d33f298ba36d8c3f25de067a2b5bb379db27	https://github.com/nodejs/undici/blob/v5.26.5/LICENSE
+cua-0.73.7-LICENSE.md	c0779290c1d4783169aa3dbfb55feb505e563ef8a004bbf55298ceffcfbda8d9	https://github.com/trycua/cua/blob/fb3fb6b9a05ac64c9a3775e226814aab2718a0c9/LICENSE.md
+cua-0.73.7-THIRD_PARTY_NOTICES.md	5860ee54b73d3d84f8af8a3c3fc996739755297d91e259314416378548ee8f6d	https://github.com/trycua/cua/blob/fb3fb6b9a05ac64c9a3775e226814aab2718a0c9/libs/cua-driver/rust/THIRD_PARTY_NOTICES.md
+cua-0.73.7-node-runtime-NOTICE.md	6108c4abd38b0c7f1f1323b793a654123c3f049442f9232cbc9cc792107487c1	https://github.com/trycua/cua/blob/fb3fb6b9a05ac64c9a3775e226814aab2718a0c9/libs/cua-driver/scripts/node-runtime-NOTICE.md
+cua-0.73.7-cursor-motion-LICENSE	c0779290c1d4783169aa3dbfb55feb505e563ef8a004bbf55298ceffcfbda8d9	https://github.com/trycua/cua/blob/fb3fb6b9a05ac64c9a3775e226814aab2718a0c9/libs/cua-driver/rust/crates/cua-cursor-motion/LICENSE
+binary-0.3.0-LICENSE.txt	4d101f477cda8719af3983d9c1a65df41e50aaf82634bbc07f52dd89b98a0ee2	https://registry.npmjs.org/binary/-/binary-0.3.0.tgz ; SPDX license-list-data v3.26.0/text/MIT.txt
+binary-0.3.0-upstream-readme.txt	0088ddd654bee85917fa48e9e13721fb07437e68f21423e19d9d3734213c9f59	https://registry.npmjs.org/binary/-/binary-0.3.0.tgz

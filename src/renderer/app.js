@@ -89,6 +89,7 @@
     // finished run is visible at a glance; opening the thread clears it.
     doneThreads: new Set(),
     approvalThreads: new Set(),
+    autoTitleTried: new Set(), // threadIds already sent to the one-shot title service
     queues: new Map(), // threadId -> [{ id, input, preview }] typed while running
 
     contentHits: new Map(), // threadId -> { snippet, count } for the sidebar search (thread-search.cjs)
@@ -107,6 +108,7 @@
   };
   window.AppState = S;
   let backgroundTasks = null;
+  let suggMotion = null;
 
 
   // -------------------------------------------------------------------------
@@ -212,6 +214,7 @@
 
     bindChrome();
     bindComposer();
+    bindSuggestionMotion();
     bindContextRing();
     window.Notifications.init();
     checkSystemNotifications();
@@ -326,6 +329,7 @@
     updateComposerState();
     ta.focus();
     ta.setSelectionRange(prompt.length, prompt.length);
+    suggMotion?.syncToPrompt();
   }
 
   async function onEngineReady() {
@@ -1718,6 +1722,7 @@
     renderContextRing();
     renderQueue();
     restoreDraft();
+    suggMotion?.reset();
     $('prompt').focus();
   }
 
@@ -1735,6 +1740,315 @@
         h('span.suggestion-title', { text: s.title }),
         h('span.suggestion-sub', { text: s.prompt })));
     }
+    suggMotion?.refresh();
+  }
+
+  // -------------------------------------------------------------------------
+  // Welcome suggestions: fade away while typing, or dock on an upward drag.
+  //
+  // Typing: the cards fade in place while the title block glides (transform
+  // only) to where it will sit once they are gone; when the glide ends the
+  // layout is committed in one frame. Layout and transform never animate
+  // against each other, and an interruption continues from wherever the
+  // title block currently is.
+  //
+  // Dragging: the card grid sits in a fixed-height box (suggestions-deck); the
+  // drag shrinks that box, not the grid, so the grid keeps its natural height
+  // and can be measured even when the box is closed. The title block simply
+  // follows the centred layout.
+  // -------------------------------------------------------------------------
+  function bindSuggestionMotion() {
+    const welcome = $('welcome');
+    const deck = $('suggestions-deck');
+    const grid = $('suggestions');
+    const peekBar = $('suggestions-peek');
+    const head = $('welcome-head');
+    const prompt = $('prompt');
+    if (!welcome || !deck || !grid || !peekBar || !head || !prompt) return;
+
+    const cssMs = (name) => parseFloat(getComputedStyle(welcome).getPropertyValue(name)) || 0;
+    const PEEK_H = cssMs('--sugg-peek-h') || 72;
+    const MOTION_CLASSES = [
+      'is-suggestions-gone', 'is-suggestions-peek', 'is-suggestions-restoring', 'is-suggestions-dragging',
+      'is-suggestions-leaving', 'is-suggestions-entering', 'is-suggestions-spread', 'is-suggestions-pinning'
+    ];
+    // expanded | peek | leaving | gone | entering
+    let state = 'expanded';
+    let expandedH = 0;
+    let drag = null;
+    let suppressClick = false;
+    let restoreTimer = 0;
+    let restoreClassTimer = 0;
+    let motionTimer = 0;
+    let wheelH = null;
+    let wheelFromPeek = false;
+    let wheelTimer = 0;
+
+    const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+    const canDrag = () => state === 'expanded' || state === 'peek';
+
+    function measure() {
+      const mt = parseFloat(getComputedStyle(grid).marginTop) || 0;
+      expandedH = Math.ceil(grid.getBoundingClientRect().height + mt);
+      return expandedH;
+    }
+
+    // Apply a layout change while keeping the title block exactly where it is
+    // on screen (FLIP). The current position is read first, so an in-flight
+    // transition is captured before it is cancelled.
+    function relayout(change) {
+      const before = head.getBoundingClientRect().top;
+      welcome.classList.add('is-suggestions-pinning');
+      change();
+      head.style.transform = 'none';
+      const offset = before - head.getBoundingClientRect().top;
+      head.style.transform = Math.abs(offset) < 0.5 ? '' : `translate3d(0, ${offset.toFixed(2)}px, 0)`;
+      void welcome.offsetHeight;
+      welcome.classList.remove('is-suggestions-pinning');
+    }
+
+    // Where the title block lands once a deck of height h is removed: the
+    // column is centred, and the committed state adds --sugg-lift of bottom
+    // padding so the lone title sits slightly above the geometric centre.
+    function goneOffset(h) {
+      const pad = parseFloat(getComputedStyle(welcome).paddingBottom) || 0;
+      const lift = Math.max(0, cssMs('--sugg-lift') - pad);
+      return Math.max(0, (h - lift) / 2);
+    }
+
+    function dismiss() {
+      if (welcome.hidden || state === 'leaving' || state === 'gone') return;
+      clearTimeout(motionTimer);
+      clearTimeout(restoreClassTimer);
+      // Freeze the deck at its current (possibly mid-drag) height; the cards
+      // fade in place and the layout is committed only when the glide ends.
+      const h = deck.offsetHeight;
+      relayout(() => {
+        welcome.classList.remove('enter', 'is-suggestions-peek', 'is-suggestions-restoring',
+          'is-suggestions-dragging', 'is-suggestions-entering');
+        welcome.classList.add('is-suggestions-leaving', 'is-suggestions-spread');
+        deck.style.height = h + 'px';
+      });
+      state = 'leaving';
+      head.style.transform = `translate3d(0, ${goneOffset(h).toFixed(2)}px, 0)`;
+      motionTimer = setTimeout(commitGone, cssMs('--sugg-move-delay') + cssMs('--sugg-move') + 40);
+    }
+
+    function commitGone() {
+      if (state !== 'leaving') return;
+      relayout(() => {
+        welcome.classList.add('is-suggestions-gone');
+        welcome.classList.remove('is-suggestions-leaving');
+        deck.style.height = '0px';
+      });
+      state = 'gone';
+      // Glide away any residue the estimate missed (e.g. an overflowing column).
+      if (head.style.transform) head.style.transform = 'translate3d(0, 0, 0)';
+    }
+
+    function restore() {
+      if (state === 'expanded' || state === 'entering') return;
+      if (state === 'peek') return expand();
+      clearTimeout(motionTimer);
+      measure();
+      relayout(() => {
+        welcome.classList.remove('is-suggestions-gone');
+        welcome.classList.add('is-suggestions-leaving');
+        deck.style.height = expandedH + 'px';
+      });
+      state = 'entering';
+      welcome.classList.remove('is-suggestions-leaving', 'is-suggestions-spread');
+      welcome.classList.add('is-suggestions-entering');
+      head.style.transform = 'translate3d(0, 0, 0)';
+      const cardsDone = cssMs('--sugg-in-delay') + 4 * cssMs('--sugg-in-stagger') + cssMs('--sugg-in') * 1.4;
+      motionTimer = setTimeout(() => {
+        if (state !== 'entering') return;
+        welcome.classList.remove('is-suggestions-entering');
+        head.style.transform = '';
+        state = 'expanded';
+      }, Math.max(60 + cssMs('--sugg-move-back'), cardsDone) + 40);
+    }
+
+    // Height-driven return from a drag or the docked bar.
+    function expand() {
+      measure();
+      welcome.classList.remove('is-suggestions-peek');
+      state = 'expanded';
+      deck.style.height = expandedH + 'px';
+      welcome.classList.add('is-suggestions-restoring');
+      clearTimeout(restoreClassTimer);
+      restoreClassTimer = setTimeout(() => welcome.classList.remove('is-suggestions-restoring'), 900);
+    }
+
+    function peek() {
+      if (welcome.hidden) return;
+      measure();
+      welcome.classList.remove('enter');
+      welcome.classList.add('is-suggestions-peek');
+      state = 'peek';
+      deck.style.height = PEEK_H + 'px';
+    }
+
+    function refresh() {
+      if (welcome.hidden) return;
+      // A layout refresh must not fight an in-flight drag or animation.
+      if (welcome.classList.contains('is-suggestions-dragging')) return;
+      if (welcome.classList.contains('is-suggestions-restoring')) return;
+      measure();
+      if (state === 'expanded') deck.style.height = expandedH + 'px';
+      else if (state === 'peek') deck.style.height = PEEK_H + 'px';
+    }
+
+    function syncToPrompt() {
+      if (prompt.value.trim()) dismiss();
+      else restore();
+    }
+
+    function onInput() {
+      if (welcome.hidden) return;
+      clearTimeout(restoreTimer);
+      if (prompt.value.trim()) dismiss();
+      else restoreTimer = setTimeout(() => { if (!prompt.value.trim()) restore(); }, 120);
+    }
+
+    function decide(h, velocity, fromPeek) {
+      if (h <= PEEK_H * 0.55 || (velocity < -0.4 && h < expandedH * 0.95)) return dismiss();
+      if (fromPeek) return h > PEEK_H + 10 ? expand() : peek();
+      // A short, absolute push is enough: 28px of travel docks the deck,
+      // independent of how tall the suggestion grid happens to be.
+      if (h < expandedH - 28) return peek();
+      return expand();
+    }
+
+    welcome.addEventListener('pointerdown', (e) => {
+      if (!canDrag() || welcome.hidden) return;
+      if (e.button !== undefined && e.button !== 0) return;
+      drag = {
+        y0: e.clientY,
+        h0: deck.offsetHeight,
+        moved: false,
+        lastY: e.clientY,
+        lastT: performance.now(),
+        v: 0,
+        fromPeek: state === 'peek',
+        pointerId: e.pointerId,
+        onPeekBar: !!e.target.closest('.suggestions-peek')
+      };
+    });
+
+    window.addEventListener('pointermove', (e) => {
+      if (!drag) return;
+      const dy = e.clientY - drag.y0;
+      if (!drag.moved && Math.abs(dy) < 3) return;
+      if (!drag.moved) {
+        drag.moved = true;
+        welcome.classList.add('is-suggestions-dragging');
+        try { welcome.setPointerCapture(drag.pointerId); } catch (_) {}
+      }
+      if (e.cancelable) e.preventDefault();
+
+      deck.style.height = clamp(drag.h0 + dy, 0, expandedH) + 'px';
+
+      const now = performance.now();
+      const dv = (e.clientY - drag.lastY) / Math.max(1, now - drag.lastT);
+      drag.v = drag.v * 0.72 + dv * 0.28;
+      drag.lastY = e.clientY;
+      drag.lastT = now;
+    });
+
+    function endDrag() {
+      if (!drag) return;
+      const info = drag;
+      drag = null;
+      if (!info.moved) {
+        if (info.onPeekBar && state === 'peek') expand();
+        return;
+      }
+      // A drag must not also click the card underneath it.
+      suppressClick = true;
+      setTimeout(() => { suppressClick = false; }, 0);
+      welcome.classList.remove('is-suggestions-dragging');
+      decide(deck.offsetHeight, info.v, info.fromPeek);
+    }
+    window.addEventListener('pointerup', endDrag);
+    window.addEventListener('pointercancel', endDrag);
+
+    welcome.addEventListener('wheel', (e) => {
+      if (!canDrag() || welcome.hidden || e.ctrlKey) return;
+      e.preventDefault();
+      if (wheelH === null) {
+        wheelH = deck.offsetHeight;
+        wheelFromPeek = state === 'peek';
+        welcome.classList.add('is-suggestions-dragging');
+      }
+      // Trackpad swipe up (content moves up) is deltaY > 0; that closes the deck.
+      wheelH = clamp(wheelH - e.deltaY * 1.6, 0, expandedH);
+      deck.style.height = wheelH + 'px';
+
+      clearTimeout(wheelTimer);
+      wheelTimer = setTimeout(() => {
+        const h = deck.offsetHeight;
+        const fromPeek = wheelFromPeek;
+        wheelH = null;
+        wheelFromPeek = false;
+        welcome.classList.remove('is-suggestions-dragging');
+        decide(h, 0, fromPeek);
+      }, 90);
+    }, { passive: false });
+
+    peekBar.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (state === 'peek') expand();
+    });
+    peekBar.addEventListener('keydown', (e) => {
+      if ((e.key === 'Enter' || e.key === ' ') && state === 'peek') {
+        e.preventDefault();
+        expand();
+      }
+    });
+
+    // Capture phase: swallow the click that ends a drag before the card's own
+    // onclick can put its prompt into the composer.
+    grid.addEventListener('click', (e) => {
+      if (suppressClick) {
+        e.preventDefault();
+        e.stopPropagation();
+        suppressClick = false;
+        return;
+      }
+      if (!e.target.closest('.suggestion')) return;
+      // The card's onclick fills the composer first; read the value next tick.
+      setTimeout(onInput, 0);
+    }, true);
+
+    prompt.addEventListener('input', onInput);
+
+    const ro = new ResizeObserver(() => refresh());
+    ro.observe(grid);
+    window.addEventListener('resize', refresh);
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(refresh);
+
+    measure();
+    deck.style.height = expandedH + 'px';
+    if (prompt.value.trim()) dismiss();
+
+    suggMotion = {
+      refresh,
+      reset() {
+        clearTimeout(motionTimer);
+        clearTimeout(restoreClassTimer);
+        welcome.classList.remove(...MOTION_CLASSES);
+        welcome.classList.add('is-suggestions-pinning');
+        head.style.transform = '';
+        state = 'expanded';
+        measure();
+        deck.style.height = expandedH + 'px';
+        void welcome.offsetHeight;
+        welcome.classList.remove('is-suggestions-pinning');
+        if (prompt.value.trim()) dismiss();
+      },
+      syncToPrompt
+    };
   }
 
   // ---- image viewer — see features/image-viewer.js
@@ -3209,7 +3523,7 @@
           const { id, title, hint } = g.section;
           appendFold(g.rows, {
             open: !closedModelSections.has(id),
-            label: h('span.model-family-name', null, h('span', { text: title }),
+            label: h('span.model-family-name.model-section-name', null, h('span', { text: title }),
               hint ? h('span.model-section-hint', { text: hint }) : null),
             onToggle: (open) => {
               if (open) closedModelSections.delete(id); else closedModelSections.add(id);
@@ -4181,8 +4495,11 @@
       // `_enterAt` now: the first draw of a new conversation is a bulk render,
       // which would otherwise mark the bubble as already shown (no animation).
       const pendingUser = { type: 'userMessage', id: clientId, clientId, content: input, at: 0, _enterAt: Date.now() };
-      early = { id: `pending_${clientId}`, status: 'inProgress', items: [], _model: selection.model, _imageGeneration: Boolean(image), _pendingUser: [pendingUser], _localStart: Date.now(), _placeholder: true };
       const known = S.activeThreadId && S.views.get(S.activeThreadId);
+      // Long idle gaps outlive the provider prompt cache; remember the hint on
+      // this turn so it survives the placeholder → real turn rename and reloads.
+      const cacheTip = known && window.CacheTip ? window.CacheTip.forSend(known, selection.model, S.settings) : null;
+      early = { id: `pending_${clientId}`, status: 'inProgress', items: [], _model: selection.model, _imageGeneration: Boolean(image), _pendingUser: [pendingUser], _localStart: Date.now(), _placeholder: true, ...(cacheTip ? { _cacheTip: cacheTip } : {}) };
       if (known) {
         known.turns.push(early);
         window.ThreadRender.rerenderTurn(known, early.id, renderHooks);
@@ -4209,6 +4526,7 @@
       let handoffCwd = null;
       let handedOff = false;
       let handoffFrom = null;
+      let autoTitleText = null;
       if (threadId) {
         const known = S.views.get(threadId);
         if (!known || !known.resumed) await loadThread(threadId);
@@ -4295,6 +4613,10 @@
         }
         renderSidebar();
         renderHeader();
+        // Only a genuinely new conversation: branches and handoffs already have
+        // their own names, and automation runs set "定时 · …" before this point.
+        // The request starts after turn/start, when the engine has registered it.
+        if (!handoffFrom) autoTitleText = previewText;
       } else {
         const existing = S.views.get(threadId);
         if (!existing || !existing.resumed) await loadThread(threadId);
@@ -4387,8 +4709,11 @@
           approvalPolicy: approvalPolicyFor(perm),
           ...(perm.sandboxPolicy ? { sandboxPolicy: perm.sandboxPolicy } : {})
         }, () => placeholder._interruptRequested || S.submitting?.stop);
-        if (res) adoptPlaceholder(view, placeholder, res.turn);
-        else cancelPending();
+        if (res) {
+          adoptPlaceholder(view, placeholder, res.turn);
+          // One tiny model call, in parallel with the reply the user is waiting for.
+          if (autoTitleText) maybeAutoTitle(threadId, autoTitleText, selection.model);
+        } else cancelPending();
       }
       S.submitting = null;
       updateComposerState();
@@ -4454,6 +4779,7 @@
       existing._pendingUser = (existing._pendingUser || []).concat(placeholder._pendingUser || []).filter((u) => !existing.items.some((i) => i.clientId === u.clientId));
       existing._imageGeneration = existing._imageGeneration || placeholder._imageGeneration;
       existing._localStart = placeholder._localStart;
+      existing._cacheTip = existing._cacheTip || placeholder._cacheTip;
       view.turns.splice(idx, 1);
     } else {
       Object.assign(placeholder, normalizeTurn(turn), { _model: knownModelId(turn.model || placeholder._model || null), _placeholder: false });
@@ -4463,6 +4789,8 @@
         placeholder.status = 'inProgress';
       }
     }
+    const cacheTip = (existing || placeholder)._cacheTip;
+    if (cacheTip && window.CacheTip) window.CacheTip.remember(view.id, turn.id, cacheTip);
     if (view.id !== S.activeThreadId) return;
     // Patch the placeholder's node instead of rebuilding the conversation.
     const node = document.querySelector(`[data-turn="${CSS.escape(oldId)}"]`);
@@ -5284,6 +5612,39 @@
     }
   }
 
+  /**
+   * Name a brand-new conversation from its first message with one small model
+   * call. Fire-and-forget: the reply never waits for it, and any failure leaves
+   * the existing first-message preview in place.
+   */
+  function maybeAutoTitle(threadId, text, model) {
+    const raw = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!threadId || raw.length < 2) return;
+    if (S.settings.autoTitle === false) return;
+    if (S.autoTitleTried.has(threadId)) return;
+    S.autoTitleTried.add(threadId);
+    api.suggestThreadTitle({ text: raw.slice(0, 4000), model: model || S.settings.model || '' })
+      .then((res) => {
+        const title = res && res.title ? String(res.title).trim() : '';
+        if (!title) return;
+        const view = S.views.get(threadId);
+        const listed = findThreadMeta(threadId);
+        const current = (view && view.meta && view.meta.name) || (listed && listed.thread && listed.thread.name) || '';
+        // A manual rename (or a branch name) that arrived while the request was
+        // in flight wins over the suggestion.
+        if (current) return;
+        return api.rpc('thread/name/set', { threadId, name: title }).then(() => {
+          const latestView = S.views.get(threadId);
+          const latestRow = findThreadMeta(threadId);
+          const latest = (latestView && latestView.meta && latestView.meta.name) ||
+            (latestRow && latestRow.thread && latestRow.thread.name) || '';
+          if (latest && latest !== title) return;
+          applyThreadName(threadId, title);
+        });
+      })
+      .catch((err) => console.warn('[title] auto title skipped:', err.message));
+  }
+
   function applyThreadName(threadId, name) {
     const found = findThreadMeta(threadId);
     if (found) found.thread.name = name;
@@ -5320,6 +5681,7 @@
     else if (cmd === 'toggle-diff') toggleDiffPanel();
     else if (cmd === 'shortcut-help') window.ShortcutHelp.open();
     else if (cmd === 'cobot-quick-open') window.Automations?.openQuickChat();
+    else if (cmd === 'notifications') window.Notifications?.open();
   }
 
   // ---- Keyboard -------------------------------------------------------------
@@ -5748,6 +6110,7 @@
           turn._model = knownModelId(params.turn.model || turn._model || (sent && sent._model) || (view.meta && view.meta.model) || null);
           recordTurnModel(threadId, turn.id, turn._model);
         }
+        if (turn._cacheTip && window.CacheTip) window.CacheTip.remember(threadId, turn.id, turn._cacheTip);
         if (threadId === S.activeThreadId) window.ThreadRender.commitSwitch();
         view.retryNotice = null;
         S.runningThreads.add(threadId);
@@ -5941,9 +6304,8 @@
 
 
   /**
-   * 完全访问 never stops to ask: commands (dangerous ones included), file changes,
-   * extra permissions and ordinary MCP tools are answered here. Screen control
-   * keeps its own 逐步确认 setting. Returns the response to send, or null.
+   * 完全访问 answers general approvals, but does not override a connector's
+   * explicit approval policy or screen control's own confirmation settings.
    */
   function autoAcceptsTool(threadId, method, params) {
     if (permissionModeFor(threadId) !== 'fullAccess') return null;
@@ -5960,7 +6322,11 @@
     if (method !== 'mcpServer/elicitation/request') return null;
     const meta = (params && params._meta) || {};
     if (meta.codex_approval_kind !== 'mcp_tool_call') return null;
-    if (String(params.serverName || '').replace(/_/g, '-') === 'cua-driver') return null;
+    if (params.cocodeRequireApproval) return null;
+    const serverName = String(params.serverName || '');
+    if (!serverName || serverName.replace(/_/g, '-') === 'cua-driver') return null;
+    const connector = (S.settings?.mcpServers || []).find((server) => server.name === serverName);
+    if (connector && (connector.allToolsOff || connector.approvalMode === 'writes' || connector.approvalMode === 'approve')) return null;
     return { action: 'accept', content: {}, _meta: null };
   }
 

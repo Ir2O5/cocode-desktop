@@ -17,6 +17,7 @@ const path = require('path');
 
 const ROOT = path.join(__dirname, '..');
 const SRC = fs.readFileSync(path.join(ROOT, 'src/renderer/connectors.js'), 'utf-8');
+const PRESETS = fs.readFileSync(path.join(ROOT, 'src/renderer/connector-presets.js'), 'utf-8');
 const CSS = fs.readFileSync(path.join(ROOT, 'src/renderer/style.css'), 'utf-8');
 const I18N = fs.readFileSync(path.join(ROOT, 'src/renderer/i18n-en.js'), 'utf-8');
 
@@ -46,13 +47,35 @@ test('the three domestic suites are in the catalog', () => {
 });
 
 test('every entry declares a category the UI knows how to group', () => {
-  const cats = new Set([...SRC.matchAll(/\['(office|docs|dev)', tr\(/g)].map((m) => m[1]));
-  assert.deepStrictEqual([...cats].sort(), ['dev', 'docs', 'office']);
+  const categories = /const CATEGORIES = \[([\s\S]*?)\n  \];/.exec(SRC)[1];
+  const cats = new Set([...categories.matchAll(/\['(\w+)', tr\(/g)].map((m) => m[1]));
   for (const entry of entries) {
     const m = /category: '(\w+)'/.exec(entry);
     assert.ok(m, 'entry without category');
     assert.ok(cats.has(m[1]), `unknown category ${m[1]}`);
   }
+});
+
+test('expanded presets cover each use case and describe their setup honestly', () => {
+  const vm = require('node:vm');
+  const window = {};
+  vm.runInNewContext(PRESETS, { window });
+  const catalog = window.ConnectorPresets((s) => s);
+  const named = (name) => catalog.find((p) => p.name === name);
+  assert.strictEqual(new Set(catalog.map((p) => p.name)).size, catalog.length);
+  for (const category of ['mail', 'social', 'office', 'docs', 'media', 'design', 'animation', 'dev']) {
+    assert.ok(catalog.some((p) => p.category === category), category);
+  }
+  for (const p of catalog) {
+    assert.ok(p.title && p.desc && p.badge && p.guide.link.url.startsWith('https://'), p.name);
+    if (p.requiresBearer) assert.strictEqual(p.needsSetup, true);
+  }
+  assert.strictEqual(named('gmail').url, 'https://gmailmcp.googleapis.com/mcp/v1');
+  assert.strictEqual(named('outlook-work-iq').requiresBearer, true);
+  assert.strictEqual(named('netease-mail').env.MAIL_READ_ONLY, 'true');
+  assert.strictEqual(named('youtube').builtin, 'youtube');
+  assert.strictEqual(named('microsoft-learn').needsSetup, false);
+  assert.ok(SRC.includes('...window.ConnectorPresets(tr)'));
 });
 
 test('every entry has an icon, a title and a one-line description', () => {
@@ -134,7 +157,7 @@ test('prefilled credentials survive into the editor', () => {
 test('the catalog is searchable and grouped', () => {
   assert.ok(/CATEGORIES\.filter|for \(const \[key, label\] of CATEGORIES\)/.test(SRC), 'grouped render');
   assert.ok(/input\.text-input\.mcp-search/.test(SRC), 'search box');
-  assert.ok(/const hit = \(tp\) =>/.test(SRC), 'filter predicate');
+  assert.ok(/const hit = \(tp, label\) =>/.test(SRC), 'filter predicate');
   assert.ok(/\.mcp-search \{/.test(CSS) && /\.tpl-bullets i \{/.test(CSS), 'styles');
 });
 
@@ -147,8 +170,24 @@ test('write tools are flagged from their name or description', () => {
 });
 
 test('a tool can be switched off without touching the server', () => {
-  assert.ok(/enabledTools: next\.length === all\.length \? \[\] : next/.test(SRC), 'all-on stores nothing');
+  assert.match(SRC, /enabledTools: \[\.\.\.keep\], allToolsOff: !keep\.size/);
+  assert.match(SRC, /if \(sv\.allToolsOff\) return false/);
   assert.ok(/enabledTools/.test(fs.readFileSync(path.join(ROOT, 'src/main/settings.cjs'), 'utf-8')), 'settings keeps the list');
+});
+
+test('full access does not auto-approve configured connector confirmations', () => {
+  const vm = require('node:vm');
+  const { appSource, fnBody } = require('./renderer-source.cjs');
+  const check = (approvalMode) => {
+    const ctx = { S: { settings: { mcpServers: [{ name: 'mail-demo', approvalMode }] } }, permissionModeFor: () => 'fullAccess' };
+    return vm.runInNewContext(`${fnBody(appSource(), 'autoAcceptsTool')}}
+      autoAcceptsTool('thread','mcpServer/elicitation/request',{
+        serverName:'mail-demo',_meta:{codex_approval_kind:'mcp_tool_call'}
+      })`, ctx);
+  };
+  assert.strictEqual(check('writes'), null);
+  assert.strictEqual(check('approve'), null);
+  assert.strictEqual(check('auto').action, 'accept');
 });
 
 test('write operations can require confirmation', () => {
@@ -194,7 +233,7 @@ test('the English UI covers the new catalog strings', () => {
 
 test('every translatable connector string has an English version', () => {
   const missing = [];
-  for (const m of SRC.matchAll(/tr\(\s*(["'])((?:\\.|(?!\1).)*)\1/g)) {
+  for (const m of (SRC + PRESETS).matchAll(/tr\(\s*(["'])((?:\\.|(?!\1).)*)\1/g)) {
     const key = m[2];
     if (!/[\u4e00-\u9fff]/.test(key)) continue; // markup-only templates need no translation
     if (!I18N.includes(JSON.stringify(key))) missing.push(key);

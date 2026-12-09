@@ -80,6 +80,8 @@ async function test(name, fn) {
       { t: recent, scope: 'turn', event: 'finish', thread: 'ses_active', status: 'failed', error: 'OpenCode service failure', prompt: 'secret prompt' },
       { t: recent, scope: 'turn', event: 'idle-timeout', thread: 'ses_other' },
       { t: recent, scope: 'unrelated', event: 'file-open', path: '/secret' },
+      { t: recent, scope: 'files', event: 'reveal-missing', path: path.join(os.homedir(), 'Desktop', '答案.docx'), matches: 0 },
+      { t: recent, scope: 'turn', event: 'start', thread: 'ses_active', engine: 'codex' },
     ].map(JSON.stringify).join('\n'));
     fs.writeFileSync(path.join(home, 'logs', 'gateway.log'), [
       `${old} model=stale status=502 dur=1s bytes=16 end=done`,
@@ -94,7 +96,18 @@ async function test(name, fn) {
     assert.match(internal, /engine\/initialize-failed.*"durationMs":60001.*"reason":"timeout"/);
     assert.match(engine, /ERROR OpenCode service=acp reason=storage-error/);
     assert.match(engine, /ACP session\/prompt {"code":-32603,"service":"session"}/);
+    assert.match(internal, /files\/reveal-missing.*"matches":0.*"path":"~\/Desktop\/答案\.docx"/);
+    assert.match(internal, /turn\/start.*"engine":"codex"/);
     assert.doesNotMatch(`${gateway}\n${internal}\n${engine}`, /stale|old-record|ses_other|idle-timeout|private|secret|digest|sensitive|missing-file/);
+  });
+
+  await test('IPC payload fields dropped by the preload are reported', async () => {
+    const c = await feedback.collect({
+      source: 'toast',
+      message: 'An object could not be cloned.',
+      ipcDrops: ['memory:status: arg0.0.onClick (function)']
+    }, { appVersion: '2.3.0' });
+    assert.match(c.context.details, /IPC: memory:status: arg0\.0\.onClick \(function\)/);
   });
 
   await test('a huge log is trimmed so the report fits what the server keeps', async () => {

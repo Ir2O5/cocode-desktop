@@ -11,8 +11,22 @@
   let job;
   let worker;
   let modelReady = false;
+  let loadHintShown = false;
   const consentKey = 'cocode.voiceConsent';
+  const languageKey = 'cocode.voiceLanguage';
   let consentPrompt;
+
+  function voiceLanguageSetting() {
+    const value = localStorage.getItem(languageKey);
+    return value === 'zh' || value === 'en' ? value : 'auto';
+  }
+
+  function voiceLanguage() {
+    const locale = navigator.language || document.documentElement.lang || '';
+    return window.VoiceLanguage
+      ? window.VoiceLanguage.whisperLanguage(voiceLanguageSetting(), locale)
+      : (window.I18N.lang === 'en' ? 'english' : 'chinese');
+  }
 
   async function voiceConsent(dialog, tr) {
     const saved = localStorage.getItem(consentKey);
@@ -56,8 +70,8 @@
       idle: '语音输入',
       starting: '正在准备语音输入，点击取消',
       recording: '正在边录边转写，点击暂停录音',
-      stopping: '正在结束录音，点击取消',
-      transcribing: '正在本地转写，点击取消'
+      stopping: '正在结束录音…',
+      transcribing: '正在本地转写…'
     }[state]);
     button.dataset.voiceState = state;
     button.title = label;
@@ -73,7 +87,6 @@
     clearTimeout(run.captureTimeout);
     run.resolveModel?.(false);
     run.resolveModel = null;
-    run.observer?.disconnect();
     closeCapture(run);
     if (run.native) run.native.cancel().catch(() => {});
     if (worker) {
@@ -109,10 +122,11 @@
 
   function insert(run, text) {
     const { input } = run;
-    // Don't replace newly typed text between recognition updates.
-    const edited = input.value !== run.draft;
-    const start = edited ? input.selectionStart : run.insertAt;
-    const end = edited ? start : run.replaceTo;
+    // Don't replace newly typed text between recognition updates, and never let
+    // a stale select-all range wipe the draft (voice-range.js).
+    const { start, end } = window.VoiceRange
+      ? window.VoiceRange.insertionRange(input, run)
+      : { start: input.selectionStart, end: input.selectionEnd };
     const prefix = /[\w]$/.test(input.value.slice(0, start)) && /^[\w]/.test(text) ? ' ' : '';
     const suffix = /^[\w]/.test(input.value.slice(end)) && /[\w.!?,;:]$/.test(text) ? ' ' : '';
     const available = input.maxLength < 0 ? Infinity : Math.max(0, input.maxLength - input.value.length + end - start);
@@ -241,9 +255,8 @@
 
   async function start(run, dialog) {
     job = run;
+    run.phase = 'starting';
     paint(run, 'starting');
-    run.observer = new MutationObserver(() => { if (!live(run)) finish(run, { cancelWorker: true }); });
-    run.observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden'] });
     try {
       const previouslyDisabled = localStorage.getItem(consentKey) === '0';
       if (!await voiceConsent(dialog, run.tr)) {
@@ -258,6 +271,10 @@
           const available = await run.native.available(run.language).catch(() => false);
           if (!live(run)) return finish(run);
           if (!available) run.native = null;
+        }
+        if (!run.native && !modelReady && !loadHintShown) {
+          loadHintShown = true;
+          run.toast(run.tr('正在加载本地语音模型，第一次需要几秒…'), { kind: 'info' });
         }
         if (!run.native && !await watchWorker(run)) return;
       } catch (_) {
@@ -286,7 +303,11 @@
         if (chunk) { run.pending.push(chunk); drain(run); }
       };
       run.capture.addEventListener('processorerror', () => fail(run, '无法读取录音，请再试一次'));
-      run.stream.getAudioTracks().forEach((track) => track.addEventListener('ended', () => pause(run)));
+      run.stream.getAudioTracks().forEach((track) => track.addEventListener('ended', () => {
+        if (job !== run) return;
+        run.toast(run.tr('麦克风连接已断开，请重新点击语音输入'), { kind: 'warn' });
+        pause(run);
+      }));
       run.source.connect(run.capture);
       // The output is silent; connecting it makes Chromium render the capture graph.
       run.capture.connect(context.destination);
@@ -308,13 +329,24 @@
       <svg viewBox="0 0 24 24" aria-hidden="true" class="voice-spinner"><circle cx="12" cy="12" r="6.4"/></svg>`;
     paint({ button, tr }, 'idle');
     button.addEventListener('click', () => {
-      if (job?.button === button && job.phase === 'recording') return pause(job);
-      if (job?.button === button) return finish(job, { cancelWorker: true });
+      if (job?.button === button) {
+        if (job.phase === 'recording') return pause(job);
+        // A second click used to cancel a run that was still draining and drop
+        // its pending transcript — reopening voice input looked like it wiped
+        // the text. Let draining/transcribing finish; the next click starts a
+        // fresh run.
+        if (job.phase === 'starting') return finish(job, { cancelWorker: true });
+        if (!job.busyHinted) {
+          job.busyHinted = true;
+          toast(tr('正在转写，请稍候…'), { kind: 'info' });
+        }
+        return;
+      }
       if (job) finish(job, { cancelWorker: true });
       start({ input, button, owner, ownerAtStart: owner(), tr, toast, pending: [], levels: [0, 0, 0],
         draft: input.value, insertAt: input.selectionStart, replaceTo: input.selectionEnd,
         bars: [...button.querySelectorAll('.voice-wave line')],
-        language: window.I18N.lang === 'en' ? 'english' : 'chinese' }, dialog);
+        language: voiceLanguage() }, dialog);
     });
     return button;
   };
@@ -323,6 +355,10 @@
   features.setVoiceInputEnabled = (enabled) => {
     localStorage.setItem(consentKey, enabled ? '1' : '0');
     if (!enabled) features.cancelVoiceInput();
+  };
+  features.voiceLanguageSetting = voiceLanguageSetting;
+  features.setVoiceLanguageSetting = (value) => {
+    localStorage.setItem(languageKey, value === 'zh' || value === 'en' ? value : 'auto');
   };
   features.localVoiceWorker = voiceWorker;
 })();

@@ -18,6 +18,7 @@ const nodeRuntime = require('./node-runtime.cjs');
 const { looksRepeated, REPEAT_WINDOW } = require('./repeat-guard.cjs');
 const { extraSkillRoots, skillBallRoot, skillWritableRoots, skillInventorySignature } = require('./skill-sources.cjs');
 const { renderToml: renderHooksToml } = require('./hooks.cjs');
+const eventLog = require('./event-log.cjs');
 
 function portAnswers(port, timeoutMs = 800) {
   return new Promise((resolve) => {
@@ -293,8 +294,10 @@ class Engine extends EventEmitter {
   }
 
   async _start() {
+    const startedAt = Date.now();
     const binary = findCodexBinary(this.app);
     if (!binary) {
+      eventLog.log('engine', 'initialize-failed', { engine: 'codex', durationMs: 0, reason: 'startup-failure' });
       this._setState({ status: 'error', error: '找不到 codex 可执行文件，请重新安装应用。' });
       return;
     }
@@ -329,8 +332,10 @@ class Engine extends EventEmitter {
     client.on('exit', ({ code, signal }) => {
       if (this.client !== client) return;
       this.client = null;
+      const sessions = this.activeTurns.size;
       this.activeTurns.clear();
       const expected = this.state.status === 'stopping';
+      eventLog.log('engine', 'exit', { engine: 'codex', code, signal, expected, sessions });
       this._setState({
         status: expected ? 'stopped' : 'error',
         error: expected ? null : `codex 进程意外退出 (code=${code}, signal=${signal})\n${this.stderrTail.slice(-1200)}`
@@ -344,7 +349,13 @@ class Engine extends EventEmitter {
       await this.setSkillRoots()
         .catch((err) => console.error('[skills] could not register skill roots:', err.message));
       this._setState({ status: 'ready', userAgent: init.userAgent, codexHome: init.codexHome || CODEX_HOME });
+      eventLog.log('engine', 'spawn', { engine: 'codex', pid: client.proc && client.proc.pid });
     } catch (err) {
+      eventLog.log('engine', 'initialize-failed', {
+        engine: 'codex',
+        durationMs: Date.now() - startedAt,
+        reason: /timeout|timed out/i.test(err.message || '') ? 'timeout' : 'startup-failure'
+      });
       client.stop();
       if (this.client === client) this.client = null;
       this._setState({ status: 'error', error: `codex 启动失败：${err.message}\n${this.stderrTail.slice(-1200)}` });

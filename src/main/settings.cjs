@@ -105,6 +105,9 @@ const DEFAULT_SETTINGS = Object.freeze({
   // running turn so the model changes course immediately.
   followUpMode: 'queue',
   thinkingDisplayMode: 'compact',
+  // Name a new conversation from its first message with one small model call.
+  // On by default; failures fall back to the first-message preview.
+  autoTitle: true,
   // Enter-to-send is the industry default (ChatGPT, Cursor, Cline). `mod-enter`
   // flips it for people who use Enter for newlines and Cmd/Ctrl+Enter to send.
   sendKey: 'enter',
@@ -292,6 +295,7 @@ function normalize(raw) {
   s.allowPrivateRequests = s.allowPrivateRequests === true;
   if (!['queue', 'steer'].includes(s.followUpMode)) s.followUpMode = 'queue';
   if (s.thinkingDisplayMode !== 'detailed') s.thinkingDisplayMode = 'compact';
+  s.autoTitle = s.autoTitle !== false;
   if (!['enter', 'mod-enter'].includes(s.sendKey)) s.sendKey = 'enter';
   if (!['priority', 'recent'].includes(s.threadSort)) s.threadSort = 'priority';
   // Keep only overrides that name a real action and a usable binding; a stale
@@ -411,7 +415,7 @@ function normalize(raw) {
 
 const APPROVAL_MODES = ['auto', 'writes', 'approve'];
 /** Connectors CoCode launches itself (see mcp/servers.cjs launchSpec). */
-const BUILTIN_CONNECTORS = ['wecom', 'sqlite'];
+const BUILTIN_CONNECTORS = ['wecom', 'sqlite', 'youtube'];
 
 function normalizeMcpServers(list) {
   if (!Array.isArray(list)) return [];
@@ -457,6 +461,7 @@ function normalizeMcpServers(list) {
       title: String(m.title || name).slice(0, 60),
       ...(['domestic', 'international', 'general'].includes(m.zone) ? { zone: m.zone } : {}),
       enabled: m.enabled !== false,
+      ...(m.allToolsOff === true ? { allToolsOff: true } : {}),
       transport,
       ...(BUILTIN_CONNECTORS.includes(m.builtin) ? { builtin: m.builtin } : {}),
       command: String(m.command || ''),

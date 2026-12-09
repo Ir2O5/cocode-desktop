@@ -135,7 +135,7 @@ function windowsShellNote(shell, platform = process.platform) {
     return [
       '# Windows shell',
       '',
-      'This computer runs Windows. Your `bash` tool runs **Git Bash**: POSIX commands, pipes and `&&` work. Windows paths are written `/c/Users/...` or quoted `"C:\\Users\\..."`. Windows programs (`.exe`, `.cmd`, such as `office`, `ocr`, `websearch`, `python`, `npm`) are on PATH and can be called directly.'
+      'This computer runs Windows. Your `bash` tool runs **Git Bash**: POSIX commands, pipes and `&&` work. Inside shell commands a Windows path may be written `/c/Users/...` or quoted `"C:\\Users\\..."`. In your final answer, however, always write `C:\\Users\\...`: the drive form is what the app and the user\'s other programs open. Windows programs (`.exe`, `.cmd`, such as `office`, `ocr`, `websearch`, `python`, `npm`) are on PATH and can be called directly.'
     ].join('\n');
   }
   return [

@@ -76,16 +76,16 @@
       "license": "MIT",
       "homepage": "https://github.com/trycua/cua",
       "repo": "trycua/cua",
-      "version": "cua-driver-rs-v0.38.0",
+      "version": "cua-driver-rs-v0.73.7",
       "runtime": "binary",
       "checksums": "SHA256SUMS",
       "assets": {
-        "darwin-arm64": "cua-driver-rs-0.38.0-darwin-universal-binary.tar.gz",
-        "darwin-x64": "cua-driver-rs-0.38.0-darwin-universal-binary.tar.gz",
-        "linux-arm64": "cua-driver-rs-0.38.0-linux-arm64-binary.tar.gz",
-        "linux-x64": "cua-driver-rs-0.38.0-linux-x86_64-binary.tar.gz",
-        "win32-arm64": "cua-driver-rs-0.38.0-windows-arm64-binary.zip",
-        "win32-x64": "cua-driver-rs-0.38.0-windows-x86_64-binary.zip"
+        "darwin-arm64": "cua-driver-rs-0.73.7-darwin-universal-binary.tar.gz",
+        "darwin-x64": "cua-driver-rs-0.73.7-darwin-universal-binary.tar.gz",
+        "linux-arm64": "cua-driver-rs-0.73.7-linux-arm64-binary.tar.gz",
+        "linux-x64": "cua-driver-rs-0.73.7-linux-x86_64-binary.tar.gz",
+        "win32-arm64": "cua-driver-rs-0.73.7-windows-arm64-binary.zip",
+        "win32-x64": "cua-driver-rs-0.73.7-windows-x86_64-binary.zip"
       },
       "entryNames": [
         "cua-driver.exe",

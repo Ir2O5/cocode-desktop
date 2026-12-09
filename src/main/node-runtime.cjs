@@ -99,7 +99,7 @@ function privateNode() {
 }
 
 /** Connectors that must run on the private runtime even when a system Node exists. */
-const anyNeedsPrivate = (list) => (Array.isArray(list) ? list : []).some((s) => s && s.enabled !== false && s.builtin === 'sqlite');
+const anyNeedsPrivate = (list) => (Array.isArray(list) ? list : []).some((s) => s && s.enabled !== false && ['sqlite', 'youtube'].includes(s.builtin));
 
 /** Download the private runtime regardless of a system Node (see anyNeedsPrivate). */
 async function ensurePrivate({ onProgress } = {}) {

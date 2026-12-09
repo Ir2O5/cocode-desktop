@@ -66,6 +66,28 @@ const EN = {
   'CoCode 仍在后台运行': 'CoCode is still running',
   '任务会继续运行，点击托盘图标可以重新打开。': 'Tasks keep running. Click the tray icon to reopen CoCode.',
   '关闭窗口后继续在后台运行': 'Keep running after closing the window',
+  '最近对话': 'Recent conversations',
+  '暂无最近对话': 'No recent conversations',
+  '活跃对话': 'Active conversations',
+  '活跃对话（{0}）': 'Active conversations ({0})',
+  '暂无活跃对话': 'No active conversations',
+  '通知': 'Notifications',
+  '通知（{0} 条未读）': 'Notifications ({0} unread)',
+  '暂无通知': 'No notifications',
+  '全部标为已读': 'Mark all as read',
+  '打开通知中心': 'Open Notification Center',
+  'CoBot': 'CoBot',
+  'CoBot（{0} 活跃）': 'CoBots ({0} active)',
+  '子智能体 · {0}': 'Sub-agent · {0}',
+  '暂无 CoBot': 'No CoBots',
+  '{0} 项待批准': '{0} awaiting approval',
+  '工作中': 'Working',
+  '等待中': 'Waiting',
+  '正在准备': 'Getting ready',
+  '在线': 'Online',
+  '空闲': 'Idle',
+  '新会话': 'New conversation',
+  '助手': 'Assistant',
   // Dialogs
   '选择一个文件夹，智能体会在里面工作': 'Choose a folder for the agent to work in',
   '选择技能压缩包': 'Choose a skill archive',
@@ -314,8 +336,10 @@ function currentLang() {
 
 function format(text, params) {
   if (params === undefined || params === null) return text;
+  const positional = Array.isArray(params) || typeof params !== 'object';
+  const values = positional && !Array.isArray(params) ? [params] : params;
   return String(text).replace(/\{(\w+)\}/g, (m, k) => {
-    const v = Array.isArray(params) ? params[Number(k)] : params[k];
+    const v = positional ? values[Number(k)] : values[k];
     return v === undefined || v === null ? m : String(v);
   });
 }
@@ -408,6 +432,49 @@ Object.assign(EN, {
   "文件 {0} 已存在但无法识别，请先处理它。": "The file {0} exists but cannot be read as an agent. Please deal with it first.",
   "找不到这个子智能体。": "That sub-agent was not found.",
   "已有同名的「{0}」": "A sub-agent named “{0}” already exists"
+});
+
+Object.assign(EN, {
+  "AI 想在内置浏览器中打开 {0} 并替你操作这个网页。\n\n它会在右侧栏后台运行，不会抢走焦点；你随时可以打开右侧栏看它正在做什么。页面内容和截图会提供给模型。允许吗？": "The AI wants to open {0} in the in-app browser and operate the page for you.\n\nIt runs in the background in the right panel without taking focus; you can open the right panel at any time to watch. Page content and screenshots are provided to the model. Allow?",
+  "内置浏览器": "In-app browser",
+  "这个会话里，该网站后续操作不再询问": "Don't ask again for this site in this conversation",
+  "以后一直允许 AI 操作这个网站": "Always allow the AI to operate this site",
+  "不打开网页，也不再尝试其他浏览器": "Don't open the page or try other browsers",
+  "还没有活动的会话，无法确定内置浏览器标签页属于哪个对话": "No active conversation, so the in-app browser tab cannot be tied to one",
+  "内置浏览器标签页没有在预期时间内创建。请确认 CoCode 窗口没有最小化到托盘。": "The in-app browser tab was not created in time. Make sure the CoCode window is not minimized to the tray.",
+  "内置浏览器页面已经关闭": "The in-app browser page is closed",
+  "页面脚本执行超时": "Page script timed out",
+  "标题": "Title",
+  "可交互元素（用 ref 操作；页面变化后重新调用 browser_snapshot）：": "Interactive elements (use ref; call browser_snapshot again after the page changes):",
+  "（没有发现可交互元素）": "(No interactive elements found)",
+  "页面文本：": "Page text:",
+  "找不到 ref={0} 的元素，请重新调用 browser_snapshot": "No element with ref={0}; call browser_snapshot again",
+  "ref={0} 的元素无法聚焦": "Element ref={0} cannot be focused",
+  "已点击": "Clicked",
+  "已在": "At",
+  "输入": "typed",
+  "个字符": "characters",
+  "已按键": "Pressed key",
+  "已滚动": "Scrolled",
+  "已选择": "Selected",
+  "截图超时": "Screenshot timed out",
+  "截图是空的。等页面加载完再试。": "The screenshot is empty. Wait for the page to finish loading and try again.",
+  "没有找到发起调用的会话。请让用户先在 CoCode 里打开一个对话再使用内置浏览器。": "No originating conversation found. Ask the user to open a conversation in CoCode before using the in-app browser.",
+  "用户没有批准在内置浏览器中打开 {0}。不要再打开系统浏览器、cua-driver 或 Playwright 绕过这个决定；请向用户说明任务需要网页访问。": "The user did not approve opening {0} in the in-app browser. Do not bypass this decision with the system browser, cua-driver, or Playwright; explain to the user that the task needs web access.",
+  "已在内置浏览器打开（右侧栏标签页 {0}）": "Opened in the in-app browser (right-panel tab {0})",
+  "当前会话没有 AI 打开的内置浏览器标签页": "This conversation has no in-app browser tab opened by the AI",
+  "当前会话还没有内置浏览器标签页。先用 browser_open 打开一个网址。": "This conversation has no in-app browser tab yet. Use browser_open to open a URL first.",
+  "已关闭内置浏览器标签页": "Closed the in-app browser tab",
+  "\n页面已变化：{0}（{1}）": "\nPage changed: {0} ({1})",
+  "需要继续操作时重新调用 browser_snapshot 获取新的 ref。": "Call browser_snapshot again for fresh refs before continuing.",
+  "已跳转到 {0}（{1}）": "Navigated to {0} ({1})",
+  "当前页面截图：{0}": "Current page screenshot: {0}",
+  "内置浏览器操作失败：{0}": "In-app browser operation failed: {0}",
+  "CoBot 运行超时": "CoBot timed out",
+  "无效的预览文件": "Invalid preview file",
+  "窗口不可用": "Window unavailable",
+  "屏幕操控需要先把设置里的默认对话权限设为完全访问": "Screen control requires setting the default conversation permission to Full access first",
+  "不是文件": "Not a file"
 });
 
 function t(text, params) {

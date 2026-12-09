@@ -9,6 +9,9 @@ function buildManifest(previous, version, files) {
   if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error('Invalid release version');
   const fastBase = new URL('.', previous.url);
   if (fastBase.protocol !== 'https:') throw new Error('HTTPS download base required');
+  if (/\/releases\/\d+\.\d+\.\d+\/$/.test(fastBase.pathname)) {
+    fastBase.pathname = fastBase.pathname.replace(/[^/]+\/$/, `${version}/`);
+  }
   const platforms = {}, updaters = {}, background = {}, sha256 = {};
   for (const platform of ['mac', 'win', 'linux']) {
     for (const arch of ['arm64', 'x64']) {

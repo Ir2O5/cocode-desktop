@@ -842,6 +842,10 @@ test('the glow stays a thin band, not a wash over the work', () => {
   assert.ok(/Math\.max\(28, Math\.min\(56/.test(js), 'clamped between 28 and 56px');
   const spreads = [...html.matchAll(/inset 0 0 (\d+)px (\d+)px/g)].map((m) => Number(m[1]) + Number(m[2]));
   assert.ok(Math.max(...spreads) <= 80, `orange spread ${spreads}`);
+  // A promoted 200%-long gradient tiles into compositor layers, and the tile
+  // edge shows as a 1px seam that travels with the flow: a flicker at the
+  // top-left corner. The band must stay in the edge's layer and repaint.
+  assert.ok(!/#rainbow i \{[^}]*will-change/.test(html), 'the moving band is not its own composited layer');
 });
 
 test('menu-bar strip and full display calculate the same glow width', () => {
@@ -916,7 +920,7 @@ test('a breath draws in faster than it lets go, and rests softly at both turns',
   assert.ok(Math.abs(GlowMotion.breathe(B) - GlowMotion.breathe(0)) < 1e-9, 'one breath loops seamlessly');
   // No corner at the turns: the slope flattens out there.
   assert.ok(GlowMotion.breathe(60) < 0.01 && 1 - GlowMotion.breathe(peak + 60) < 0.01, 'still for a moment at both ends');
-  assert.ok(B >= 5000 && B <= 7000, 'about the pace of a calm resting breath');
+  assert.ok(B >= 3800 && B <= 5000, 'a lively breath, still soft at 4.2s');
 });
 
 test('the band widens a moment after it brightens', () => {
@@ -925,7 +929,7 @@ test('the band widens a moment after it brightens', () => {
   assert.ok(f.glow > f.spread, 'on the in-breath the brightness leads');
 });
 
-test('thinking slows the colours to a stop and quiets the breath, with no jump either way', () => {
+test('thinking slows the colours and quiets the breath without stopping either, and never jumps', () => {
   const start = 1e12;
   const at = (t) => {
     let c = GlowMotion.begin(start);
@@ -935,9 +939,15 @@ test('thinking slows the colours to a stop and quiets the breath, with no jump e
   };
   assert.ok(largestStep(at, start, start + 30000) < 0.02, 'every 16ms frame is a small step, across both changes');
   const resting = at(start + 19000);
-  const a = GlowMotion.frame(resting, start + 17000);
-  const b = GlowMotion.frame(resting, start + 19000);
-  assert.ok(Math.abs(a.flow - b.flow) < 1e-3, 'the colours have come to rest');
+  // Share of the colour loop travelled between two moments, handling the wrap.
+  const travel = (c, from, to) => {
+    const d = GlowMotion.frame(c, to).flow - GlowMotion.frame(c, from).flow;
+    return (d + 1) % 1;
+  };
+  const restingTravel = travel(resting, start + 17000, start + 19000);
+  const workingTravel = travel(at(start), start + 1000, start + 3000);
+  assert.ok(restingTravel > workingTravel * 0.25, `the colours keep drifting while thinking (${restingTravel.toFixed(3)} of a loop)`);
+  assert.ok(restingTravel < workingTravel * 0.75, `but slower than while working (${restingTravel.toFixed(3)} vs ${workingTravel.toFixed(3)})`);
   const swing = (c, from) => {
     const v = [...Array(60).keys()].map((i) => GlowMotion.frame(c, from + i * 100).glow);
     return Math.max(...v) - Math.min(...v);
@@ -945,7 +955,8 @@ test('thinking slows the colours to a stop and quiets the breath, with no jump e
   const working = swing(at(start), start);
   const thinking = swing(resting, start + 13000);
   assert.ok(thinking > 0.2, 'the light still breathes while the model thinks');
-  assert.ok(thinking < working * 0.7, `but shallower (${thinking.toFixed(2)} vs ${working.toFixed(2)})`);
+  assert.ok(thinking > working * 0.5, `clearly, not a flicker (${thinking.toFixed(2)} vs ${working.toFixed(2)})`);
+  assert.ok(thinking < working * 0.85, `but shallower (${thinking.toFixed(2)} vs ${working.toFixed(2)})`);
 });
 
 test('turning to the state it is already in changes nothing', () => {

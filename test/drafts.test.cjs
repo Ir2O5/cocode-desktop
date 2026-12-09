@@ -128,7 +128,10 @@ test('switching away saves before the key changes', () => {
 });
 
 test('switching back restores', () => {
-  assert.ok(/restoreDraft\(\);\n    \$\('prompt'\)\.focus\(\)/.test(APP), 'new conversation restores before focus');
+  const show = body('showNewThread');
+  const restore = show.indexOf('restoreDraft()');
+  const focus = show.indexOf("$('prompt').focus()");
+  assert.ok(restore !== -1 && focus !== -1 && restore < focus, 'new conversation restores before focus');
   assert.ok(/S\.activeThreadId = threadId;\n    restoreDraft\(\)/.test(APP), 'thread switch restores immediately');
 });
 

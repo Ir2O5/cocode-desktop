@@ -593,7 +593,7 @@ class GatewayProxy {
       const normalized = toolShape.normalizeAgentMessages(full);
       if (normalized.changed) {
         full = normalized.buffer;
-        console.log('[request-guard] normalized plaintext encrypted agent output (' + model + ')');
+        console.log('[request-guard] normalized agent transport (' + model + ')');
       }
     }
     // Third-party models cannot call codex's namespaced (MCP) tools; flatten them
@@ -601,6 +601,12 @@ class GatewayProxy {
     let toolMap = null;
     if (hasBody && /\/responses$/.test(route) && this.adaptTools(model)) {
       const shaped = toolShape.shapeRequest(full);
+      if (shaped.unreadableMail) {
+        res.writeHead(422, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: { code: 'agent_message_not_portable',
+          message: '此子任务来自旧的加密通道，请由父会话重新发送任务。 / This agent message cannot be read on this channel. Resend the task from the parent.' } }));
+        return;
+      }
       full = shaped.buffer;
       toolMap = shaped.map;
     }

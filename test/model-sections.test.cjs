@@ -55,7 +55,7 @@ function buildRenderer(models, query = '', current = null, botSelection = false,
   const walk = (n) => { all.push(n); (n.kids || []).forEach(walk); };
   out.forEach(walk);
   const groupHead = (n) => n.kids.find((k) => k.tag === 'button.model-family-head');
-  const groupName = (n) => groupHead(n).kids.find((k) => k.tag === 'span.model-family-name');
+  const groupName = (n) => groupHead(n).kids.find((k) => k.tag.startsWith('span.model-family-name'));
   const sections = out.filter((n) => n.tag === 'div.model-family' && groupName(n).kids.length);
   const titles = [...sections.map((n) => groupName(n).kids[0].attrs.text),
     ...out.filter((n) => n.tag === 'div.model-section-title').map((n) => n.attrs.text)];
@@ -90,6 +90,14 @@ test('主力模型 displays its gray caption and the server-tagged models', () =
   assert.deepStrictEqual(r.titles, ['主力模型', '全部模型']);
   assert.deepStrictEqual(r.hints, ['能力与价格的平衡']);
   assert.deepStrictEqual(r.rows.filter((x) => !x.family).map((x) => x.id), ids);
+});
+
+test('a section caption wraps instead of ending in an ellipsis', () => {
+  const r = buildRenderer([M('a', 'value')]);
+  const name = r.sections[0].kids[0].kids.find((k) => k.tag.startsWith('span.model-family-name'));
+  assert.ok(name.tag.includes('model-section-name'), 'section headers opt into wrapping');
+  const css = fs.readFileSync(path.join(__dirname, '../src/renderer/style.css'), 'utf-8');
+  assert.ok(/\.model-family-name\.model-section-name\s*\{[^}]*white-space:\s*normal/.test(css), 'caption may wrap');
 });
 
 test('shortcut groups fold independently, remember their state, and do not hide search matches', () => {

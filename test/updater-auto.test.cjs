@@ -279,6 +279,15 @@ test('Windows helper preserves special paths without cmd expansion and keeps /D 
   const nsis = fs.readFileSync(path.join(__dirname, '../build/installer.nsh'), 'utf8');
   assert.ok(!nsis.includes('/IM "codex.exe"'));
   assert.ok(!nsis.includes('/IM "opencode.exe"'));
+  // Engines left behind by a slow shutdown are closed by install-dir path, so
+  // a user's own Codex/opencode session is never touched.
+  assert.ok(nsis.includes('cocodeCloseInstallDirProcesses'));
+  assert.ok(nsis.includes('StartsWith($$root'));
+  assert.doesNotMatch(nsis, /taskkill\s+.*\/IM\b/i);
+  const enumerate = nsis.indexOf('Get-Process -ErrorAction');
+  for (const guard of ['IsNullOrWhiteSpace', 'GetPathRoot', 'CoCode.exe") -PathType Leaf', 'resources\\app.asar") -PathType Leaf']) {
+    assert.ok(nsis.indexOf(guard) >= 0 && nsis.indexOf(guard) < enumerate, `missing install-root guard: ${guard}`);
+  }
   for (const hook of ['customUnInstallCheck', 'customUnInstallCheckCurrentUser']) {
     assert.ok(nsis.includes(`!macro ${hook}\n  !insertmacro cocodeCheckOldUninstall`));
   }
@@ -326,6 +335,8 @@ test('manifest generation publishes both Windows EXEs and all six slow routes wi
   assert.strictEqual(info.updaters['win-arm64'], 'https://bucket.example/CoCode-Setup-1.2.3-win-arm64.exe');
   assert.strictEqual(info.sha256['win-arm64'], 'b'.repeat(64));
   assert.strictEqual(info.url, info.platforms['mac-arm64']);
+  const versioned = buildManifest({ ...previous, url: 'https://bucket.example/releases/1.2.2/old.dmg' }, '1.2.3', files);
+  assert.strictEqual(versioned.updaters['win-arm64'], 'https://bucket.example/releases/1.2.3/CoCode-Setup-1.2.3-win-arm64.exe');
   delete files['CoCode-Setup-1.2.3-win-arm64.exe'];
   assert.throws(() => buildManifest(previous, '1.2.3', files), /Missing artifact/);
 });

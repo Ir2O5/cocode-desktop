@@ -130,6 +130,21 @@ test('browser_open asks first, then opens a background tab and returns the page'
   assert.equal(opened.payload.url, 'https://example.com/');
 });
 
+test('the approval card and tool result carry the full values', async () => {
+  const { t } = require('../src/main/i18n.cjs');
+  assert.equal(t('打开 {0}', 'example.com'), '打开 example.com');
+  assert.equal(t('{0} 与 {1}', ['a', 'b']), 'a 与 b');
+
+  const { agent, cards } = makeAgent();
+  agent.t = t;
+  const running = agent.callTool('browser_open', { url: 'https://example.com/path' });
+  await waitFor(() => cards.length === 1);
+  assert.match(cards[0].params.questions[0].question, /打开 example\.com 并/);
+  agent.respond(cards[0].id, { answers: { allow: { answers: [APPROVE] } } });
+  const result = await running;
+  assert.match(result.content[0].text, /标签页 tab-1/);
+});
+
 test('a refusal is final and never opens a tab', async () => {
   const { agent, sent, cards } = makeAgent();
   const running = agent.callTool('browser_open', { url: 'https://example.com/' });

@@ -28,6 +28,28 @@ const { StringDecoder } = require('string_decoder');
  */
 
 const MAX_NAME = 64; // OpenAI, Anthropic and Gemini all cap function names at 64.
+const MAIL_TOOLS = new Set(['spawn_agent', 'followup_task', 'send_message']);
+
+// A CoCode child may use a different provider from its parent. Negotiate a
+// portable text field at send time, before a provider seals the explicit brief.
+// Never change other fields, model reasoning or stored native messages.
+function portableMailTools(tools) {
+  let changed = false;
+  for (const tool of Array.isArray(tools) ? tools : []) {
+    const ns = tool?.type === 'namespace' && tool.name === 'collaboration';
+    for (const fn of ns ? (Array.isArray(tool.tools) ? tool.tools : []) : [tool]) {
+      const name = fn?.name;
+      if (fn?.type !== 'function' || typeof name !== 'string') continue;
+      if (!(ns ? MAIL_TOOLS.has(name) : name.startsWith('collaboration__') && MAIL_TOOLS.has(name.slice('collaboration__'.length)))) continue;
+      const message = fn.parameters?.properties?.message;
+      if (message?.type === 'string' && message.encrypted === true) {
+        delete message.encrypted;
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
 
 function flatName(namespace, name) {
   const joined = namespace.endsWith('_') ? `${namespace}${name}` : `${namespace}__${name}`;
@@ -82,6 +104,7 @@ function shapeRequest(buffer) {
 
   const map = new ToolMap();
   let changed = false;
+  let unreadableMail = false;
   if (Array.isArray(body.tools)) {
     const tools = [];
     for (const tool of body.tools) {
@@ -102,6 +125,7 @@ function shapeRequest(buffer) {
   // Earlier calls in the transcript must use the same flat names, or the model
   // sees a history full of tools that no longer exist.
   if (Array.isArray(body.input)) {
+    const latest = body.input.findLast((item) => item?.type === 'agent_message' || item?.role === 'user');
     for (const item of body.input) {
       if (item && item.type === 'function_call' && typeof item.namespace === 'string' && item.name) {
         item.name = map.add(item.namespace, item.name);
@@ -113,6 +137,10 @@ function shapeRequest(buffer) {
         item.content = item.content.map((part) => {
           if (part?.type !== 'encrypted_content' || typeof part.encrypted_content !== 'string') return part;
           changed = true;
+          if (!looksLikePlaintext(part.encrypted_content)) {
+            if (item === latest) unreadableMail = true;
+            return { type: 'input_text', text: '[Earlier encrypted agent message unavailable on this channel.]' };
+          }
           return { type: 'input_text', text: part.encrypted_content };
         });
       }
@@ -125,6 +153,7 @@ function shapeRequest(buffer) {
     delete choice.namespace;
   }
 
+  if (unreadableMail) return { buffer, map: null, unreadableMail: true };
   if (!map.size && !changed) return { buffer, map: null };
   return { buffer: Buffer.from(JSON.stringify(body)), map: map.size ? map : null };
 }
@@ -249,6 +278,7 @@ const ENCRYPTED_LOOK = /^[A-Za-z0-9+/=_-]{80,}$/;
  */
 function looksLikePlaintext(value) {
   if (typeof value !== 'string' || !value) return false;
+  if (ENCRYPTED_LOOK.test(value.trim())) return false;
   if (/[\s\u4e00-\u9fff]/.test(value)) return true;
   if (value.length < 80) return true;
   return !ENCRYPTED_LOOK.test(value);
@@ -263,17 +293,18 @@ function normalizeContentPart(part) {
 
 /** Rewrite plaintext-in-encrypted agent messages and function outputs on any Responses request. */
 function normalizeAgentMessages(buffer) {
-  if (!buffer?.length || !buffer.includes('encrypted_content')) return { buffer, changed: false };
+  if (!buffer?.length) return { buffer, changed: false };
+  const mailTools = buffer.includes('"encrypted"') && buffer.includes('collaboration');
   // Avoid parsing ordinary reasoning-heavy turns: only agent handoffs and tool
   // results carry the malformed plaintext-in-encrypted form.
-  if (!buffer.includes('"agent_message"')
+  if (!mailTools && (!buffer.includes('encrypted_content') || (!buffer.includes('"agent_message"')
     && !buffer.includes('"function_call_output"')
-    && !buffer.includes('"custom_tool_call_output"')) return { buffer, changed: false };
+    && !buffer.includes('"custom_tool_call_output"')))) return { buffer, changed: false };
   let body;
   try { body = JSON.parse(buffer.toString('utf8')); } catch (_) { return { buffer, changed: false }; }
-  if (!body || typeof body !== 'object' || !Array.isArray(body.input)) return { buffer, changed: false };
-  let changed = false;
-  body.input = body.input.map((item) => {
+  if (!body || typeof body !== 'object') return { buffer, changed: false };
+  let changed = portableMailTools(body.tools);
+  if (Array.isArray(body.input)) body.input = body.input.map((item) => {
     if (!item || typeof item !== 'object') return item;
     if (item.type === 'agent_message' && Array.isArray(item.content)) {
       const content = item.content.map(normalizeContentPart);

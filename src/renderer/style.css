@@ -18,6 +18,7 @@
   --text-3: #8e8e93;
   --border: rgba(0, 0, 0, 0.09);
   --border-strong: rgba(0, 0, 0, 0.16);
+  --sugg-halo: rgba(110, 110, 130, 0.035);
   --accent: #0d0d0d;
   --accent-text: #ffffff;
   --link: #2563eb;
@@ -60,6 +61,7 @@
   --text-3: #75757a;
   --border: rgba(255, 255, 255, 0.09);
   --border-strong: rgba(255, 255, 255, 0.17);
+  --sugg-halo: rgba(255, 255, 255, 0.035);
   --accent: #ececec;
   --accent-text: #111111;
   --link: #7aa7ff;
@@ -90,6 +92,7 @@
     --text-3: #75757a;
     --border: rgba(255, 255, 255, 0.09);
     --border-strong: rgba(255, 255, 255, 0.17);
+    --sugg-halo: rgba(255, 255, 255, 0.035);
     --accent: #ececec;
     --accent-text: #111111;
     --link: #7aa7ff;
@@ -835,8 +838,87 @@ body.sidebar-dragging * {
   position: absolute; inset: 0 0 150px 0;
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
   pointer-events: none;
+
+  /* 建议区：退场时标题块保留并滑到剩余空间中央，再向外舒展；回场反向。 */
+  --sugg-move: 620ms;
+  --sugg-move-delay: 40ms;
+  --sugg-move-back: 520ms;
+  --sugg-move-ease: cubic-bezier(.32, .72, 0, 1);
+  --sugg-out: 200ms;
+  --sugg-out-row: 36ms;
+  --sugg-out-ease: cubic-bezier(.4, 0, 1, 1);
+  --sugg-in: 360ms;
+  --sugg-in-delay: 150ms;
+  --sugg-in-stagger: 42ms;
+  --sugg-in-ease: cubic-bezier(0, 0, .2, 1);
+  --sugg-spread: 820ms;
+  --sugg-spread-delay: 170ms;
+  --sugg-spread-ease: cubic-bezier(.34, 1.32, .64, 1);
+  --sugg-gather: 300ms;
+  --sugg-gather-ease: cubic-bezier(.4, 0, .2, 1);
+  --sugg-halo-delay: 380ms;
+  --sugg-lift: 40px;
+  --sugg-deck: 380ms;
+  --sugg-deck-ease: cubic-bezier(.4, 0, .2, 1);
+  --sugg-peek: 260ms;
+  --sugg-peek-ease: cubic-bezier(.33, 1, .68, 1);
+  --sugg-return: 400ms;
+  --sugg-return-ease: cubic-bezier(.22, 1, .36, 1);
+  --sugg-return-stagger: 32ms;
+  --sugg-peek-h: 72px;
 }
 .welcome > * { pointer-events: auto; }
+/* 只剩标题块时略高于几何中心，视觉更稳。 */
+.welcome.is-suggestions-gone { padding-bottom: var(--sugg-lift); }
+
+/* 标题块只用 transform 移动；布局在动画结束后一次性提交（见 app.js）。
+   上滑停靠时它不做额外位移，只跟随卡片区高度自然居中。 */
+.welcome-head {
+  position: relative; isolation: isolate;
+  display: flex; flex-direction: column; align-items: center; gap: 12px;
+  user-select: none; -webkit-user-select: none; touch-action: none;
+  transition: transform var(--sugg-move) var(--sugg-move-ease) var(--sugg-move-delay);
+}
+.welcome.is-suggestions-entering .welcome-head {
+  transition: transform var(--sugg-move-back) var(--sugg-move-ease) 60ms;
+}
+
+/* 舒展：三层围绕标题中心上下拉开，带轻微回弹；回场前先收拢。 */
+.welcome-head .welcome-logo,
+.welcome-head h1,
+.welcome-head .project-picker {
+  transition:
+    transform var(--sugg-gather) var(--sugg-gather-ease),
+    box-shadow var(--sugg-gather) var(--sugg-gather-ease);
+}
+.welcome.is-suggestions-spread .welcome-logo { --k: 0ms; transform: translate3d(0, -18px, 0) scale(1.16); box-shadow: 0 8px 24px -10px rgba(0, 0, 0, .18); }
+.welcome.is-suggestions-spread h1 { --k: 40ms; transform: translate3d(0, -2px, 0) scale(1.04); }
+.welcome.is-suggestions-spread .project-picker { --k: 80ms; transform: translate3d(0, 14px, 0); }
+.welcome.is-suggestions-spread .welcome-logo,
+.welcome.is-suggestions-spread h1,
+.welcome.is-suggestions-spread .project-picker {
+  transition:
+    transform var(--sugg-spread) var(--sugg-spread-ease) calc(var(--sugg-spread-delay) + var(--k)),
+    box-shadow var(--sugg-spread) var(--sugg-move-ease) calc(var(--sugg-spread-delay) + var(--k));
+}
+/* 一层很淡的柔光托住空出来的画面。 */
+.welcome-head::before {
+  content: ""; position: absolute; left: 50%; top: 50%; z-index: -1;
+  width: min(560px, 92vw); height: 300px; transform: translate(-50%, -50%) scale(.7);
+  border-radius: 50%;
+  background: radial-gradient(closest-side, var(--sugg-halo), transparent);
+  opacity: 0; pointer-events: none;
+  transition:
+    opacity var(--sugg-gather) var(--sugg-gather-ease),
+    transform var(--sugg-gather) var(--sugg-gather-ease);
+}
+.welcome.is-suggestions-spread .welcome-head::before {
+  opacity: 1; transform: translate(-50%, -50%) scale(1);
+  transition:
+    opacity 900ms ease-out var(--sugg-halo-delay),
+    transform 1200ms var(--sugg-move-ease) var(--sugg-halo-delay);
+}
+
 .welcome-logo {
   width: 44px; height: 44px; border-radius: 12px; border: 1px solid var(--border-strong);
   display: flex; align-items: center; justify-content: center; margin-bottom: 4px;
@@ -849,14 +931,92 @@ body.sidebar-dragging * {
 }
 .project-picker:hover { background: var(--bg-hover); color: var(--text); }
 .project-picker svg { width: 14px; height: 14px; }
+
+.suggestions-deck {
+  position: relative;
+  width: 100%;
+  max-width: 640px;
+  overflow: hidden;
+  transition: height var(--sugg-deck) var(--sugg-deck-ease);
+}
+.welcome.is-suggestions-peek .suggestions-deck { transition: height var(--sugg-peek) var(--sugg-peek-ease); }
+.welcome.is-suggestions-restoring .suggestions-deck { transition: height var(--sugg-return) var(--sugg-return-ease); }
+/* 进出场期间卡片区高度冻结，卡片原地淡出 / 浮回，不被裁切。 */
+.welcome:is(.is-suggestions-leaving, .is-suggestions-entering) .suggestions-deck { transition: none; overflow: visible; }
+.welcome.is-suggestions-dragging .suggestions-deck,
+.welcome.is-suggestions-pinning .suggestions-deck,
+.welcome.is-suggestions-pinning .welcome-head { transition: none !important; }
+
 .suggestions { display: grid; grid-template-columns: repeat(2, minmax(0, 270px)); justify-content: center; gap: 10px; margin-top: 18px; padding: 0 20px; }
 .suggestion {
+  --sugg-i: 0;
+  --sugg-row: 0;
   text-align: left; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--border);
   display: flex; flex-direction: column; gap: 4px;
-  transition: background-color 140ms ease, border-color 140ms ease, transform 120ms ease;
+  transform-origin: 50% 0%;
+  transition:
+    transform var(--sugg-out) var(--sugg-out-ease) calc(var(--sugg-row) * var(--sugg-out-row)),
+    opacity var(--sugg-out) var(--sugg-out-ease) calc(var(--sugg-row) * var(--sugg-out-row)),
+    filter var(--sugg-out) var(--sugg-out-ease) calc(var(--sugg-row) * var(--sugg-out-row)),
+    background-color 140ms ease,
+    border-color 140ms ease;
 }
-.suggestion:hover { background: var(--bg-hover); border-color: var(--border-strong); }
-.suggestion:active { transform: scale(0.985); }
+.suggestion:nth-child(1) { --sugg-i: 0; }
+.suggestion:nth-child(2) { --sugg-i: 1; }
+.suggestion:nth-child(3) { --sugg-i: 2; --sugg-row: 1; }
+.suggestion:nth-child(4) { --sugg-i: 3; --sugg-row: 1; }
+.suggestion:nth-child(n+5) { --sugg-i: 4; --sugg-row: 2; }
+
+.welcome.is-suggestions-leaving .suggestion,
+.welcome.is-suggestions-gone .suggestion {
+  transform: translate3d(0, 10px, 0) scale(.96);
+  filter: blur(5px);
+  opacity: 0;
+  pointer-events: none;
+}
+.welcome.is-suggestions-entering .suggestion {
+  transition:
+    transform calc(var(--sugg-in) * 1.4) var(--sugg-move-ease) calc(var(--sugg-in-delay) + var(--sugg-i) * var(--sugg-in-stagger)),
+    opacity var(--sugg-in) var(--sugg-in-ease) calc(var(--sugg-in-delay) + var(--sugg-i) * var(--sugg-in-stagger)),
+    filter var(--sugg-in) var(--sugg-in-ease) calc(var(--sugg-in-delay) + var(--sugg-i) * var(--sugg-in-stagger)),
+    background-color 140ms ease,
+    border-color 140ms ease;
+}
+.welcome.is-suggestions-peek .suggestion {
+  transform: translate3d(0, calc(-10px - var(--sugg-i) * 3px), 0) scale(.998);
+  opacity: .18;
+  pointer-events: none;
+  transition:
+    transform var(--sugg-peek) var(--sugg-peek-ease),
+    opacity var(--sugg-peek) var(--sugg-peek-ease);
+}
+.welcome.is-suggestions-restoring .suggestion {
+  transition:
+    transform var(--sugg-return) var(--sugg-return-ease) calc(var(--sugg-i) * var(--sugg-return-stagger)),
+    opacity var(--sugg-return) var(--sugg-return-ease) calc(var(--sugg-i) * var(--sugg-return-stagger)),
+    background-color 140ms ease,
+    border-color 140ms ease;
+}
+
+.welcome:not(.is-suggestions-gone, .is-suggestions-peek, .is-suggestions-leaving, .is-suggestions-entering) .suggestion:hover { background: var(--bg-hover); border-color: var(--border-strong); }
+.welcome:not(.is-suggestions-gone, .is-suggestions-peek, .is-suggestions-leaving, .is-suggestions-entering) .suggestion:active { transform: scale(0.985); }
+
+.suggestions-peek {
+  position: absolute; inset: 0; z-index: 2;
+  display: flex; align-items: center; justify-content: center; gap: 8px;
+  padding: 0 14px;
+  border: 1px solid var(--border); border-radius: 12px;
+  background: color-mix(in srgb, var(--bg-subtle) 92%, transparent);
+  color: var(--text-3); font: inherit; font-size: 12px; text-align: center;
+  opacity: 0; pointer-events: none; transform: translateY(4px);
+  transition: opacity var(--sugg-peek) var(--sugg-peek-ease), transform var(--sugg-peek) var(--sugg-peek-ease);
+  cursor: pointer;
+}
+.welcome.is-suggestions-peek .suggestions-peek { opacity: 1; pointer-events: auto; transform: none; }
+.suggestions-peek-grip { width: 26px; height: 4px; border-radius: 999px; background: var(--border-strong); }
+.suggestions-peek svg { width: 13px; height: 13px; flex: none; }
+.suggestions-peek:focus-visible { outline: 2px solid var(--text-2); outline-offset: 2px; }
+
 .suggestion-title { font-weight: 500; font-size: 13.5px; }
 .suggestion-sub { font-size: 12px; color: var(--text-3); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 
@@ -967,7 +1127,6 @@ body.sidebar-dragging * {
 .user-bubble {
   max-width: 82%; background: var(--bg-user); border-radius: 18px; padding: 9px 15px;
   white-space: pre-wrap; word-break: break-word;
-  position: relative;
 }
 .peer-msg { display: flex; justify-content: flex-start; margin: 0 0 14px; }
 .peer-bubble {
@@ -1248,6 +1407,13 @@ body.sidebar-dragging * {
   line-height: 1;
   padding: 0 4px;
 }
+
+/* Cache-expiry hint: the model-switch seam, with a small clock as the only
+   difference, so it reads as a system note rather than a message. */
+.cache-tip-divider .model-switch-line { background: linear-gradient(to right, transparent, var(--border) 18%, var(--border) 82%, transparent); }
+.cache-tip-divider .model-switch-text { display: inline-flex; align-items: center; gap: 7px; color: var(--text-3); }
+.cache-tip-ic { display: inline-flex; width: 13px; height: 13px; color: var(--amber); opacity: 0.85; }
+.cache-tip-ic svg { width: 13px; height: 13px; }
 .turn-error {
   display: flex; gap: 8px; align-items: flex-start; padding: 10px 12px; margin: 8px 0;
   border-radius: 10px; background: var(--diff-del-bg); color: var(--red); font-size: 13px; white-space: pre-wrap; word-break: break-word;
@@ -1550,6 +1716,18 @@ a.md-path { color: var(--link); cursor: pointer; }
 }
 .browser-addr:focus { border-color: var(--text-3); background: var(--bg); }
 .browser-view { flex: 1; width: 100%; border: none; background: var(--bg); }
+/* Agent browser host: keeps an AI tab laid out at 430×860 while the panel is
+   folded. With the panel open, .on-stage moves it over the panel body so the
+   user watches the same <webview> the agent is driving. Each AI tab gets its
+   own host, so several conversations can keep pages alive without stacking. */
+.agent-browser-host {
+  position: fixed; left: 0; top: 0; width: 430px; height: 860px;
+  display: block; pointer-events: none;
+  transform: scale(0.01); transform-origin: 0 0;
+}
+.agent-browser-host.on-stage { pointer-events: auto; z-index: 25; transform: none; clip-path: none; }
+.agent-browser-host > .panel-pane { position: absolute; inset: 0; padding: 0; }
+
 .panel-pane { position: absolute; inset: 0; overflow: auto; padding: 12px; }
 .panel-pane[hidden] { display: none; }
 .panel-pane.browser-pane { padding: 0; overflow: hidden; display: flex; flex-direction: column; }
@@ -1823,13 +2001,14 @@ a.md-path { color: var(--link); cursor: pointer; }
 .voice-input .voice-wave, .voice-input .voice-spinner { display: none; }
 .voice-input[data-voice-state="recording"] { color: var(--red); background: color-mix(in srgb, var(--red) 12%, transparent); }
 .voice-input[data-voice-state="recording"] .voice-wave,
+.voice-input[data-voice-state="starting"] .voice-spinner,
 .voice-input[data-voice-state="transcribing"] .voice-spinner { display: block; }
-.voice-input:is([data-voice-state="recording"], [data-voice-state="transcribing"]) .voice-mic { display: none; }
+.voice-input:is([data-voice-state="starting"], [data-voice-state="recording"], [data-voice-state="transcribing"]) .voice-mic { display: none; }
 .voice-wave line {
   transform-origin: center; transform-box: fill-box; transform: scaleY(var(--voice-level, .14));
   transition: transform 95ms cubic-bezier(.16, .72, .29, 1);
 }
-.voice-input[data-voice-state="transcribing"] .voice-spinner { animation: voice-orbit 1.5s infinite; }
+.voice-input:is([data-voice-state="starting"], [data-voice-state="transcribing"]) .voice-spinner { animation: voice-orbit 1.5s infinite; }
 @keyframes voice-orbit {
   0% { transform: rotate(0deg); stroke-dasharray: 8 33; animation-timing-function: cubic-bezier(.38, .05, .5, .92); }
   38% { transform: rotate(82deg); stroke-dasharray: 18 23; animation-timing-function: cubic-bezier(.25, .05, .2, 1); }
@@ -1838,10 +2017,10 @@ a.md-path { color: var(--link); cursor: pointer; }
 }
 @media (prefers-reduced-motion: reduce) {
   .voice-input .voice-wave line { transform: scaleY(.5); transition: none; }
-  .voice-input[data-voice-state="transcribing"] .voice-spinner { animation: none; stroke-dasharray: 10 31; }
+  .voice-input:is([data-voice-state="starting"], [data-voice-state="transcribing"]) .voice-spinner { animation: none; stroke-dasharray: 10 31; }
 }
 :root[data-motion="reduced"] .voice-input .voice-wave line { transform: scaleY(.5); transition: none; }
-:root[data-motion="reduced"] .voice-input[data-voice-state="transcribing"] .voice-spinner { animation: none; stroke-dasharray: 10 31; }
+:root[data-motion="reduced"] .voice-input:is([data-voice-state="starting"], [data-voice-state="transcribing"]) .voice-spinner { animation: none; stroke-dasharray: 10 31; }
 @container (max-width: 465px) {
   .composer-bar .pill { justify-content: center; padding: 0; width: 32px; flex: 0 0 32px; }
   .composer-bar .pill span, .composer-bar .pill .chev { display: none; }
@@ -2057,6 +2236,8 @@ a.md-path { color: var(--link); cursor: pointer; }
 }
 .model-section-title:not(:first-child) { margin-top: 4px; border-top: 1px solid var(--border); }
 .model-section-hint { margin-inline-start: 6px; font-size: 11.5px; font-weight: 400; color: var(--text-3); }
+/* English captions run past one line; let the header grow instead of cutting them. */
+.model-family-name.model-section-name { white-space: normal; overflow: visible; text-overflow: clip; }
 .model-custom { display: flex; gap: 4px; align-items: center; padding: 6px 4px 2px; border-top: 1px solid var(--border); margin-top: 4px; }
 .model-custom .text-input { height: 30px; font-size: 12.5px; }
 
@@ -2102,7 +2283,10 @@ a.md-path { color: var(--link); cursor: pointer; }
 .screen { position: fixed; inset: 0; z-index: 50; background: var(--bg); display: flex; }
 
 .onboarding { flex: 1; display: flex; align-items: center; justify-content: center; overflow-y: auto; padding: 40px 16px; }
-.onboarding-card { width: 420px; max-width: 100%; display: flex; flex-direction: column; align-items: center; gap: 12px; }
+.onboarding-card { position: relative; width: 420px; max-width: 100%; display: flex; flex-direction: column; align-items: center; gap: 12px; }
+.onboarding-lang { position: absolute; top: 10px; right: 12px; padding: 4px 10px; border: 1px solid var(--border); border-radius: 999px; background: transparent; color: var(--text-2); font-size: 12px; line-height: 1.4; cursor: pointer; }
+.onboarding-lang:hover { color: var(--text); border-color: var(--border-strong); }
+.onboarding-lang:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
 .onboarding-card h1 { margin: 4px 0 0; font-size: 24px; }
 .onboarding-sub { margin: 0 0 8px; color: var(--text-2); text-align: center; }
 .onboarding-body { width: 100%; display: flex; flex-direction: column; gap: 12px; margin-top: 8px; }
@@ -2208,6 +2392,7 @@ a.md-path { color: var(--link); cursor: pointer; }
   .welcome .suggestion { min-width: 0; padding: 6px 10px; overflow-wrap: anywhere; }
   .welcome .suggestion-sub { -webkit-line-clamp: 1; }
   .welcome h1 { font-size: 21px; text-align: center; }
+  .welcome-head::before { display: none; }
   .composer-wrap { flex-shrink: 0; padding-bottom: 8px; }
   .composer textarea { max-height: 21vh; }
   .composer-drafts, .composer-folders, .queue-bar { overflow: auto; }
@@ -2270,35 +2455,20 @@ a.md-path { color: var(--link); cursor: pointer; }
 @media (prefers-reduced-motion: reduce) {
   .shimmer-text { animation: none; background: none; -webkit-text-fill-color: var(--text-3); }
 }
-/* A sent message is uncovered from the right edge, like ink spreading. The
-   cover is a pseudo-element sliding left on `transform`, which the compositor
-   can run on its own: a busy main thread may drop a frame, but it can never
-   leave the bubble stuck half-clipped the way a clip-path animation did while
-   a long thread streamed and re-rendered markdown. The cover matches the page
-   background, so the un-revealed half is as invisible as it was under
-   clip-path. `both` keeps the cover down through the inherited catch-up delay
-   and out of sight once the reveal has finished. */
+/* A sent message is uncovered from the right edge, like ink spreading. Only
+   clip-path changes: no movement, scaling or blur, so it stays smooth and does
+   not disturb the layout around it. The bubble is animated, not the row, and
+   `backwards` fill leaves its opacity to the `.sending` rule below. */
 @keyframes msg-send {
-  from { transform: translate3d(0, 0, 0); }
-  to { transform: translate3d(-101%, 0, 0); }
+  from { clip-path: inset(0 0 0 100% round 18px); }
+  to { clip-path: inset(0 0 0 0 round 18px); }
 }
 /* 520ms: thread.js keeps the `enter` class for as long (SEND_ENTER_MS), or morph would cut it short. */
 .user-msg.enter { animation: none; }
-.user-msg.enter .user-bubble { animation: none; animation-delay: inherit; overflow: hidden; }
-.user-msg.enter .user-bubble::after {
-  content: '';
-  position: absolute; inset: 0;
-  border-radius: inherit;
-  background: var(--bg);
-  pointer-events: none;
-  will-change: transform;
-  animation: msg-send 520ms var(--ease-out) both;
-  animation-delay: inherit;
-}
-/* `inherit` matters: thread.js puts the catch-up delay (-elapsed ms) on the row,
-   and the bubble passes it down to the cover. Without it a bubble rebuilt
-   mid-reveal (thread created, engine echo) started its reveal from zero again,
-   or was cut off when the row was replaced. */
+.user-msg.enter .user-bubble { animation: msg-send 520ms var(--ease-out) backwards; animation-delay: inherit; }
+/* `inherit` matters: thread.js puts the catch-up delay (-elapsed ms) on the row.
+   Without it a bubble rebuilt mid-reveal (thread created, engine echo) started
+   its clip from zero again, or was cut off when the row was replaced. */
 /* The placeholder bubble is shown before the engine has accepted it. */
 .user-msg.sending .user-bubble { opacity: 0.72; transition: opacity 240ms ease; }
 /* Welcome entrance: staggered and gentle.
@@ -2322,7 +2492,9 @@ a.md-path { color: var(--link); cursor: pointer; }
    sequence reads as a single gesture instead of four elements twitching. */
 .welcome.enter .suggestions { animation: fade-in 240ms ease-out 160ms both; }
 .welcome.enter .suggestion {
-  animation: welcome-rise 400ms cubic-bezier(0.25, 0.46, 0.45, 0.94) both;
+  /* backwards, not both: once the entrance is over the card must be free to
+     transition out when the user starts typing. */
+  animation: welcome-rise 400ms cubic-bezier(0.25, 0.46, 0.45, 0.94) backwards;
 }
 .welcome.enter .suggestion:nth-child(1) { animation-delay: 180ms; }
 .welcome.enter .suggestion:nth-child(2) { animation-delay: 220ms; }
@@ -2336,6 +2508,14 @@ a.md-path { color: var(--link); cursor: pointer; }
   .welcome.enter .project-picker,
   .welcome.enter .suggestions,
   .welcome.enter .suggestion { animation: none; }
+  .welcome-head,
+  .welcome-head::before,
+  .welcome-head .welcome-logo,
+  .welcome-head h1,
+  .welcome-head .project-picker,
+  .suggestions-deck,
+  .suggestion,
+  .suggestions-peek { transition-duration: .01ms !important; transition-delay: 0ms !important; }
 }
 .work-body.expanding, .activity-body.expanding { animation: expand var(--dur) var(--ease-out); }
 .thread-row.enter { animation: fade-up var(--dur-slow) var(--ease-out) backwards; }
@@ -3282,6 +3462,7 @@ textarea.edit-input { width: 100%; min-height: 64px; font-size: 14px; resize: no
 }
 .memory-suggest-head { font-size: 12px; font-weight: 600; color: var(--text-2); margin-bottom: 4px; }
 .memory-suggest-body { font-size: 13px; color: var(--text); margin-bottom: 8px; line-height: 1.5; }
+.memory-suggest-note { font-size: 12px; color: var(--muted); margin: -2px 0 8px; line-height: 1.45; }
 .memory-suggest-actions { display: flex; gap: 6px; }
 .memory-suggest.settled { opacity: .72; }
 .memory-suggest.settled .memory-suggest-head { color: var(--text-3); }
@@ -3805,7 +3986,7 @@ body.file-window .fp-bar { padding: 0 16px; -webkit-app-region: no-drag; }
 .file-preview.embedded .fp-scroll { padding: 12px 12px 48px; overscroll-behavior: contain; }
 .file-preview.embedded .fp-image { max-height: none; }
 .file-preview.embedded .fp-frame { height: 70vh; }
-.file-preview.embedded .fp-annotations { position: fixed; }
+.file-preview.embedded .fp-annot-bubble { max-width: 100%; }
 .file-preview.embedded .fp-marquee { box-shadow: none; }
 .file-preview.embedded .fp-tip { position: absolute; bottom: 16px; width: min(300px, calc(100% - 32px)); box-sizing: border-box; }
 .file-preview.embedded .fp-tip-art { display: none; }
@@ -4035,10 +4216,19 @@ body.file-window .fp-bar { padding: 0 16px; -webkit-app-region: no-drag; }
    can be moved and resized, and carries its note bubble beside it. */
 .fp-annotations { position: absolute; inset: 0; z-index: 7; pointer-events: none; }
 .fp-annot-box {
+  touch-action: none; box-sizing: border-box;
   position: absolute; left: 0; top: 0; border: 1.5px dashed #5b7fa6; border-radius: 5px;
   background: rgba(91, 127, 166, .09); pointer-events: auto; cursor: move;
 }
 .fp-annot-box.active { border-style: solid; background: rgba(91, 127, 166, .13); }
+.file-preview.dragging-annotation .fp-annot-bubble { visibility: hidden !important; }
+.fp-annot-bubble.folded { width: auto; padding: 2px 6px; }
+.fp-annot-bubble.folded .fp-annot-bubble-head { margin: 0; }
+.fp-annot-bubble.folded :is(.fp-annot-note, .fp-annot-loc, .fp-annot-state) { display: none; }
+.fp-annot-box.folded { pointer-events: none; background: transparent; }
+.fp-annot-box.folded > *, .fp-annot-box.folded::before { pointer-events: auto; }
+.fp-annot-box.folded::before { content: ''; position: absolute; top: -3px; left: 5px; right: 5px; height: 7px; }
+.fp-annot-fold { margin-left: auto; color: var(--text-2); background: transparent; border: 0; cursor: pointer; }
 .fp-handle {
   position: absolute; width: 8px; height: 8px; border-radius: 2px;
   background: var(--bg-elev); border: 1.5px solid #5b7fa6;

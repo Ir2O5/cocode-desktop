@@ -24,7 +24,7 @@ const OAUTH_ARG = { feishu: '-u' };
 /** Every server that should be running: enabled user connectors first, then built-ins. */
 function activeServers(settings, extra = []) {
   const user = Array.isArray(settings && settings.mcpServers) ? settings.mcpServers : [];
-  return [...user, ...extra].filter((s) => s && s.name && s.enabled !== false);
+  return [...user, ...extra].filter((s) => s && s.name && s.enabled !== false && s.allToolsOff !== true);
 }
 
 /** HTTP headers for a remote connector: the access token, then any extra headers (which win). */
@@ -40,16 +40,15 @@ function httpHeaders(server) {
  * appended here so it never has to live in the settings file as an argument.
  */
 /**
- * The SQLite server runs on the private Node, which cannot read inside the app's
- * asar archive. Keep a copy in the data folder, rewritten when the app's changes.
+ * Built-in stdio servers run on private Node outside the app's asar archive.
  */
-function sqliteScript() {
+function builtinScript(file) {
   const fs = require('fs');
   const path = require('path');
   const { CONFIG_DIR } = require('../paths.cjs');
-  const dest = path.join(process.env.CODEX_AGENT_HOME || CONFIG_DIR, 'tools', 'cocode-mcp', 'sqlite-mcp.cjs');
+  const dest = path.join(process.env.CODEX_AGENT_HOME || CONFIG_DIR, 'tools', 'cocode-mcp', file);
   try {
-    const src = fs.readFileSync(path.join(__dirname, 'sqlite-mcp.cjs'));
+    const src = fs.readFileSync(path.join(__dirname, file));
     let same = false;
     try {
       same = fs.readFileSync(dest).equals(src);
@@ -60,7 +59,7 @@ function sqliteScript() {
       fs.renameSync(`${dest}.tmp`, dest);
     }
   } catch (err) {
-    console.error('[sqlite-mcp] copy failed:', err.message);
+    console.error('[builtin-mcp] copy failed:', err.message);
   }
   return dest;
 }
@@ -75,7 +74,11 @@ function launchSpec(server, { zh = false } = {}) {
   if (server.builtin === 'sqlite') {
     // node:sqlite needs Node 22.13+: the private runtime, not Electron's Node 20
     // and not whatever Node the user happens to have.
-    return { command: nodeRuntime.privateNode() || 'node', args: [sqliteScript(), ...(server.args || []).slice(0, 1)], env: {}, startupTimeoutSec: 30 };
+    return { command: nodeRuntime.privateNode() || 'node', args: [builtinScript('sqlite-mcp.cjs'), ...(server.args || []).slice(0, 1)], env: {}, startupTimeoutSec: 30 };
+  }
+  if (server.builtin === 'youtube') {
+    return { command: nodeRuntime.privateNode() || 'node', args: [builtinScript('youtube-mcp.cjs')],
+      env: { COCODE_YOUTUBE_API_KEY: server.bearerToken || '' }, startupTimeoutSec: 30 };
   }
   const spec = nodeRuntime.adapt({ ...server, env: server.env || {} }, { zh });
   const args = [...spec.args];
@@ -106,10 +109,10 @@ function toCodexToml(server, { zh = false } = {}) {
   if (server.toolTimeoutSec) lines.push(`tool_timeout_sec = ${Math.min(3600, Math.max(1, Math.round(Number(server.toolTimeoutSec))))}`);
   if (server.supportsParallelToolCalls) lines.push('supports_parallel_tool_calls = true');
   if (server.approvalMode) lines.push(`default_tools_approval_mode = ${tomlString(server.approvalMode)}`);
-  // An empty list means "every tool" in the settings UI, but codex reads
-  // `enabled_tools = []` as an allow-list that allows nothing: the server starts,
-  // reports zero tools, and the connector looks connected yet useless.
-  if (Array.isArray(server.enabledTools) && server.enabledTools.length) {
+  // Keep the old empty setting as "all"; an explicit opt-out takes precedence.
+  if (server.allToolsOff === true) {
+    lines.push('enabled_tools = []');
+  } else if (Array.isArray(server.enabledTools) && server.enabledTools.length) {
     lines.push(`enabled_tools = [${server.enabledTools.map(tomlString).join(', ')}]`);
   }
   lines.push('');

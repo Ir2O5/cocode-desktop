@@ -2,7 +2,7 @@
   "name": "codex-agent-desktop",
   "productName": "CoCode",
   "private": true,
-  "version": "2.3.0",
+  "version": "2.3.1",
   "description": "CoCode desktop agent, built on the open-source Codex engine",
   "main": "src/main.cjs",
   "type": "commonjs",
@@ -11,7 +11,7 @@
     "editor:prepare": "node scripts/release/prepare-editor.cjs",
     "voice:prepare": "node scripts/release/prepare-voice.cjs",
     "test": "node test/run.cjs",
-    "test:smoke": "node --test test/account-sessions.test.cjs test/agent-message-shape.test.cjs test/feedback.test.cjs test/file-paths.test.cjs test/loop-guard.test.cjs test/markdown-math.test.cjs test/model-sections.test.cjs test/voice-segments.test.cjs",
+    "test:smoke": "node --test test/account-sessions.test.cjs test/agent-message-shape.test.cjs test/feedback.test.cjs test/file-paths.test.cjs test/loop-guard.test.cjs test/markdown-math.test.cjs test/model-sections.test.cjs test/voice-input-helpers.test.cjs test/voice-segments.test.cjs",
     "pack:mac-arm64": "electron-builder --mac --arm64 --dir",
     "dist:mac-arm64": "electron-builder --mac --arm64",
     "dist:mac-x64": "electron-builder --mac --x64",
@@ -23,12 +23,14 @@
     "claude:report": "node src/main/claude-engine/compat/report.cjs",
     "privacy:check": "node scripts/release/privacy.cjs",
     "lint": "oxlint src test scripts",
-    "check:sources": "node scripts/check-sources.cjs --syntax-only",
+    "check:sources": "node scripts/check-sources.cjs",
     "check:all": "node scripts/check-sources.cjs && oxlint src test scripts"
   },
   "codexAgent": {
     "accountServerUrl": "https://cocode.one",
-    "mobileRelayOrigins": ["https://xn--9iqr62bpna403f.xyz"]
+    "mobileRelayOrigins": [
+      "https://xn--9iqr62bpna403f.xyz"
+    ]
   },
   "build": {
     "appId": "com.cocode.desktop",
@@ -95,6 +97,7 @@
         "to": "office-runtime",
         "filter": [
           "**/*",
+          "!node_modules/https/**",
           "!package-lock.json",
           "!prune.cjs",
           "!**/.env*",
@@ -114,6 +117,7 @@
         "to": "office-runtime/node_modules",
         "filter": [
           "**/*",
+          "!https/**",
           "!**/.bin/**",
           "!**/.env*",
           "!**/*.bak*",
@@ -168,6 +172,8 @@
         "to": "tools",
         "filter": [
           "**/*",
+          "!bin/pycdc",
+          "!bin/pycdas",
           "!**/.DS_Store",
           "!**/.env*",
           "!**/*.bak*",

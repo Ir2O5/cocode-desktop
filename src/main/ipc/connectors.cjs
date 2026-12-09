@@ -220,7 +220,9 @@ function registerConnectorIpc({ handle, engine, send, nativeTools }) {
     });
     const list = loadSettings().mcpServers || [];
     const prev = list.find((s) => s.name === wecom.SERVER_NAME);
-    const entry = { ...wecom.connectorEntry(t('企业微信')), ...(prev ? { enabledTools: prev.enabledTools, approvalMode: prev.approvalMode } : {}) };
+    const entry = { ...wecom.connectorEntry(t('企业微信')), ...(prev ? {
+      enabledTools: prev.enabledTools, allToolsOff: prev.allToolsOff, approvalMode: prev.approvalMode
+    } : {}) };
     updateSettings({ mcpServers: prev ? list.map((s) => (s.name === entry.name ? entry : s)) : [...list, entry] });
     await reloadMcp();
     return publicSettings();

@@ -119,5 +119,14 @@ test('thinking display defaults to compact and persists the detailed preference'
   assert.strictEqual(settings.updateSettings({ thinkingDisplayMode: 'invalid' }).thinkingDisplayMode, 'compact');
 });
 
+test('auto conversation titles default on and can be switched off', () => {
+  const settings = require(path.join(ROOT, 'src/main/settings.cjs'));
+  assert.ok(allowList().has('autoTitle'));
+  assert.strictEqual(settings.publicSettings().autoTitle, true);
+  assert.strictEqual(settings.updateSettings({ autoTitle: false }).autoTitle, false);
+  assert.strictEqual(settings.publicSettings().autoTitle, false);
+  assert.strictEqual(settings.updateSettings({ autoTitle: 'false' }).autoTitle, true, 'only an explicit false turns it off');
+});
+
 process.stdout.write(`\n${passed} passed, ${failures.length} failed\n\n`);
 if (failures.length) process.exit(1);

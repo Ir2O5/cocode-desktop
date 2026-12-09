@@ -56,8 +56,13 @@ test('the tray exists from startup, not only when scheduled tasks are on', () =>
 });
 
 test('macOS uses a native template menu bar icon, and OS resume checks due tasks', () => {
-  assert.match(MAIN, /process\.platform === 'darwin'\) return macTrayIcon\(unread\)/);
-  assert.match(MAIN, /image\.setTemplateImage\(true\)/);
+  assert.match(MAIN, /process\.platform === 'darwin'\) return macTrayIcon\(nativeImage, unread\)/);
+  const { macTrayIcon } = require('../src/main/tray-icon.cjs');
+  for (const unread of [false, true]) {
+    const image = { setTemplateImage(value) { this.isTemplate = value; } };
+    assert.strictEqual(macTrayIcon({ createFromBitmap: () => image }, unread), image);
+    assert.strictEqual(image.isTemplate, true);
+  }
   assert.doesNotMatch(MAIN, /function ensureTray\(\) \{\s*if \(process\.platform === 'darwin'\) return/);
   assert.match(MAIN, /powerMonitor\.on\('resume', \(\) => automations\.tick\(\)\)/);
 });

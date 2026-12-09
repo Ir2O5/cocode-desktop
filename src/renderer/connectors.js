@@ -17,8 +17,13 @@
    * silently adding a server that cannot start is worse than asking first.
    */
   const CATEGORIES = [
+    ['mail', tr('邮箱')],
     ['office', tr('协作与消息')],
+    ['social', tr('社交与社区')],
     ['docs', tr('文档与知识库')],
+    ['media', tr('流媒体与音视频')],
+    ['design', tr('设计与创意')],
+    ['animation', tr('动画与绘图')],
     ['dev', tr('开发与自动化')]
   ];
   const ZONES = [
@@ -180,7 +185,7 @@
       category: 'docs',
       icon: 'book',
       name: 'notion',
-      title: 'Notion',
+      title: tr('Notion（旧版 Token）'),
       desc: tr('读写页面、查询数据库、整理知识库'),
       bullets: [tr('页面'), tr('数据库'), tr('搜索')],
       transport: 'stdio',
@@ -315,6 +320,7 @@
       }
     }
   ];
+  const catalog = [...TEMPLATES, ...window.ConnectorPresets(tr)];
 
   const STATUS = {
     connected: ['ok', tr('已连接')],
@@ -375,19 +381,19 @@
     }
 
     const added = new Set(servers.map((x) => x.name));
-    const available = TEMPLATES.filter((tp) => !added.has(tp.name) && connectorZone(tp) === selectedZone);
-    if (available.length) {
-      const hint = selectedZone === 'international' ? tr('搜索连接器，例如 Slack、Notion')
-        : selectedZone === 'general' ? tr('搜索连接器，例如浏览器、数据库')
-          : tr('搜索连接器，例如「飞书」「表格」「截图」');
+    const unconfigured = catalog.filter((tp) => !added.has(tp.name));
+    const available = unconfigured.filter((tp) => connectorZone(tp) === selectedZone);
+    if (unconfigured.length) {
+      const hint = tr('搜索所有分区，例如「邮箱」「Notion」「Blender」');
       const search = h('input.text-input.mcp-search', { type: 'text', placeholder: hint, spellcheck: 'false', autocomplete: 'off' });
       const groups = h('div');
       const paint = (term) => {
         groups.innerHTML = '';
         const q = term.trim().toLowerCase();
-        const hit = (tp) => !q || [tp.title, tp.desc, ...(tp.bullets || [])].join(' ').toLowerCase().includes(q);
+        const pool = q ? unconfigured : available;
+        const hit = (tp, label) => !q || [tp.name, tp.title, tp.desc, label, ...(tp.bullets || [])].join(' ').toLowerCase().includes(q);
         for (const [key, label] of CATEGORIES) {
-          const items = available.filter((tp) => tp.category === key && hit(tp));
+          const items = pool.filter((tp) => tp.category === key && hit(tp, label));
           if (!items.length) continue;
           const box = h('div.skill-group');
           box.appendChild(h('div.skill-group-title', null, h('span', { text: label })));
@@ -507,7 +513,7 @@
     const body = h('span.tpl-body', null,
       h('span.tpl-head', null,
         h('span.setting-label', { text: tp.title }),
-        needsConfig ? h('span.badge', { text: tr('需要配置') }) : null),
+      (tp.badge || needsConfig) ? h('span.badge', { text: tp.badge || tr('需要配置') }) : null),
       h('span.setting-desc', { text: tp.desc }),
       tp.bullets && tp.bullets.length
         ? h('span.tpl-bullets', null, tp.bullets.map((b) => h('i', { text: b })))
@@ -521,7 +527,15 @@
 
   async function addTemplate(tp, servers, rerender) {
     if (tp.oneClick === 'wecom') return connectWecom(rerender);
-    const server = { name: tp.name, title: tp.title, zone: connectorZone(tp), transport: tp.transport, command: tp.command || '', args: [...(tp.args || [])], env: { ...(tp.env || {}) }, headers: { ...(tp.headers || {}) }, url: tp.url || '', bearerToken: '', enabled: true, ...(tp.builtin ? { builtin: tp.builtin } : {}), ...(tp.approvalMode ? { approvalMode: tp.approvalMode } : {}) };
+    const server = {
+      name: tp.name, title: tp.title, zone: connectorZone(tp), transport: tp.transport,
+      command: tp.command || '', args: [...(tp.args || [])], env: { ...(tp.env || {}) },
+      headers: { ...(tp.headers || {}) }, url: tp.url || '', bearerToken: '', enabled: true,
+      ...(tp.builtin ? { builtin: tp.builtin } : {}),
+      ...(tp.approvalMode ? { approvalMode: tp.approvalMode } : {}),
+      ...(tp.startupTimeoutSec ? { startupTimeoutSec: tp.startupTimeoutSec } : {}),
+      ...(tp.toolTimeoutSec ? { toolTimeoutSec: tp.toolTimeoutSec } : {})
+    };
     if (tp.needsToken || tp.needsSetup) {
       // Credentials first: a server added without them only shows "连接失败".
       // The steps stay on the editor page; a toast is gone before anyone has read it.
@@ -532,7 +546,8 @@
     if (needsNode(server)) toast(tr("正在添加「{0}」，第一次会先准备运行环境，可能要一两分钟…", [tp.title]), { timeout: 6000 });
     try {
       await persist([...servers, server]);
-      toast(tp.intro || tr("已添加「{0}」，首次使用时会自动下载", [tp.title]), { timeout: tp.intro ? 10000 : undefined });
+      toast(tp.intro || (needsNode(server) ? tr("已添加「{0}」，首次使用时会自动下载", [tp.title]) : tr('已添加「{0}」', [tp.title])),
+        { timeout: tp.intro ? 10000 : undefined });
     } catch (err) {
       toast(err.message, { kind: 'error' });
     }
@@ -603,7 +618,7 @@
   }
 
   function edit(server, rerender, guide, isNew = false) {
-    const tp = guide || (TEMPLATES.find((x) => x.name === server.name) || {}).guide || null;
+    const tp = guide || (catalog.find((x) => x.name === server.name) || {}).guide || null;
     editing = { ...JSON.parse(JSON.stringify(server)), originalName: isNew ? null : server.name || null, guide: tp };
     rerender();
   }
@@ -737,7 +752,8 @@
       if (refresh) rerender();
     }
 
-    function toolEnabled(name, tools) {
+    function toolEnabled(name) {
+      if (sv.allToolsOff) return false;
       if (!Array.isArray(sv.enabledTools) || !sv.enabledTools.length) return true;
       return sv.enabledTools.includes(name);
     }
@@ -770,12 +786,31 @@
           }
         }));
       panel.appendChild(approval);
+      panel.appendChild(h('div.setting-desc', { text: tr('写操作确认和自选工具列表适用于 Codex 通道；跨通道限制请使用服务端只读权限。') }));
 
+      const allOn = h('button.btn.small', { type: 'button', text: tr('全部开启') });
+      const allOff = h('button.btn.small', { type: 'button', text: tr('全部关闭') });
+      panel.appendChild(h('div.connector-tools-filter', null, allOn, allOff,
+        sv.allToolsOff ? h('span.setting-desc', { text: tr('工具已全部关闭') }) : null));
+      for (const [button, off] of [[allOn, false], [allOff, true]]) {
+        button.addEventListener('click', async () => {
+          allOn.disabled = allOff.disabled = true;
+          try {
+            await patch({ enabledTools: [], allToolsOff: off }, { refresh: false });
+            paintTools();
+            if (!off) refreshActiveRows();
+            toast(tr('工具设置已更新，新会话中生效'));
+          } catch (err) {
+            toast(err.message, { kind: 'error' });
+          } finally {
+            allOn.disabled = allOff.disabled = false;
+          }
+        });
+      }
       if (tools.length) {
         const search = h('input.text-input.connector-tool-search', { type: 'text', placeholder: tr('搜索工具…'), spellcheck: 'false' });
         const onlyWrite = h('input', { type: 'checkbox' });
-        const allOn = h('button.btn.small', { type: 'button', text: tr('全部开启') });
-        panel.appendChild(h('div.connector-tools-filter', null, search, allOn,
+        panel.appendChild(h('div.connector-tools-filter', null, search,
           h('label.connector-tool-filter', null, onlyWrite, h('span', { text: tr('只看写操作') }))));
         const list = h('div.connector-tools-list');
         panel.appendChild(list);
@@ -794,15 +829,14 @@
           if (!showAll && visible.length > 30) visible = visible.slice(0, 30);
           for (const tool of visible) {
             const write = isWriteTool(tool);
-            const box = h('input', { type: 'checkbox', checked: toolEnabled(tool.name, tools) });
+            const box = h('input', { type: 'checkbox', checked: toolEnabled(tool.name) });
             box.addEventListener('change', async () => {
-              const all = tools.map((t) => t.name);
-              const keep = new Set(all.filter((n) => (n !== tool.name ? toolEnabled(n, tools) : box.checked)));
-              const next = all.filter((n) => keep.has(n));
+            const keep = new Set(sv.allToolsOff ? [] : sv.enabledTools?.length ? sv.enabledTools : tools.map((t) => t.name));
+            if (box.checked) keep.add(tool.name);
+            else keep.delete(tool.name);
               try {
-                // Everything on → store nothing, so new tools appear by default.
-                // No page re-render here: it would collapse the panel on every click.
-                await patch({ enabledTools: next.length === all.length ? [] : next }, { refresh: false });
+              await patch({ enabledTools: [...keep], allToolsOff: !keep.size }, { refresh: false });
+              if (!keep.size) paintTools();
               } catch (err) {
                 box.checked = !box.checked;
                 toast(err.message, { kind: 'error' });
@@ -822,15 +856,6 @@
             }));
           }
         };
-        allOn.addEventListener('click', async () => {
-          try {
-            await patch({ enabledTools: [] }, { refresh: false });
-            paintList();
-            toast(tr('已全部开启，新会话中生效'));
-          } catch (err) {
-            toast(err.message, { kind: 'error' });
-          }
-        });
         search.addEventListener('input', () => { showAll = false; paintList(); });
         onlyWrite.addEventListener('change', () => { showAll = false; paintList(); });
         paintList();
@@ -1153,6 +1178,11 @@
         detail.appendChild(field(tr('数据库文件'), h('div.inline-field', null, dbFile, pick), tr('CoCode 内置，无需安装其他软件。查询用只读方式打开；修改数据时默认先问你。')));
         return;
       }
+      if (sv.builtin === 'youtube') {
+        token = h('input.text-input', { type: 'password', autocomplete: 'off', value: sv.bearerToken });
+        detail.appendChild(field(tr('YouTube Data API 密钥'), token, tr('请使用限制为 YouTube Data API v3 的 API 密钥。无需登录 YouTube。')));
+        return;
+      }
       if (sv.transport !== 'stdio') {
         url = h('input.text-input', { type: 'text', value: sv.url, placeholder: tr('https://… 或直接粘贴平台给的 JSON 配置') });
         token = h('input.text-input', { type: 'password', value: sv.bearerToken, placeholder: tr('没有可以留空') });
@@ -1216,6 +1246,7 @@
           enabled: sv.enabled !== false,
           command: '', args: [], env: {}, headers: {}, url: '', bearerToken: '',
           enabledTools: sv.enabledTools || [],
+          allToolsOff: sv.allToolsOff === true,
           approvalMode: sv.approvalMode || '',
           ...(startupText ? { startupTimeoutSec: Math.round(startupSec) } : {}),
           ...(toolText ? { toolTimeoutSec: Math.round(toolSec) } : {}),
@@ -1231,6 +1262,11 @@
           next.transport = 'stdio';
           next.command = 'cocode-sqlite';
           next.args = [file];
+        } else if (sv.builtin === 'youtube') {
+          next.transport = 'stdio';
+          next.command = 'cocode-youtube';
+          next.bearerToken = token.value.trim();
+          if (!next.bearerToken) return fail(tr('请填写 YouTube Data API 密钥'));
         } else if (next.transport !== 'stdio') {
           next.url = url.value.trim();
           next.bearerToken = token.value.trim();
@@ -1245,6 +1281,8 @@
             Object.assign(next.headers, pasted.headers);
           }
           if (!/^https?:\/\//i.test(next.url)) return fail(tr('请填写以 http:// 或 https:// 开头的地址'));
+          const preset = catalog.find((tp) => tp.name === next.name && tp.url === next.url);
+          if (preset?.requiresBearer && !next.bearerToken) return fail(tr('这个连接器需要访问令牌，请按上方说明填写。'));
           const empty = Object.entries(next.headers).find(([, v]) => !v);
           if (empty) return fail(tr('请求头 {0} 还没有填值', [empty[0]]));
         } else {

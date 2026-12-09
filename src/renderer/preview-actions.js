@@ -84,6 +84,10 @@
   function toolbar({ file, api, edit, detached, inBrowser }) {
     const { h, icon } = window.UI;
     const tr = window.I18N.t;
+    // `file` may be a getter: a preview can resolve a bare link to the path the
+    // agent actually wrote, and the toolbar must reveal that file, not the
+    // original guess.
+    const current = () => (typeof file === 'function' ? file() : file);
     const button = (name, glyph, action, extra = {}) => h('button.mini-btn.preview-action', {
       type: 'button', title: tr(name), 'aria-label': tr(name), html: icon(glyph),
       onclick: action && report(action), ...extra

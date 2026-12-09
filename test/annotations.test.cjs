@@ -85,7 +85,7 @@ test('boxes can be moved and resized, and the bubble follows', () => {
 });
 
 test('web boxes are draggable, resizable, scroll with their element and stay editable', () => {
-  assert.ok(WEB.includes("ta.placeholder = '在这里添加批注'"));
+  assert.ok(WEB.includes("placeholder: tr('在这里添加批注')") && WEB.includes('ta.placeholder = labels.placeholder'));
   assert.ok(WEB.includes('function startDrag('));
   assert.ok(WEB.includes("startDrag(a, 'resize', e, pos)"));
   assert.ok(WEB.includes('a.anchor = el'));

@@ -1,3 +1,5 @@
+本仓库按桌面版发布源码快照；完整开发历史保留在私有仓库中。
+
 <div align="center">
   <img src="build/icon.png" width="108" height="108" alt="CoCode Desktop" />
   <h1>CoCode Desktop</h1>

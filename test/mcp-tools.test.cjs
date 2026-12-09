@@ -47,6 +47,15 @@ test('a real selection is still written', () => {
   assert.ok(/enabled_tools = \["echo"\]/.test(toml), toml);
 });
 
+test('explicit all-off cannot be confused with the legacy all-on setting', () => {
+  const [off] = normalizeMcpServers([userServer({ allToolsOff: true, enabledTools: ['echo'] })]);
+  const settings = { mcpServers: [off] };
+  assert.equal(off.allToolsOff, true);
+  assert.match(servers.toCodexToml(off), /\nenabled_tools = \[\]\n/);
+  assert.deepEqual(servers.acpList(settings), []);
+  assert.deepEqual(servers.sdkMap(settings), {});
+});
+
 test('remote connectors carry their bearer token as a header', () => {
   const toml = servers.toCodexToml(userServer({ transport: 'http', url: 'https://x/mcp', bearerToken: 'tok' }));
   assert.ok(/url = "https:\/\/x\/mcp"/.test(toml));

@@ -20,6 +20,8 @@ const { SkillRouter } = require('./main/skill-router.cjs');
 const skillCatalog = require('./main/skill-catalog.cjs');
 const { RenderQueue, QUEUE_DIR } = require('./main/render-queue.cjs');
 const outputs = require('./main/outputs.cjs');
+const looseFiles = require('./main/loose-files.cjs');
+const { observeTurns } = require('./main/turn-log.cjs');
 const { createTextPreview } = require('./main/text-preview.cjs');
 const { createFileApps } = require('./main/file-apps.cjs');
 const previewAnnotations = require('./main/preview-annotations.cjs');
@@ -51,6 +53,8 @@ const { CoBotWake } = require('./main/cobot-wake.cjs');
 const { NativeTools } = require('./main/native-tools.cjs');
 const { Capabilities } = require('./main/capabilities.cjs');
 const { Notifications } = require('./main/notifications.cjs');
+const { macTrayIcon } = require('./main/tray-icon.cjs');
+const { trayMenuTemplate } = require('./main/tray-menu.cjs');
 const { AccountNoticeInbox, isServerNotice } = require('./main/account/notice-inbox.cjs');
 const { RetryGuard } = require('./main/retry-guard.cjs');
 const { StallGuard } = require('./main/stall-guard.cjs');
@@ -72,6 +76,7 @@ const { registerPluginIpc, stagePlugins, compatOf } = require('./main/plugins.cj
 const pluginCompat = require('./main/plugin-compat.cjs');
 const { PluginBridge } = require('./main/plugin-bridge.cjs');
 const { PluginLlm } = require('./main/plugin-llm.cjs');
+const { ThreadTitleService } = require('./main/thread-title.cjs');
 const { PluginSessions } = require('./main/plugin-sessions.cjs');
 const { PluginGateway } = require('./main/plugin-gateway.cjs');
 const { PluginCredentials } = require('./main/plugin-credentials.cjs');
@@ -133,6 +138,7 @@ let engine = null;
 let auth = null;
 let turnCosts = null;
 let pluginLlm = null;
+let threadTitles = null;
 let routeRpc = null;
 let mobileBridge = null;
 let mobileRelay = null;
@@ -162,6 +168,9 @@ let stallGuard = null;
 let exploreGuard = null;
 let tray = null;
 let trayHintShown = false;
+// Last menu snapshot: conversations come from the engines, bots and the bell
+// from local stores. Kept between clicks so opening the menu feels immediate.
+let traySnapshot = { threads: [], bots: [], notifications: [], at: 0 };
 let appIconCache;
 let appIconImage;
 let quitting = false;
@@ -702,26 +711,9 @@ function appIcon() {
   return appIconImage;
 }
 
-function macTrayIcon(unread) {
-  const size = 36;
-  const bitmap = Buffer.alloc(size * size * 4);
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const ring = Math.abs(Math.hypot(x - 17.5, y - 17.5) - 12.5) - 2;
-      const notch = x > 22 && Math.abs(y - 17.5) < 4;
-      const dot = unread ? Math.hypot(x - 28, y - 7) - 4 : Infinity;
-      const alpha = Math.max(0, Math.min(1, 0.5 - Math.min(notch ? Infinity : ring, dot)));
-      bitmap[(y * size + x) * 4 + 3] = Math.round(alpha * 255);
-    }
-  }
-  const image = nativeImage.createFromBitmap(bitmap, { width: size, height: size, scaleFactor: 2 });
-  image.setTemplateImage(true);
-  return image;
-}
-
 /** A small blue mark used when no packaged icon is available (Windows/Linux tray). */
 function trayIcon(unread = false) {
-  if (process.platform === 'darwin') return macTrayIcon(unread);
+  if (process.platform === 'darwin') return macTrayIcon(nativeImage, unread);
   let image;
   const icon = appIcon();
   if (icon) {
@@ -793,13 +785,162 @@ function updateTray() {
   }
 }
 
+/** Threads with a live turn in any engine, including the one still starting. */
+function trayActiveIds() {
+  const ids = new Set();
+  for (const source of [engine && engine.activeTurns, claude && claude.state, gemini && gemini.state, startingTurns]) {
+    try {
+      for (const id of source.keys()) ids.add(id);
+    } catch (_) {}
+  }
+  return ids;
+}
+
+function trayNotifications() {
+  try { return notifications ? notifications.list() : []; } catch (_) { return []; }
+}
+
+function trayBots() {
+  try { return automations ? automations.bots.list() : []; } catch (_) { return []; }
+}
+
+function traySnapshotLocal() {
+  return { threads: traySnapshot.threads, bots: trayBots(), notifications: trayNotifications(), at: traySnapshot.at };
+}
+
+function withTimeout(promise, ms) {
+  let timer;
+  return Promise.race([
+    promise.finally(() => clearTimeout(timer)),
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('tray snapshot timeout')), ms); })
+  ]);
+}
+
+let trayRefreshPromise = null;
+/** Conversations for the menu. The engines answer from memory, so this is cheap once they are up. */
+function refreshTraySnapshot() {
+  if (trayRefreshPromise) return trayRefreshPromise;
+  trayRefreshPromise = (async () => {
+    let threads = traySnapshot.threads;
+    const status = engine && engine.state && engine.state.status;
+    if (routeRpc && ['ready', 'starting'].includes(status)) {
+      try {
+        const res = await routeRpc('thread/list', { limit: 60, sortKey: 'recency_at', modelProviders: [] });
+        if (Array.isArray(res && res.data)) threads = res.data;
+      } catch (_) {}
+      // A live turn can be older than the newest sixty rows. Read those threads
+      // directly so "active" never depends on the list's cutoff.
+      const known = new Set(threads.map((thread) => thread && thread.id));
+      for (const id of [...trayActiveIds()].slice(0, 4)) {
+        if (known.has(id) || (automations && automations.ownsBotThread(id))) continue;
+        try {
+          const res = await routeRpc('thread/read', { threadId: id, includeTurns: false });
+          if (res && res.thread) {
+            threads = [res.thread, ...threads];
+            known.add(id);
+          }
+        } catch (_) {}
+      }
+    }
+    return { threads, bots: trayBots(), notifications: trayNotifications(), at: Date.now() };
+  })().finally(() => { trayRefreshPromise = null; });
+  return trayRefreshPromise;
+}
+
+function sendWindowCommand(command) {
+  showWindow();
+  const contents = mainWindow && mainWindow.webContents;
+  if (!contents || contents.isDestroyed()) return;
+  const deliver = () => send('menu:command', command);
+  if (contents.isLoading()) contents.once('did-finish-load', () => setTimeout(deliver, 300));
+  else deliver();
+}
+
+function openTrayTarget(target) {
+  showWindow();
+  openThreadInWindow(target);
+}
+
+function openTrayNotification(entry) {
+  if (!entry) return;
+  try {
+    if (isServerNotice(entry.id)) {
+      if (accountNoticeInbox) Promise.resolve(accountNoticeInbox.markRead([entry.id])).catch(() => {});
+    } else if (notifications) {
+      notifications.markRead([entry.id]);
+    }
+  } catch (_) {}
+  if (entry.threadId) openTrayTarget(entry.threadId);
+  else sendWindowCommand('notifications');
+}
+
+function trayMarkAllRead() {
+  try { if (notifications) notifications.markAllRead(); } catch (_) {}
+  try { if (accountNoticeInbox) Promise.resolve(accountNoticeInbox.through('read_all')).catch(() => {}); } catch (_) {}
+  updateTray();
+}
+
+/** The status menu: recent and running conversations, the bell, and the CoBots. */
+function buildTrayMenu(data) {
+  return Menu.buildFromTemplate(trayMenuTemplate(data, {
+    t,
+    activeIds: trayActiveIds(),
+    ownsBotThread: (id) => Boolean(automations && automations.ownsBotThread(id)),
+    openThread: openTrayTarget,
+    openBot: (bot) => {
+      // The approval view focuses one card by approval id, not by bot id.
+      const approval = Array.isArray(bot.pendingApprovals) ? bot.pendingApprovals[0] : null;
+      openTrayTarget(approval ? `cobot-approval:${approval.id}` : `cobot:${bot.id}`);
+    },
+    openNotification: openTrayNotification,
+    markAllRead: trayMarkAllRead,
+    openNotificationCenter: () => sendWindowCommand('notifications'),
+    openSettings: () => sendWindowCommand('settings'),
+    openWindow: showWindow,
+    quit: () => app.quit()
+  }));
+}
+
+let trayMenuSeq = 0;
+/** Rebuild on every click: a fixed context menu could only ever say "open" and "quit". */
+async function showTrayMenu() {
+  if (!tray || quitting) return;
+  const seq = ++trayMenuSeq;
+  const neverLoaded = !traySnapshot.at;
+  const stale = neverLoaded || Date.now() - traySnapshot.at > 30000;
+  let data = traySnapshotLocal();
+  let refreshed = false;
+  if (stale) {
+    try {
+      data = await withTimeout(refreshTraySnapshot(), neverLoaded ? 1600 : 800);
+      refreshed = true;
+    } catch (_) {
+      // The engines may still be starting; keep the cached list rather than
+      // holding the click hostage.
+    }
+  }
+  if (seq !== trayMenuSeq || !tray) return;
+  traySnapshot = data;
+  try {
+    tray.popUpContextMenu(buildTrayMenu(data));
+  } catch (err) {
+    console.error('[tray]', err.message);
+  }
+  if (stale && !refreshed) refreshTraySnapshot().then((next) => { traySnapshot = next; }).catch(() => {});
+}
+
 /** Create the tray icon when the app starts, not only when a scheduled task exists. */
 function ensureTray() {
   const unread = notifications ? notifications.unread() : 0;
   if (!tray) {
     tray = new Tray(trayIcon(unread > 0));
-    tray.on('click', showWindow);
-    tray.on('double-click', showWindow);
+    if (process.platform === 'darwin') {
+      tray.on('click', showTrayMenu);
+      tray.on('right-click', showTrayMenu);
+    } else {
+      tray.on('click', showWindow);
+      tray.on('double-click', showWindow);
+    }
   } else {
     try { tray.setImage(trayIcon(unread > 0)); } catch (_) {}
   }
@@ -815,14 +956,20 @@ function labelTray() {
   tray.setToolTip(unread
     ? t('CoCode · {0} 条未读', [unread])
     : scheduled ? t('CoCode · 定时任务运行中') : t('CoCode · 后台运行中'));
+  if (process.platform === 'darwin') {
+    // The menu is created on click, after the current conversations are read.
+    try { tray.setContextMenu(null); } catch (_) {}
+    return;
+  }
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: t('打开 CoCode'), click: showWindow },
-    ...(process.platform === 'darwin' ? [] : [{ type: 'separator' }, {
+    { type: 'separator' },
+    {
       label: t('关闭窗口后继续在后台运行'),
       type: 'checkbox',
       checked: loadSettings().closeToTray !== false,
       click: (item) => { updateSettings({ closeToTray: item.checked }); labelTray(); }
-    }]),
+    },
     { type: 'separator' },
     { label: t('退出'), click: () => app.quit() }
   ]));
@@ -1212,7 +1359,7 @@ function registerIpc() {
   });
 
   handle('settings:update', (patch) => {    // Provider/auth fields are owned by the auth:* handlers.
-    const allowed = ['theme', 'powerSaving', 'profile', 'contextWindow', 'autoCompactPercent', 'multiAgent', 'subagentModel', 'subagentEffort', 'subagentConcurrency', 'subagentLimitEnabled', 'subagentAutoApprove', 'allowNetwork', 'allowPrivateRequests', 'fullDiskAccessRequested', 'claudeNative', 'claudeCacheTtl', 'promptMounts', 'followUpMode', 'thinkingDisplayMode', 'sendKey', 'shortcuts', 'threadSort', 'linkOpenMode', 'fileOpenMode', 'pipHidden', 'pipCorner', 'model', 'reasoningEffort', 'permissionMode', 'developerInstructions', 'lastProjectId', 'hooks', 'language', 'notifications', 'closeToTray', 'preventDisplaySleepDuringRequests', 'keepRemoteAwakeOnAC', 'retry', 'skillsTipSeen', 'skillsDir', 'autoUpdate', 'lastSeenUpdate', 'pluginCode', 'pluginTheme', 'pet'];
+    const allowed = ['theme', 'powerSaving', 'profile', 'contextWindow', 'autoCompactPercent', 'multiAgent', 'subagentModel', 'subagentEffort', 'subagentConcurrency', 'subagentLimitEnabled', 'subagentAutoApprove', 'allowNetwork', 'allowPrivateRequests', 'fullDiskAccessRequested', 'claudeNative', 'claudeCacheTtl', 'promptMounts', 'followUpMode', 'thinkingDisplayMode', 'autoTitle', 'sendKey', 'shortcuts', 'threadSort', 'linkOpenMode', 'fileOpenMode', 'pipHidden', 'pipCorner', 'model', 'reasoningEffort', 'permissionMode', 'developerInstructions', 'lastProjectId', 'hooks', 'language', 'notifications', 'closeToTray', 'preventDisplaySleepDuringRequests', 'keepRemoteAwakeOnAC', 'retry', 'skillsTipSeen', 'skillsDir', 'autoUpdate', 'lastSeenUpdate', 'pluginCode', 'pluginTheme', 'pet'];
     const clean = {};
     for (const k of allowed) if (k in patch) clean[k] = patch[k];
     const before = loadSettings();
@@ -1362,6 +1509,10 @@ function registerIpc() {
   handle('models:list', () => auth.listModels());
   // Sidebar search: messages inside conversations, not only titles.
   handle('threads:search', threadSearch.search);
+  handle('threads:suggest-title', (input) => {
+    if (!threadTitles) throw new Error(t('标题服务还没有准备好'));
+    return threadTitles.suggest(input);
+  }, { mainFrameOnly: true });
   handle('agent-message:list', (threadId) => typeof threadId === 'string' ? agentMessages.list(threadId) : []);
   handle('mobile:bridge-status', () => (mobileBridge ? mobileBridge.status() : { enabled: false, running: false, paired: false }));
   handle('mobile:bridge-enable', () => mobileBridge.enable());
@@ -1793,11 +1944,11 @@ function registerIpc() {
   // "written" from "already there" and "could not write", so the card never
   // claims a failed write was remembered.
   const cardHome = (projectId) => !projectId ? CODEX_HOME : path.dirname(libraryFile(CODEX_HOME, memoryScope(projectId)));
-  handle('memory:add', (text, projectId, threadId) => {
+  handle('memory:add', (text, projectId, threadId, replaces) => {
     const home = cardHome(projectId);
     const note = String(text || '');
     if (!note.trim()) return 'empty';
-    if (appendMemory(home, note, { threadId })) {
+    if (appendMemory(home, note, { threadId, replaces: typeof replaces === 'string' ? replaces : '' })) {
       markSuggestion(home, note, 'accepted');
       return 'written';
     }
@@ -1830,35 +1981,6 @@ function registerIpc() {
 
   // Outputs are only ever read from registered workspace folders.
   const projectRoots = () => projects.listProjects().flatMap((p) => [p.path, ...(p.folders || [])]);
-  // Directories that never contain the file a link was pointing at, and are big
-  // enough that walking them would make a click feel like a hang.
-  const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'out', 'build', '.next', '.cache', 'Library', 'Pods']);
-  function findByBasename(dir, base, depth, hits) {
-    if (hits.length > 1 || depth > 6) return hits;
-    let entries;
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return hits; }
-    for (const entry of entries) {
-      if (hits.length > 1) break;
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        if (SKIP_DIRS.has(entry.name) || entry.name.startsWith('.')) continue;
-        findByBasename(full, base, depth + 1, hits);
-      } else if (entry.name === base) {
-        hits.push(full);
-      }
-    }
-    return hits;
-  }
-  /** Resolve a bare file name to its one real location in the workspace. */
-  function resolveLooseFile(target) {
-    const base = path.basename(target);
-    if (!base) return '';
-    for (const root of projectRoots()) {
-      const hits = findByBasename(root, base, 0, []);
-      if (hits.length === 1) return hits[0];
-    }
-    return '';
-  }
 // Previews may read from the OS temp dir too: agents routinely render images
 // and reports there, and refusing them made "已查看图片" rows dead.
 // The home folder is a legitimate source too: agents link files such as
@@ -1902,7 +2024,23 @@ const previewRoots = () => [...projectRoots(), app.getPath('home'), require('os'
   });
   handle('outputs:load', (threadId) => outputs.load(threadId));
   handle('outputs:save', (threadId, list) => outputs.save(threadId, Array.isArray(list) ? list : []));
-  handle('outputs:preview', (file) => outputs.preview(file, previewRoots(), resourceDir(app, 'office-runtime')));
+  handle('outputs:preview', (file) => {
+    const home = app.getPath('home');
+    let target = filePaths.toPlatformPath(typeof file === 'string' ? file : '', '', home);
+    const roots = [...projectRoots(), home];
+    // Only recover a path that is supposed to be local. A missing `/root/...`
+    // link from a remote server must not silently open a same-named local file.
+    if (target && path.isAbsolute(target) && !fs.existsSync(target) && outputs.isInside(target, roots)) {
+      const hits = looseFiles.findAll(target, roots);
+      if (hits.length === 1) {
+        recordEvent('files', 'preview-recovered', { path: target, matches: 1 });
+        target = hits[0];
+      } else {
+        recordEvent('files', 'preview-missing', { path: target, matches: hits.length });
+      }
+    }
+    return outputs.preview(target, previewRoots(), resourceDir(app, 'office-runtime'));
+  });
   handle('outputs:browser-preview', browserPreview);
 
   // Bytes for the renderer's pdf.js viewer. The same roots as `outputs:preview`
@@ -2074,11 +2212,29 @@ const previewRoots = () => [...projectRoots(), app.getPath('home'), require('os'
   });
   handle('shell:show-in-folder', (p) => {
     if (typeof p !== 'string') return;
-    const target = filePaths.expandHome(p, app.getPath('home'));
+    const home = app.getPath('home');
+    const expanded = filePaths.expandHome(p, home);
+    const target = path.normalize(filePaths.toPlatformPath(expanded, '', home));
     if (!path.isAbsolute(target)) return;
-    // showItemInFolder silently does nothing for a missing file.
-    if (!fs.existsSync(target)) throw new Error(t('本地未找到该文件'));
-    shell.showItemInFolder(target);
+    // showItemInFolder silently does nothing for a missing file. Recover the
+    // same way `shell:open-path` does: a transcript often names a bare file or
+    // a path the shell wrote differently (`/c/Users/...`, a subfolder), and the
+    // file itself is right there. Reveal only an unambiguous match.
+    if (fs.existsSync(target)) {
+      shell.showItemInFolder(target);
+      return;
+    }
+    const roots = [...projectRoots(), home];
+    const hits = outputs.isInside(target, roots) ? looseFiles.findAll(target, roots) : [];
+    if (hits.length !== 1) {
+      // The next feedback from this path carries the redacted path and how
+      // many same-named files were found, which separates a wrong path from a
+      // file that was never written.
+      recordEvent('files', 'reveal-missing', { path: target, matches: hits.length });
+      throw new Error(t('本地未找到该文件'));
+    }
+    recordEvent('files', 'reveal-recovered', { path: target, matches: 1 });
+    shell.showItemInFolder(hits[0]);
   });
   // Paths can come from agent output; never launch programs or scripts with them,
   // only reveal those in the file manager.
@@ -2087,7 +2243,9 @@ const previewRoots = () => [...projectRoots(), app.getPath('home'), require('os'
     if (typeof p !== 'string') return '';
     // `~` is how the transcript writes home-folder paths; expanding it here
     // keeps the system-open path working when the renderer could not do it.
-    p = filePaths.expandHome(p, app.getPath('home'));
+    const home = app.getPath('home');
+    p = filePaths.expandHome(p, home);
+    p = filePaths.toPlatformPath(p, '', home);
     if (!path.isAbsolute(p)) return '';
     let target = path.normalize(p);
     if (!fs.existsSync(target)) {
@@ -2095,7 +2253,7 @@ const previewRoots = () => [...projectRoots(), app.getPath('home'), require('os'
       // wrong whenever the file actually lives deeper in the project — the user
       // then sees "已被移动或删除" for a file that is right there. Look for a
       // unique file with that name inside the workspace; refuse when ambiguous.
-      const alt = resolveLooseFile(target);
+      const alt = looseFiles.findOne(target);
       if (!alt) throw new Error(t('文件不存在'));
       target = alt;
     }
@@ -2115,6 +2273,8 @@ function wireEngine() {
     if (method === 'turn/started' || method === 'turn/completed' || method === 'thread/deleted') requestPower.sync();
   };
   for (const provider of [engine, claude, gemini]) provider.on('notification', syncRequestPower);
+  // Process-level turn trail for the engines that do not write their own.
+  for (const [engineName, provider] of [['codex', engine], ['gemini', gemini]]) observeTurns(engineName, provider);
   engine.on('state', requestPower.sync);
   automations.on('changed', requestPower.sync);
   backgroundShells.on('changed', requestPower.sync);
@@ -2160,6 +2320,14 @@ function wireEngine() {
       return;
     }
     if (RENDERER_SERVER_REQUESTS.has(method) && mainWindow) {
+      if (method === 'mcpServer/elicitation/request' && params?._meta?.codex_approval_kind === 'mcp_tool_call') {
+        const connector = loadSettings().mcpServers.find((server) => server.name === params.serverName);
+        if (connector?.allToolsOff || connector?.enabled === false) {
+          engine.respond(id, { action: 'decline', content: null, _meta: null });
+          return;
+        }
+        params = { ...params, cocodeRequireApproval: ['writes', 'approve'].includes(connector?.approvalMode) };
+      }
       if (subagentApprovals?.handle('codex', id, method, params, (next) => publishServerRequest('codex', id, method, next))) return;
       publishServerRequest('codex', id, method, params);
     } else {
@@ -2337,20 +2505,24 @@ app.whenReady().then(async () => {
   engine = new Engine({ app, accountManager, gatewayProxy, apiProxy, nativeTools, extraServers: pluginToolServers,
     isUpdating: (method) => updater?.blocksRpc(method) });
   auth = new AuthService({ engine, accountManager, gatewayProxy });
+  // The same model endpoint for two small client-side callers: DSH plugins
+  // (metered per plugin) and one-shot conversation titles.
+  const modelEndpoint = async () => {
+    const s = loadSettings();
+    if (s.authMode === 'account') {
+      await gatewayProxy.start();
+      return { baseUrl: gatewayProxy.baseUrl, apiKey: gatewayProxy.localKey };
+    }
+    if (s.authMode === 'apiKey' && s.api.baseUrl) return { baseUrl: s.api.baseUrl, apiKey: getApiKey() || '' };
+    throw new Error('请先登录 CoCode');
+  };
   // DSH plugin back-ends calling the model: the agent's own endpoint, metered per plugin.
   pluginLlm = new PluginLlm({
     settings: loadSettings,
     listModels: () => auth.listModels(),
-    endpoint: async () => {
-      const s = loadSettings();
-      if (s.authMode === 'account') {
-        await gatewayProxy.start();
-        return { baseUrl: gatewayProxy.baseUrl, apiKey: gatewayProxy.localKey };
-      }
-      if (s.authMode === 'apiKey' && s.api.baseUrl) return { baseUrl: s.api.baseUrl, apiKey: getApiKey() || '' };
-      throw new Error('请先登录 CoCode');
-    }
+    endpoint: modelEndpoint
   });
+  threadTitles = new ThreadTitleService({ settings: loadSettings, endpoint: modelEndpoint });
   skills = new SkillsService({ engine, bundledDir: resourceDir(app, 'skills'), officeRuntimeDir: resourceDir(app, 'office-runtime') });
   skillRouter = new SkillRouter({
     bundledDir: resourceDir(app, 'skills'),
@@ -2597,6 +2769,12 @@ app.whenReady().then(async () => {
   agentMessages.start();
   pluginInstaller.start();
   pluginHost.sync();
+  // Screen control installs its driver when the switch is turned on. An app
+  // update must also move an already-enabled install to the bundled version;
+  // otherwise the old driver keeps running until the switch is cycled.
+  if (loadSettings().screenControl && loadSettings().screenControl.enabled) {
+    await screenControl.install(nativeTools).catch((err) => console.error('[screen-control] update:', err.message));
+  }
   engine.start();
   // Connectors added earlier (or by an older build) may be waiting for a runtime.
   ensureConnectorRuntime().then((prep) => {
@@ -2618,6 +2796,10 @@ app.whenReady().then(async () => {
   requestPower.sync();
   // The status surface must exist before the first close click.
   ensureTray();
+  // Warm the menu's conversation list so the first click opens instantly.
+  setTimeout(() => {
+    refreshTraySnapshot().then((next) => { traySnapshot = next; }).catch(() => {});
+  }, 2000);
 
   // Development-only automation hook (never active in packaged builds).
   if (!app.isPackaged && process.env.CODEX_AGENT_DEV_HOOK) {

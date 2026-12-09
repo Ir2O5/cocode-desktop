@@ -14,8 +14,8 @@
 (function () {
   const features = (window.Features = window.Features || {});
 
-  function page() {
-    const VERSION = 2;
+  function page(labels, placeBubble) {
+    const VERSION = 3;
     if (window.__cocodeAnnot && window.__cocodeAnnot.version >= VERSION) return true;
 
     const MAX = 8;
@@ -26,7 +26,7 @@
     let version = 1;
     let waiter = null;
     let bumpTimer = 0;
-    let ticker = 0;
+    let captureDepth = 0;
     let marquee = null;
     let select = null;
     const epoch = 'e_' + Date.now() + '_' + Math.random().toString(36).slice(2);
@@ -79,6 +79,14 @@
       .toast.show { opacity: 1; }
       .wrap.capturing .box, .wrap.capturing .bubble, .wrap.capturing .marquee {
         visibility: hidden !important; }
+      .wrap.dragging .bubble { visibility: hidden !important; }
+      .bubble.folded { width: auto; padding: 2px 6px; }
+      .bubble.folded .head { margin: 0; }
+      .bubble.folded .note, .bubble.folded .foot { display: none; }
+      .box.folded { pointer-events: none; background: transparent; }
+      .box.folded > *, .box.folded::before { pointer-events: auto; }
+      .box.folded::before { content: ''; position: absolute; top: -3px; left: 5px; right: 5px; height: 7px; }
+      .fold { margin-left: auto; border: 0; background: transparent; color: inherit; cursor: pointer; }
       @media (prefers-color-scheme: dark) {
         .wrap { color: #f5f5f7; }
         .bubble { background: #2c2c2e; border-color: #48484a; }
@@ -190,13 +198,9 @@
       if (a.box.style.height !== height) a.box.style.height = height;
       const bw = a._bw || 260;
       const bh = a._bh || 148;
-      const m = 10;
-      let left = r.x + r.width + m;
-      if (left + bw > window.innerWidth - m) left = r.x - bw - m;
-      if (left < m) left = Math.max(m, Math.min(window.innerWidth - bw - m, r.x));
-      let top = r.y;
-      if (top + bh > window.innerHeight - m) top = window.innerHeight - bh - m;
-      top = Math.max(m, top);
+      const { left, top } = placeBubble(r, bw, bh, {
+        left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight
+      });
       a.bubble.style.transform = `translate3d(${left}px, ${top}px, 0)`;
       const visible = r.x + r.width > 0 && r.x < window.innerWidth && r.y + r.height > 0 && r.y < window.innerHeight;
       a.bubble.style.visibility = visible ? 'visible' : 'hidden';
@@ -233,12 +237,12 @@
     }
 
     function rename() {
-      anns.forEach((a, i) => { a.idx.textContent = '批注 ' + (i + 1); });
+      anns.forEach((a, i) => { a.idx.textContent = labels.index.replace('{0}', String(i + 1)); });
     }
 
     function foot(a) {
       if (!a.foot) return;
-      a.foot.textContent = '会随下一条消息一起发出';
+      a.foot.textContent = labels.foot;
     }
 
     function remove(a) {
@@ -257,9 +261,11 @@
       const start = { x: ev.clientX, y: ev.clientY };
       const base = { ...a.rect };
       a.dragging = true;
+      wrap.classList.add('dragging');
       a.box.classList.add('active');
       try { ev.target.setPointerCapture && ev.target.setPointerCapture(ev.pointerId); } catch (_) {}
       const move = (e) => {
+        if (e.pointerId !== ev.pointerId) return;
         const dx = e.clientX - start.x;
         const dy = e.clientY - start.y;
         let r;
@@ -276,20 +282,28 @@
           r = { x: left, y: top, width: right - left, height: bottom - top };
         }
         a.rect = clamp(r);
-        layout();
+        paint(a);
       };
-      const up = () => {
+      const up = (e) => {
+        if (e.pointerId !== undefined && e.pointerId !== ev.pointerId) return;
         window.removeEventListener('pointermove', move, true);
         window.removeEventListener('pointerup', up, true);
+        window.removeEventListener('pointercancel', up, true);
+        window.removeEventListener('blur', up);
+        if (e.type !== 'pointerup') a.rect = base;
+        wrap.classList.remove('dragging');
         a.dragging = false;
         a.box.classList.remove('active');
         reanchor(a);
+        paint(a);
         a.rev = (a.rev || 1) + 1;
         layout();
         notify(true);
       };
       window.addEventListener('pointermove', move, true);
       window.addEventListener('pointerup', up, true);
+      window.addEventListener('pointercancel', up, true);
+      window.addEventListener('blur', up);
     }
 
     function clamp(r) {
@@ -308,7 +322,7 @@
       const del = document.createElement('button');
       del.type = 'button';
       del.className = 'x';
-      del.title = '删除批注';
+      del.title = labels.remove;
       del.textContent = '×';
       del.addEventListener('pointerdown', (e) => e.stopPropagation());
       del.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); remove(a); });
@@ -337,14 +351,31 @@
       const x = document.createElement('button');
       x.type = 'button';
       x.className = 'x';
-      x.title = '删除批注';
+      x.title = labels.remove;
       x.textContent = '×';
       x.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); remove(a); });
-      head.append(idx, x);
+      const fold = document.createElement('button');
+      fold.type = 'button';
+      fold.className = 'fold';
+      const setFold = (collapsed) => {
+        bubble.classList.toggle('folded', collapsed);
+        box.classList.toggle('folded', collapsed);
+        fold.textContent = collapsed ? '+' : '−';
+        fold.title = collapsed ? labels.expand : labels.collapse;
+        fold.setAttribute('aria-label', fold.title);
+        fold.setAttribute('aria-expanded', String(!collapsed));
+      };
+      setFold(false);
+      fold.addEventListener('click', () => {
+        setFold(!bubble.classList.contains('folded'));
+        measure(a);
+        paint(a);
+      });
+      head.append(idx, fold, x);
       const ta = document.createElement('textarea');
       ta.className = 'note';
       ta.rows = 2;
-      ta.placeholder = '在这里添加批注';
+      ta.placeholder = labels.placeholder;
       ta.spellcheck = false;
       ta.addEventListener('input', () => { a.note = ta.value; foot(a); notify(false); });
       ta.addEventListener('keydown', (e) => {
@@ -375,7 +406,7 @@
       if (!opts.restore && anns.length >= MAX) {
         const t = document.createElement('div');
         t.className = 'toast show';
-        t.textContent = '最多同时放 8 条批注，先删掉一条再框选';
+        t.textContent = labels.limit;
         wrap.appendChild(t);
         setTimeout(() => { t.classList.remove('show'); setTimeout(() => t.remove(), 200); }, 1800);
         return null;
@@ -489,7 +520,8 @@
       snapshot: () => ({ version, epoch, list: snapshot() }),
       previewRect: (id) => { const a = find(id); return a ? { ...a.rect } : null; },
       captureMode(enabled) {
-        wrap.classList.toggle('capturing', Boolean(enabled));
+        captureDepth = Math.max(0, captureDepth + (enabled ? 1 : -1));
+        wrap.classList.toggle('capturing', captureDepth > 0);
         return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       },
       remove: (id) => { const a = find(id); if (a) remove(a); },
@@ -510,6 +542,7 @@
         select = null;
         hideMarquee();
         for (const a of anns.slice()) {
+          if (a._ro) a._ro.disconnect();
           a.box.remove(); a.bubble.remove();
         }
         anns.length = 0;
@@ -526,7 +559,13 @@
     // The page function is idempotent, so two activations of the same tab may
     // both call it; a shared promise would make the second tab wait for the
     // first and never inject at all.
-    return view.executeJavaScript(`(${page.toString()})()`, true)
+    const tr = window.I18N?.t || ((key) => key);
+    const labels = {
+      index: tr('批注 {0}'), remove: tr('删除批注'), foot: tr('会随下一条消息一起发出'),
+      placeholder: tr('在这里添加批注'), limit: tr('最多同时放 8 条批注，先删掉一条再框选'),
+      collapse: tr('收起批注'), expand: tr('展开批注')
+    };
+    return view.executeJavaScript(`(${page.toString()})(${JSON.stringify(labels)}, ${window.PreviewAnnotation.placeBubble.toString()})`, true)
       .then((ok) => Boolean(ok))
       .catch(() => false);
   }

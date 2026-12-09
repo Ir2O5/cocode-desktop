@@ -166,9 +166,21 @@
     const voice = ui.section(tr('语音输入'), tr('录音只在此设备转写，不会上传，也不会自动发送。'));
     const voiceSwitch = switchFor(window.Features.voiceInputEnabled(), window.Features.setVoiceInputEnabled);
     voiceSwitch.querySelector('input').setAttribute('aria-label', tr('语音输入'));
-    voice.append(h('div.list', null, h('div.skill-row', null,
-      h('div.skill-text', null, h('div.setting-label', { text: tr('语音输入') })),
-      h('div.skill-actions', null, voiceSwitch))));
+    const voiceLang = h('select.text-input.compact-select', { 'aria-label': tr('语音识别语言') },
+      h('option', { value: 'auto', text: tr('跟随系统') }),
+      h('option', { value: 'zh', text: tr('中文') }),
+      h('option', { value: 'en', text: 'English' }));
+    voiceLang.value = window.Features.voiceLanguageSetting?.() || 'auto';
+    voiceLang.addEventListener('change', () => window.Features.setVoiceLanguageSetting?.(voiceLang.value));
+    voice.append(h('div.list', null,
+      h('div.skill-row', null,
+        h('div.skill-text', null, h('div.setting-label', { text: tr('语音输入') })),
+        h('div.skill-actions', null, voiceSwitch)),
+      h('div.skill-row', null,
+        h('div.skill-text', null,
+          h('div.setting-label', { text: tr('识别语言') }),
+          h('div.setting-desc', { text: tr('默认跟随系统语言。用中文说话时不要选 English。') })),
+        h('div.skill-actions', null, voiceLang))));
     root.append(voice);
 
     // CoBot rules live on the CoBot page itself; this only points there.

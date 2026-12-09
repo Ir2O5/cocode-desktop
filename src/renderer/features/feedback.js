@@ -61,7 +61,12 @@
   async function openFeedback(input = {}) {
     if (open) return;
     // A toast knows only its text; the conversation on screen is the best guess.
-    const ctx = { ...input, threadId: input.threadId || (S && S.activeThreadId) || '' };
+    const ctx = {
+      ...input,
+      threadId: input.threadId || (S && S.activeThreadId) || '',
+      // Payload fields the preload had to drop to make an IPC call cloneable.
+      ipcDrops: window.agent && typeof window.agent.ipcDrops === 'function' ? window.agent.ipcDrops() : []
+    };
     open = true;
     try {
       let collected;

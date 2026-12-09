@@ -40,7 +40,13 @@ function redact(text) {
   let out = String(text == null ? '' : text);
   for (const [re, rep] of SECRET_PATTERNS) out = out.replace(re, rep);
   const home = os.homedir();
-  if (home && home.length > 1) out = out.split(home).join('~');
+  if (home && home.length > 1) {
+    out = out.split(home).join('~');
+    // Windows paths also travel with forward slashes (a `C:/Users` prefix);
+    // either form must lose the account name before the report leaves the machine.
+    const slashHome = home.replace(/\\/g, '/');
+    if (slashHome !== home) out = out.split(slashHome).join('~');
+  }
   return out;
 }
 
@@ -115,10 +121,15 @@ function eventLine(line, now, threadId) {
     engine: ['spawn', 'exit', 'initialize-failed'],
     turn: ['start', 'finish', 'idle-timeout', 'persistence-failed'],
     approval: ['child-poll-failed', 'denied-by-turn-end'],
+    files: ['reveal-missing', 'reveal-recovered', 'preview-missing', 'preview-recovered'],
   };
   if (!Object.hasOwn(events, row.scope) || !events[row.scope].includes(row.event)) return '';
   if (row.thread && row.thread !== threadId) return '';
-  const out = { ...pickNumbers(row, ['durationMs', 'silentMs', 'openItems', 'pendingApprovals', 'sessions']) };
+  const out = { ...pickNumbers(row, ['durationMs', 'silentMs', 'openItems', 'pendingApprovals', 'sessions', 'matches']) };
+  // A file action that failed is only diagnosable with the path it asked for;
+  // redact() turns the home folder into `~` before this reaches the server.
+  if (row.scope === 'files' && typeof row.path === 'string') out.path = redact(row.path);
+  if (typeof row.engine === 'string' && /^(codex|gemini|claude)$/.test(row.engine)) out.engine = row.engine;
   if (['failed', 'completed', 'interrupted'].includes(row.status)) out.status = row.status;
   const reason = row.scope === 'engine' && row.event === 'initialize-failed' && row.reason === 'startup-failure'
     ? row.reason : errorKind(row.error || row.reason);
@@ -204,6 +215,11 @@ async function collect(ctx = {}, env = {}) {
   const logs = await recentLogs(now, String(ctx.threadId || '').slice(0, 80));
   const acp = safeAcpDiagnostic(ctx.acp);
   if (acp) logs.engine = [logs.engine, `${new Date(now).toISOString()} ACP session/prompt ${JSON.stringify(acp)}`].filter(Boolean).join('\n');
+  // IPC payload fields the preload dropped to keep a call cloneable. The channel
+  // name is the only way to find the offending call after the fact.
+  const drops = Array.isArray(ctx.ipcDrops)
+    ? ctx.ipcDrops.slice(0, 8).map((line) => redact(String(line)).slice(0, 240)) : [];
+  const details = [ctx.details, drops.length ? `IPC: ${drops.join(' | ')}` : ''].filter(Boolean).join('\n');
   const context = {
     time: new Date(now).toISOString(),
     localTime: new Date(now).toLocaleString('zh-CN', { hour12: false }),
@@ -214,7 +230,7 @@ async function collect(ctx = {}, env = {}) {
     model: redact(ctx.model || ''),
     threadId: String(ctx.threadId || '').slice(0, 80),
     turnId: String(ctx.turnId || '').slice(0, 80),
-    details: clip(redact(ctx.details || ''), MAX_TEXT),
+    details: clip(redact(details), MAX_TEXT),
     logs
   };
   // Keep the whole thing under what the server stores; logs give way first.

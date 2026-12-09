@@ -8,7 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { gunzipSync } = require('node:zlib');
 
-async function run({ binary, home, parent, child, childOverride = child, native = false }) {
+async function run({ binary, home, parent, child, childOverride = child, native = false, nativeParent = false }) {
   const { ensureAppDirs, CODEX_HOME } = require('../src/main/paths.cjs');
   const { writeCatalog } = require('../src/main/model-catalog.cjs');
   const { GatewayProxy } = require('../src/main/account/gateway-proxy.cjs');
@@ -26,6 +26,7 @@ async function run({ binary, home, parent, child, childOverride = child, native 
   const childTasks = [];
   const task = (i) => `任务 ${i}: return OK.\n请保留换行。`;
   let advertisedName;
+  let portable = false;
   const upstream = http.createServer(async (req, res) => {
     if (req.method !== 'POST' || req.url !== '/v1/responses') {
       res.writeHead(404).end();
@@ -57,10 +58,14 @@ async function run({ binary, home, parent, child, childOverride = child, native 
     send('response.created', { response: { ...response, status: 'in_progress' } });
     if (body.model === parent && !parentStarted) {
       parentStarted = true;
-      advertisedName = body.tools?.find((tool) => tool.name === 'collaboration__spawn_agent')?.name;
+      const mail = nativeParent ? body.tools.find((t) => t.name === 'collaboration')?.tools : body.tools;
+      const prefix = nativeParent ? '' : 'collaboration__';
+      const field = (name) => mail?.find((t) => t.name === prefix + name)?.parameters?.properties?.message;
+      portable = ['spawn_agent', 'followup_task', 'send_message'].every((name) => field(name)?.type === 'string' && !field(name).encrypted);
+      advertisedName = mail?.find((tool) => tool.name === prefix + 'spawn_agent')?.name;
       for (let i = 0; i < fanout; i++) {
-        const args = JSON.stringify({ task_name: `wire_child_${i}`, message: task(i), model: childOverride, fork_turns: 'none' });
-        const call = { type: 'function_call', id: `fc_spawn_${i}`, name: 'collaboration__spawn_agent', call_id: `call_spawn_test_${i}`, arguments: args };
+        const args = JSON.stringify({ task_name: `wire_child_${i}`, message: field('spawn_agent')?.encrypted ? 'gAAAAA' + 'A'.repeat(160) : task(i), model: childOverride, fork_turns: 'none' });
+        const call = { type: 'function_call', id: `fc_spawn_${i}`, name: advertisedName, ...(nativeParent && { namespace: 'collaboration' }), call_id: `call_spawn_test_${i}`, arguments: args };
         send('response.output_item.added', { output_index: i, item: { ...call, arguments: '' } });
         send('response.function_call_arguments.delta', { output_index: i, item_id: call.id, delta: args });
         send('response.function_call_arguments.done', { output_index: i, item_id: call.id, arguments: args });
@@ -137,7 +142,8 @@ async function run({ binary, home, parent, child, childOverride = child, native 
       completed
     ]);
     assert.equal(turn.status, 'completed', turn.error?.message);
-    assert.equal(advertisedName, 'collaboration__spawn_agent');
+    assert.equal(advertisedName, nativeParent ? 'spawn_agent' : 'collaboration__spawn_agent');
+    assert.ok(portable, 'initial, queued and follow-up briefs must be portable on the sender wire');
     assert.match(JSON.stringify(toolResults), /wire_child/);
     assert.doesNotMatch(JSON.stringify(toolResults), /unknown model/i);
     while (requests.filter((m) => m === child).length < expectedChildren) {
@@ -182,6 +188,7 @@ async function main() {
     await run({ binary, home, parent: deepseek, child: 'GPT-6.2-Sol', childOverride: 'GPT6.2sol', native: true });
     if (!process.env.COCODE_TEST_SPAWN_FANOUT) {
       await run({ binary, home, parent: 'kimi-k2.7-code', child: deepseek });
+      await run({ binary, home, parent: 'GPT-6.2-Sol', child: deepseek, nativeParent: true });
     }
   } finally {
     fs.rmSync(home, { recursive: true, force: true });

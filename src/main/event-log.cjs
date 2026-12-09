@@ -11,10 +11,16 @@ const path = require('path');
  * strings are cut short and anything credential-shaped is masked.
  *
  * Files: <config>/logs/events-YYYY-MM-DD.jsonl
+ *
+ * Write budget: only lifecycle events (engine spawn/exit, turn start/finish,
+ * approvals) are recorded here — never tokens or message text. A normal turn
+ * appends two lines of ~150 bytes, so even a thousand turns a day stay well
+ * below the 4 MB day cap, and the 7-day retention bounds the whole trail to a
+ * few MB. That is far too little write volume to matter for SSD endurance.
  */
 
-const RETENTION_DAYS = 30;
-const MAX_FILE_BYTES = 20 * 1024 * 1024;
+const RETENTION_DAYS = 7;
+const MAX_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_STRING = 200;
 const FILE_RE = /^events-(\d{4})-(\d{2})-(\d{2})\.jsonl$/;
 const SECRET_RE = /(sk-[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._~+/=-]{8,}|(?:token|password|passwd|secret|api[_-]?key)\s*[=:]\s*\S+)/gi;

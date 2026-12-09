@@ -153,6 +153,7 @@
     cornerUpLeft: '<path d="m9 5-5 5 5 5M4 10h10a5 5 0 0 1 5 5v4"/>',
     panelRight: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/>',
     panelLeft: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/>',
+    more: '<path d="M5 12h.01M12 12h.01M19 12h.01"/>',
     check: '<path d="M5 12.5 10 17 19 7"/>',
     terminal: '<path d="m4 17 6-6-6-6"/><path d="M12 19h8"/>',
     file: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>',

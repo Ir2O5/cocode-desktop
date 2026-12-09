@@ -43,6 +43,15 @@
     root.innerHTML = '';
     const wrap = h('div.onboarding drag');
     const card = h('div.onboarding-card.intro no-drag');
+    // Settings is unreachable before signing in, so the first screen carries its
+    // own language switch for people who cannot read the Chinese UI.
+    card.appendChild(h('button.onboarding-lang', {
+      type: 'button',
+      text: window.I18N.lang === 'en' ? '中文' : 'EN',
+      title: window.I18N.lang === 'en' ? '切换到中文' : 'Switch to English',
+      onclick: () => window.I18N.setLang(window.I18N.lang === 'en' ? 'zh' : 'en')
+        .catch((err) => toast(tr('切换语言失败：{0}', [err.message]), { kind: 'error' }))
+    }));
     card.appendChild(h('div.welcome-logo', { html: icon('logo') }));
     card.appendChild(h('h1', { text: tr('欢迎使用 CoCode') }));
     card.appendChild(h('p.onboarding-sub', { text: tr('登录后，智能体就能在你选择的文件夹里帮你处理文档、表格、演示文稿和代码。') }));

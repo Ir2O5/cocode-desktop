@@ -153,3 +153,40 @@ test('offline synonyms retrieve paraphrases and translations without a second qu
   }
   assert.deepEqual(rankRows(rows, ['lunar eclipse'], (s) => s), []);
 });
+
+test('a correction supersedes the old note, hides it from models, and stays recoverable', () => {
+  const h = fresh();
+  mem.appendMemory(h, '回答用中文', { date: '2026-12-01', threadId: 'old-thread' });
+  const old = mem.listNotes(h, 'global').notes[0];
+  assert.equal(old.status, 'active');
+  assert.match(old.id, /^[a-f0-9]{10}$/);
+
+  mem.appendMemory(h, '回答用英文', { date: '2026-12-08', threadId: 'new-thread', replaces: old.id });
+  const notes = mem.listNotes(h, 'global').notes;
+  assert.deepEqual(notes.map((n) => n.status), ['superseded', 'active']);
+  assert.equal(notes[0].threadId, 'old-thread');
+  assert.equal(notes[1].id && notes[1].status, 'active');
+
+  const injected = mem.withMemory(input('回答'), h).input.at(-1).text;
+  assert.ok(injected.includes('回答用英文'));
+  assert.ok(!injected.includes('回答用中文'));
+
+  // An unknown id is ignored instead of failing the write.
+  mem.appendMemory(h, '周报用表格', { date: '2026-12-08', replaces: 'ffffffffff' });
+  assert.equal(mem.listNotes(h, 'global').notes.at(-1).status, 'active');
+
+  // Editing the archived row restores it to active.
+  const restored = mem.changeNote(h, 'global', { revision: mem.listNotes(h, 'global').revision, id: old.id, text: '回答用中文' });
+  const revived = restored.notes.find((n) => n.text === '回答用中文');
+  assert.equal(revived.status, 'active');
+  assert.equal(revived.threadId, 'old-thread');
+  assert.ok(mem.withMemory(input('回答'), h).input.at(-1).text.includes('回答用中文'));
+});
+
+test('legacy notes without markers still load as active records', () => {
+  const h = fresh();
+  fs.writeFileSync(path.join(h, 'MEMORY.md'), '- [2026-10-01] 旧笔记没有任何标记\n\n一段更早的裸文本\n');
+  const notes = mem.listNotes(h, 'global').notes;
+  assert.deepEqual(notes.map((n) => n.status), ['active', 'active']);
+  assert.equal(notes[1].date, '');
+});

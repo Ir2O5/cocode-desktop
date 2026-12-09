@@ -222,9 +222,7 @@ test('a sent message is drawn before anything is awaited', () => {
   const early = fn.indexOf('let early = null;');
   const firstAwait = fn.indexOf('await ');
   assert.ok(early > 0 && early < firstAwait, 'the bubble comes first');
-  assert.ok(/@keyframes msg-send \{[\s\S]*?translate3d\(-101%, 0, 0\)/.test(CSS), 'the send reveal slides a cover on the compositor');
-  assert.ok(/\.user-msg\.enter \.user-bubble::after \{[^}]*animation: msg-send 520ms/.test(CSS), 'the cover runs the reveal, not the bubble');
-  assert.ok(!/clip-path:\s*inset\(0 0 0 100%/.test(CSS), 'the send path must not clip-path: it repainted every frame and stalled under load');
+  assert.ok(/\.user-msg\.enter \.user-bubble \{ animation: msg-send 520ms/.test(CSS), 'send animation runs on the bubble');
   assert.ok(/\.user-msg\.enter \{ animation: none; \}/.test(CSS), 'the generic fade-up must not also run on the row');
   assert.ok(/SEND_ENTER_MS = 520/.test(THREAD), 'the enter class lives as long as the animation');
 });

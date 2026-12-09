@@ -155,15 +155,24 @@
           </div>
 
           <div class="welcome" id="welcome">
-            <div class="welcome-logo">
-              <svg viewBox="0 0 24 24"><path d="M4 17l6-6-6-6"/><path d="M12 19h8"/></svg>
+            <div class="welcome-head" id="welcome-head">
+              <div class="welcome-logo">
+                <svg viewBox="0 0 24 24"><path d="M4 17l6-6-6-6"/><path d="M12 19h8"/></svg>
+              </div>
+              <h1 data-i18n="今天想完成什么？">今天想完成什么？</h1>
+              <button class="project-picker" id="welcome-project-picker">
+                <span id="welcome-project-name" data-i18n="选择工作文件夹">选择工作文件夹</span>
+                <svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+              </button>
             </div>
-            <h1 data-i18n="今天想完成什么？">今天想完成什么？</h1>
-            <button class="project-picker" id="welcome-project-picker">
-              <span id="welcome-project-name" data-i18n="选择工作文件夹">选择工作文件夹</span>
-              <svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
-            </button>
-            <div class="suggestions" id="suggestions"></div>
+            <div class="suggestions-deck" id="suggestions-deck">
+              <div class="suggestions" id="suggestions"></div>
+              <button class="suggestions-peek" id="suggestions-peek" type="button" aria-label="建议已停靠，点击展开，继续上滑收起">
+                <span class="suggestions-peek-grip" aria-hidden="true"></span>
+                <span data-i18n="建议已停靠 · 点击展开，继续上滑收起">建议已停靠 · 点击展开，继续上滑收起</span>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg>
+              </button>
+            </div>
           </div>
 
           <button class="scroll-bottom" id="scroll-bottom" type="button" title="回到最新" data-i18n-title="回到最新">
@@ -284,6 +293,8 @@
   <script src="cobot-avatar.js"></script>
   <script src="../shared/voice-simplify.js"></script>
   <script src="../shared/voice-segments.js"></script>
+  <script src="../shared/voice-language.js"></script>
+  <script src="../shared/voice-range.js"></script>
   <script src="voice-input.js"></script>
   <script src="vendor/text-editor/editor.js"></script>
   <script src="preview-actions.js"></script>
@@ -291,12 +302,14 @@
   <script src="cobot-chat.js"></script>
   <script src="cobot-mentions.js"></script>
   <script src="automations.js"></script>
+  <script src="connector-presets.js"></script>
   <script src="connectors.js"></script>
   <script src="native-tools.js"></script>
   <script src="security.js"></script>
   <script src="tool-result.js"></script>
   <script src="quote-text.js"></script>
   <script src="../shared/agent-message.js"></script>
+  <script src="cache-tip.js"></script>
   <script src="thread.js"></script>
   <script src="features/web-annot.js"></script>
   <script src="panel.js"></script>

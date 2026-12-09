@@ -286,6 +286,7 @@
       startWebWatch(tab, tab.pane, tab.live.webview);
     }
     enforceBudget();
+    scheduleAgentSync();
   }
 
   function dropTab(ts, tab, opts = {}) {
@@ -297,6 +298,7 @@
     if (i < 0) return;
     ts.tabs.splice(i, 1);
     if (tab.pane) { tab.pane.remove(); tab.pane = null; }
+    scheduleAgentSync();
     if (!ts.tabs.length) {
       const outputs = makeTab(ts, { kind: 'outputs', title: tr('成果'), pinned: true });
       ts.active = outputs.id;
@@ -627,11 +629,15 @@
     for (const other of state.threads.values()) {
       for (const tab of other.tabs) {
         if (!tab.pane) continue;
+        // Agent panes live in the dock: their viewport is never collapsed, and
+        // stage/off-stage is decided by syncAgentPanes().
+        if (tab.agent) continue;
         const hidden = !(other === ts && tab === active);
         if (hidden && !tab.pane.hidden) pauseMedia(tab.pane);
         tab.pane.hidden = hidden;
       }
     }
+    scheduleAgentSync();
     if (!active) return;
     const pane = paneFor(active);
     pane.hidden = false;
@@ -646,10 +652,95 @@
     pane?.querySelectorAll('.file-preview-media').forEach((media) => media.pause());
   }
 
+  // ---- Agent dock -----------------------------------------------------------
+  // An agent tab keeps a real viewport while the panel is folded or another
+  // conversation is in front. A hidden <webview> lays out at 0×0, which makes
+  // both the snapshot (no element has a rect) and screenshots empty. Each AI
+  // tab lives in its own host: parked hosts stay inside the window shrunk to
+  // 1% (a webview outside the window is never composited, and one without a
+  // frame cannot be screenshotted), and the active one moves over the panel
+  // body so the user watches what the agent is doing.
+  // The <webview> itself never moves between parents, so the page is not
+  // reloaded when the panel opens.
+  const AGENT_VIEW = { width: 430, height: 860 };
+  let agentSyncFrame = 0;
+  let agentSyncTimer = 0;
+  let agentResizeBound = false;
+
+  function agentHost(tab) {
+    const id = `agent-host-${tab.id}`;
+    let host = document.getElementById(id);
+    if (host) return host;
+    host = h('div.agent-browser-host', { id, 'data-tab': tab.id });
+    document.body.appendChild(host);
+    if (!agentResizeBound) {
+      agentResizeBound = true;
+      if (window.ResizeObserver) new ResizeObserver(() => scheduleAgentSync()).observe(body());
+      window.addEventListener('resize', scheduleAgentSync);
+    }
+    return host;
+  }
+
+  function parkAgentHost(host) {
+    host.classList.remove('on-stage');
+    // Keep the host inside the window: Chromium stops producing frames for a
+    // webview outside it, and a tab without frames cannot be screenshotted.
+    // Scale it to 1% so it is invisible (a few pixels) while the layout and
+    // the compositor keep running at the full 430×860 viewport.
+    host.style.left = '0px';
+    host.style.top = '0px';
+    host.style.width = `${AGENT_VIEW.width}px`;
+    host.style.height = `${AGENT_VIEW.height}px`;
+    host.style.transform = 'scale(0.01)';
+    host.style.transformOrigin = '0 0';
+    host.style.clipPath = 'none';
+  }
+
+  function stageAgentHost(host) {
+    const box = body().getBoundingClientRect();
+    if (!box.width || !box.height) { parkAgentHost(host); return; }
+    host.classList.add('on-stage');
+    host.style.left = `${Math.round(box.left)}px`;
+    host.style.top = `${Math.round(box.top)}px`;
+    host.style.width = `${Math.round(box.width)}px`;
+    host.style.height = `${Math.round(box.height)}px`;
+    host.style.transform = 'none';
+    host.style.clipPath = 'none';
+  }
+
+  function scheduleAgentSync() {
+    // Run once now so a panel toggle never depends on a throttled timer, then
+    // again after the open/close animation settles the body's box.
+    syncAgentPanes();
+    cancelAnimationFrame(agentSyncFrame);
+    agentSyncFrame = requestAnimationFrame(syncAgentPanes);
+    clearTimeout(agentSyncTimer);
+    agentSyncTimer = setTimeout(syncAgentPanes, 360);
+  }
+
+  function syncAgentPanes() {
+    let stage = null;
+    if (isOpen()) {
+      for (const ts of state.threads.values()) {
+        const tab = ts.tabs.find((t) => t.id === ts.active);
+        if (tab && tab.agent && tab.pane && tab.threadId === state.threadId) { stage = tab; break; }
+      }
+    }
+    for (const ts of state.threads.values()) {
+      for (const tab of ts.tabs) {
+        if (!tab.agent) continue;
+        const host = document.getElementById(`agent-host-${tab.id}`);
+        if (!host) continue;
+        if (!tab.pane) { host.remove(); continue; }
+        if (tab === stage) stageAgentHost(host); else parkAgentHost(host);
+      }
+    }
+  }
+
   function paneFor(tab) {
     if (!tab.pane) {
       tab.pane = h('div.panel-pane', { 'data-kind': tab.kind });
-      body().appendChild(tab.pane);
+      (tab.agent ? agentHost(tab) : body()).appendChild(tab.pane);
     }
     return tab.pane;
   }
@@ -791,7 +882,10 @@
       activate((ts.tabs.find((candidate) => candidate.id === tab.returnTabId) || ensureTab(ts, 'outputs')).id);
     } }));
     head.appendChild(h('span.preview-name', { text: basename(tab.path), title: tab.path }));
-    const actions = window.PreviewActions.toolbar({ file: tab.path, api, detached: () => api.preview.openWindow(tab.path),
+    // `file` is read lazily: a preview may recover a differently named path
+    // (a bare link resolved to the file the agent actually wrote), and every
+    // action in the toolbar must follow the tab to that path.
+    const actions = window.PreviewActions.toolbar({ file: () => tab.path, api, detached: () => api.preview.openWindow(tab.path),
       inBrowser: window.Features.isBrowserPreviewFile(tab.path) ? () => openFileInBrowser(tab.path) : null });
     head.appendChild(actions.element);
     const content = h('div.preview-body', { html: tr('<div class="loading">正在加载预览…</div>') });
@@ -817,6 +911,13 @@
       return;
     }
     if (tab.pane !== pane || !tab.live) return;
+    if (data.path && data.path !== tab.path) {
+      tab.path = data.path;
+      tab.title = basename(tab.path);
+      const nameEl = head.querySelector('.preview-name');
+      if (nameEl) { nameEl.textContent = tab.title; nameEl.title = tab.path; }
+      renderTabStrip();
+    }
     content.innerHTML = '';
     content.classList.add('fade-in');
     if (data.contentOnly) content.appendChild(h('div.preview-note', { text: tr('内容预览，完整排版请下载后查看') }));
@@ -1461,6 +1562,7 @@
     const tab = activeTab();
     if (tab?.pane && !tab.pane.classList.contains('fp-embedded-host')) tab.pane.scrollTop = tab.scroll || 0;
     enforceBudget();
+    scheduleAgentSync();
   }
 
   function close() {
@@ -1470,6 +1572,7 @@
     state.wantOpen = false;
     persistOpen(false);
     updateToggleButton();
+    scheduleAgentSync();
   }
 
   function toggle() {
@@ -1571,7 +1674,7 @@
     tab.lastActive = Date.now();
     if (!tab.live) {
       const pane = paneFor(tab);
-      pane.hidden = state.threadId !== threadId || !isOpen();
+      pane.hidden = false;
       renderUrlPane(tab, pane);
     }
     // A reused tab may already be loaded; dom-ready will not fire again.
@@ -1589,6 +1692,7 @@
       revealActiveTab();
       if (isOpen()) renderBody();
     }
+    scheduleAgentSync();
   }
 
   function reportAgentState(tab) {

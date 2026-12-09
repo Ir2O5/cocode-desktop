@@ -79,6 +79,16 @@ codex 给模型的是 OpenAI 形状的工具：`exec_command{cmd}`、`write_stdi
 - 思考等级挂在 `chat-base` 上而不是 `base`：辅助调用继承 `base` 并自带 `thinkingBudget`，
   两个参数同时出现时 Gemini API 会拒绝。
 
+### Gemini 4 参数与缓存（2026-12-09）
+
+- `thinking_level` 取 LOW / MEDIUM / HIGH；Neon、Hydrogen 另有 XHIGH。Carbon、Argon 默认 MEDIUM，Neon、Hydrogen 默认 HIGH。`thinking_budget` 和 `MINIMAL` 在 4 系列是 400。
+- `temperature`、`top_p`、`top_k` 被接受但忽略（Gemini 3 起已如此）；结构化输出用 `response_schema`。
+- 只支持隐式缓存：≥4,096 token 的共享前缀自动命中，默认持久；不支持显式 `cached_content`。静态内容放最前，稳定前缀不要逐轮改写。
+- 输入输出共享 1,048,576 token；输出含思考。流式默认 65,536，Carbon / Argon 非流式直接 HTTP 为 32,768；超出用 `continuation_token` 或 `background=true`。
+- 预填模型回合返回 400；格式要求放 system instruction、user turn 或 structured output。
+- 档位权威链路：`gemini-effort.cjs` 的 `--cocode-effort-*` 后缀 → `cocode-server` 的 `split_native_effort` / `select_variant`；命中路由时 `clear_effort` 会清掉 body 里的 thinking 配置。`chat-base` 的 `thinkingLevel: 'HIGH'` 只是无路由名称的兜底。
+- `chat-base` 仍发 `temperature: 1, topP: 0.95, topK: 64`；Gemini 3/4 忽略，2.5 仍有效，所以不能在共享 alias 上直接删，清理时要按模型族条件化。
+
 ## 分支、运行中插入、回退与压缩
 
 > 同轮注入依赖 `native-tools/tools.json` 里的 Gemini CLI revision

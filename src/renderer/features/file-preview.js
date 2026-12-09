@@ -173,7 +173,8 @@
       localState.onKey = (e) => onKeyDown(e, localState);
       localState.onKeyUp = (e) => onKeyUp(e, localState);
       localState.onBlur = () => {
-        if (!localState.drag?.item) setSelecting(localState, false);
+        if (localState.drag?.cancel) localState.drag.cancel();
+        else setSelecting(localState, false);
       };
       state = localState;
       document.addEventListener('keydown', localState.onKey, true);
@@ -593,13 +594,10 @@
       const r = item.rect;
       const bw = item.bubble.offsetWidth || 250;
       const bh = item.bubble.offsetHeight || 120;
-      const margin = 10;
       const bounds = state.stage.getBoundingClientRect();
-      let left = r.x + r.width + margin;
-      if (left + bw > bounds.right - margin) left = r.x - bw - margin;
-      if (left < bounds.left + margin) left = Math.max(bounds.left + margin, Math.min(bounds.right - bw - margin, r.x));
-      const top = Math.max(bounds.top + margin, Math.min(bounds.bottom - bh - margin, r.y));
-      item.bubble.style.transform = `translate3d(${left}px, ${top}px, 0)`;
+      const { left, top } = PA.placeBubble(r, bw, bh, bounds);
+      const origin = state.annotations.getBoundingClientRect();
+      item.bubble.style.transform = `translate3d(${left - origin.left}px, ${top - origin.top}px, 0)`;
     }
 
     function positionItem(item) {
@@ -613,7 +611,8 @@
       const outside = clip[0] + clip[2] >= r.height || clip[1] + clip[3] >= r.width;
       item.box.style.visibility = item.bubble.style.visibility = outside ? 'hidden' : '';
       item.box.style.clipPath = clip.some(Boolean) ? `inset(${clip.map((n) => `${n}px`).join(' ')})` : '';
-      item.box.style.transform = `translate3d(${item.rect.x}px, ${item.rect.y}px, 0)`;
+      const origin = state.annotations.getBoundingClientRect();
+      item.box.style.transform = `translate3d(${r.x - origin.left}px, ${r.y - origin.top}px, 0)`;
       item.box.style.width = `${item.rect.width}px`;
       item.box.style.height = `${item.rect.height}px`;
       positionBubble(item);
@@ -677,11 +676,15 @@
     }
 
     function startDrag(s, item, mode, handle, e) {
+      if (e.button !== 0 || s.drag) return;
       e.preventDefault();
       e.stopPropagation();
+      const target = e.currentTarget;
+      try { target.setPointerCapture(e.pointerId); } catch (_) {}
       const start = { x: e.clientX, y: e.clientY };
       const rect = { ...item.rect };
       const move = (ev) => {
+        if (ev.pointerId !== e.pointerId) return;
         const dx = ev.clientX - start.x;
         const dy = ev.clientY - start.y;
         let next;
@@ -710,13 +713,24 @@
         positionItem(item);
       };
       const cleanup = () => {
-        window.removeEventListener('pointermove', move);
-        window.removeEventListener('pointerup', up);
-      };
-      const up = () => {
-        cleanup();
+        window.removeEventListener('pointermove', move, true);
+        window.removeEventListener('pointerup', up, true);
+        window.removeEventListener('pointercancel', cancel, true);
+        s.overlay.classList.remove('dragging-annotation');
         item.box.classList.remove('active');
+        if (target.hasPointerCapture?.(e.pointerId)) target.releasePointerCapture(e.pointerId);
+      };
+      const cancel = (ev) => {
+        if (ev && ev.pointerId !== e.pointerId) return;
+        item.rect = rect;
+        positionItem(item);
+        setSelecting(s, false);
+      };
+      const up = (ev) => {
+        if (ev.pointerId !== e.pointerId) return;
+        cleanup();
         s.drag = null;
+        setSelecting(s, false);
         // A box that crossed a page boundary now belongs to another page.
         const loc = locate(s, item.rect);
         if (loc) item.loc = loc;
@@ -728,9 +742,11 @@
         scheduleCapture(s, item);
       };
       item.box.classList.add('active');
-      s.drag = { item, mode, cleanup };
-      window.addEventListener('pointermove', move);
-      window.addEventListener('pointerup', up);
+      s.drag = { item, mode, cleanup, cancel };
+      s.overlay.classList.add('dragging-annotation');
+      window.addEventListener('pointermove', move, true);
+      window.addEventListener('pointerup', up, true);
+      window.addEventListener('pointercancel', cancel, true);
     }
 
     function createBox(s, rect, opts = {}) {
@@ -780,7 +796,17 @@
         e.stopPropagation();
         removeItem(s, item);
       });
-      bubble.appendChild(h('div.fp-annot-bubble-head', null, indexEl, locEl, bubbleX));
+      const fold = h('button.fp-annot-fold', { type: 'button', text: '−', title: tr('收起批注'), 'aria-label': tr('收起批注'), 'aria-expanded': 'true' });
+      fold.onclick = () => {
+        const collapsed = bubble.classList.toggle('folded');
+        box.classList.toggle('folded', collapsed);
+        fold.textContent = collapsed ? '+' : '−';
+        fold.title = collapsed ? tr('展开批注') : tr('收起批注');
+        fold.setAttribute('aria-label', fold.title);
+        fold.setAttribute('aria-expanded', String(!collapsed));
+        positionBubble(item);
+      };
+      bubble.appendChild(h('div.fp-annot-bubble-head', null, indexEl, locEl, fold, bubbleX));
       const ta = h('textarea.fp-annot-note', {
         rows: 2,
         placeholder: tr('在这里添加批注'),

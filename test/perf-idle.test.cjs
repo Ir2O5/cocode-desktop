@@ -60,7 +60,7 @@ const ALLOWED_INFINITE = new Set([
   // Screen-control component download, before its size is known: the row is
   // shown only while installing, and the page is redrawn when it ends.
   '.screen-install:not([hidden]) .install-bar.indeterminate i',
-  '.voice-input[data-voice-state="transcribing"] .voice-spinner'
+  '.voice-input:is([data-voice-state="starting"], [data-voice-state="transcribing"]) .voice-spinner'
 ]);
 
 test('only known, state-gated rules animate forever', () => {

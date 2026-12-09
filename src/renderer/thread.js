@@ -86,7 +86,8 @@
 
   // The workspace-folder note the composer adds for the agent is not part of what the user typed.
   const WORKDIR_NOTE_RE = /(?:^|\n\n?)工作区文件夹（本机路径[^\n]*）：\n(?:[ \t]*- [^\n]+(?:\n|$))+/;
-  const ATTACHMENT_REF_RE = /(?:^|\n\n?)附件（本机路径[^\n]*）：\n((?:[ \t]*- [^\n]+(?:\n|$))+)/;
+  // The note is built through tr(), so it arrives in the UI language; match both.
+  const ATTACHMENT_REF_RE = /(?:^|\n\n?)(?:附件（本机路径[^\n]*）：|Attachments \(local paths[^\n]*\):)\n((?:[ \t]*- [^\n]+(?:\n|$))+)/;
 
   // The digest of an earlier conversation, added when the user switches to Claude (handoff.js).
   const HANDOFF_NOTE_RE = /<previous_conversation>[\s\S]*?<\/previous_conversation>\s*/;
@@ -1080,23 +1081,26 @@
   }
 
   // ---- 记忆候选 ----------------------------------------------------------
-  const MEMORY_SUGGEST_RE = /<memory-suggest>([\s\S]*?)<\/memory-suggest>/i;
+  const MEMORY_SUGGEST_RE = /<memory-suggest(\s[^>]*)?>([\s\S]*?)<\/memory-suggest>/i;
+  const MEMORY_REPLACES_RE = /\breplaces\s*=\s*"([^"]*)"/i;
+  const STRIP_TAG_RE = /<\/?memory-suggest(?:\s[^>]*)?>/gi;
 
   /**
    * The agent marks a durable preference with <memory-suggest>…</memory-suggest>.
    * Pull it out of the body so the prose stays clean, and strip any stray tags a
-   * partial stream may have left behind.
+   * partial stream may have left behind. A correction may carry replaces="<id>".
    */
   function splitMemorySuggest(text) {
     const m = MEMORY_SUGGEST_RE.exec(text);
     if (!m) {
-      return { text: text.replace(/<\/?memory-suggest>/gi, ''), suggest: '' };
+      return { text: text.replace(STRIP_TAG_RE, ''), suggest: '', replaces: '' };
     }
-    const suggest = m[1].trim();
+    const suggest = m[2].trim();
+    const replaces = (MEMORY_REPLACES_RE.exec(m[1] || '') || [])[1] || '';
     const cleaned = (text.slice(0, m.index) + text.slice(m.index + m[0].length))
-      .replace(/<\/?memory-suggest>/gi, '')
+      .replace(STRIP_TAG_RE, '')
       .trim();
-    return { text: cleaned, suggest };
+    return { text: cleaned, suggest, replaces };
   }
 
   /** One card per suggestion: accept writes a dated line, dismiss removes it. */
@@ -1156,10 +1160,11 @@
     return pending;
   }
 
-  function memoryCard(suggest, status, project) {
-    const card = h('div.memory-suggest', { 'data-memory-text': suggest, 'data-memory-project': project || '' });
-    card.appendChild(h('div.memory-suggest-head', { text: tr('要记住这条吗？') }));
+  function memoryCard(suggest, status, project, replaces) {
+    const card = h('div.memory-suggest', { 'data-memory-text': suggest, 'data-memory-project': project || '', 'data-memory-replaces': replaces || '' });
+    card.appendChild(h('div.memory-suggest-head', { text: replaces ? tr('要更新这条记忆吗？') : tr('要记住这条吗？') }));
     card.appendChild(h('div.memory-suggest-body', { text: suggest }));
+    if (replaces) card.appendChild(h('div.memory-suggest-note', { text: tr('确认后会替换一条旧记忆，旧内容仍可在记忆库查看。') }));
     const actions = h('div.memory-suggest-actions');
     actions.appendChild(h('button.btn.small.primary', { type: 'button', 'data-memory-add': '', text: project ? tr('跨项目记住') : tr('记住') }));
     if (project) actions.appendChild(h('button.btn.small', { type: 'button', 'data-memory-add': 'project', text: tr('仅本项目') }));
@@ -1173,12 +1178,12 @@
    * Append the card only after its decision is known: an empty slot keeps the
    * layout unchanged, and a dismissed card is never painted at all.
    */
-  function appendMemoryCard(node, suggest) {
+  function appendMemoryCard(node, suggest, replaces) {
     const project = window.App?.memoryProject?.();
     const known = memoryStatus.get(cardKey(suggest, project));
     if (known === 'dismissed') return;
     if (known) {
-      node.appendChild(memoryCard(suggest, known, project));
+      node.appendChild(memoryCard(suggest, known, project, replaces));
       return;
     }
     const slot = h('div.memory-suggest-slot');
@@ -1189,10 +1194,10 @@
         slot.remove();
         return;
       }
-      slot.replaceWith(memoryCard(suggest, status, project));
+      slot.replaceWith(memoryCard(suggest, status, project, replaces));
     }).catch(() => {
       // A failed status read must not hide a genuinely new suggestion.
-      if (slot.isConnected) slot.replaceWith(memoryCard(suggest, 'new', project));
+      if (slot.isConnected) slot.replaceWith(memoryCard(suggest, 'new', project, replaces));
     });
   }
 
@@ -1450,7 +1455,7 @@
     const node = enter(h(`div.agent-msg${streaming ? '.streaming' : ''}${final && !withActions ? '.interim' : ''}`, { 'data-item': item.id }), item);
     const parsed = splitMemorySuggest(shownText(item));
     node.appendChild(markdownNode(parsed.text, { itemId: item.id, streaming, previousHtml, fade: streaming && !window.UI.motionReduced() }));
-    if (parsed.suggest && showMemory) appendMemoryCard(node, parsed.suggest);
+    if (parsed.suggest && showMemory) appendMemoryCard(node, parsed.suggest, parsed.replaces);
     if (withActions) {
       const actions = h('div.msg-actions.left');
       actions.appendChild(copyButton(() => stripCitations(item.text || '')));
@@ -1737,12 +1742,179 @@
 
   // ---- Approvals ------------------------------------------------------------
 
+  function mcpFormRequestsCredentials(schema, message) {
+    const secret = /(?:pass(?:word|phrase|code|wd)|\b(?:pwd|pin|otp|token|secret|cvv)\b|(?:api|private|secret) ?key|(?:verification|security|one ?time|recovery|authorization) ?code|card number|密码|口令|密钥|令牌|授权码|验证码|支付凭证|银行卡号)/i;
+    const normal = (value) => value.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_-]/g, ' ');
+    return Object.entries(schema?.properties || {}).some(([name, field]) => {
+      if (field?.writeOnly === true || field?.format === 'password') return true;
+      const labels = [name, field?.title].filter((value) => typeof value === 'string');
+      if (!field?.enum && !field?.oneOf && ['string', 'integer', 'number'].includes(field?.type)) {
+        if (typeof field.description === 'string') labels.push(field.description);
+        if (typeof message === 'string') labels.push(...(message.match(/(?:\b(?:enter|type|paste|provide|input|supply)\b|输入|填写|粘贴|提供)[^。\n.!?]{0,65}/gi) || []));
+      }
+      return labels.some((label) => secret.test(normal(label)));
+    });
+  }
+
+  function mcpChoices(schema, titledKey) {
+    if (Object.hasOwn(schema, titledKey) && Object.hasOwn(schema, 'enum')) return null;
+    const values = schema[titledKey] ?? (Array.isArray(schema.enum)
+      ? schema.enum.map((value, i) => ({ const: value, title: schema.enumNames?.[i] })) : null);
+    if (!Array.isArray(values) || !values.length || !values.every((option) =>
+      typeof option?.const === 'string' && Object.keys(option).every((key) => key === 'const' || key === 'title'))) return null;
+    if (new Set(values.map((option) => option.const)).size !== values.length) return null;
+    return values.map((option) => ({
+      value: option.const,
+      label: typeof option.title === 'string' ? option.title : option.const
+    }));
+  }
+
+  function mcpFormFields(schema) {
+    if (schema == null) return [];
+    const properties = schema.properties;
+    const required = schema.required ?? [];
+    if (schema.type !== 'object' || !properties || typeof properties !== 'object' || Array.isArray(properties)
+      || !Array.isArray(required) || !required.every((key) => typeof key === 'string' && Object.hasOwn(properties, key))) return null;
+    if (Object.keys(schema).some((key) => !['$schema', 'type', 'title', 'description', 'properties', 'required', 'additionalProperties'].includes(key))) return null;
+    const fields = [];
+    for (const [key, spec] of Object.entries(properties)) {
+      const type = spec?.type;
+      if (!['string', 'number', 'integer', 'boolean', 'array'].includes(type)) return null;
+      // This is the flat MCP subset, not a general JSON Schema validator. Do
+      // not silently ignore constraints (including server-supplied regexes).
+      const allowed = {
+        string: ['enum', 'enumNames', 'oneOf', 'minLength', 'maxLength', 'format'],
+        number: ['minimum', 'maximum'],
+        integer: ['minimum', 'maximum'],
+        boolean: [],
+        array: ['items', 'minItems', 'maxItems', 'uniqueItems']
+      }[type];
+      if (Object.keys(spec).some((k) => !['type', 'title', 'description', 'default', ...allowed].includes(k))) return null;
+      if (['minLength', 'maxLength', 'minItems', 'maxItems'].some((k) => Object.hasOwn(spec, k) && !(Number.isSafeInteger(spec[k]) && spec[k] >= 0))
+        || ['minimum', 'maximum'].some((k) => Object.hasOwn(spec, k) && !Number.isFinite(spec[k]))) return null;
+      let choices = null;
+      if (type === 'array') {
+        if (!spec.items || Object.keys(spec.items).some((k) => !['type', 'enum', 'enumNames', 'anyOf'].includes(k))
+          || (spec.items.type !== undefined && spec.items.type !== 'string')) return null;
+        choices = mcpChoices(spec.items, 'anyOf');
+        if (!choices) return null;
+      } else if (type === 'string' && (Object.hasOwn(spec, 'enum') || Object.hasOwn(spec, 'oneOf'))) {
+        choices = mcpChoices(spec, 'oneOf');
+        if (!choices) return null;
+      }
+      if (spec.format !== undefined && !['email', 'uri', 'date', 'date-time'].includes(spec.format)) return null;
+      fields.push({ key, spec, choices, required: required.includes(key) });
+    }
+    return fields;
+  }
+
+  function validMcpString(value, spec) {
+    const length = [...value].length;
+    if (length < (spec.minLength ?? 0) || length > (spec.maxLength ?? Infinity)) return false;
+    if (spec.format === 'uri') {
+      try { return Boolean(new URL(value).protocol); } catch { return false; }
+    }
+    if (spec.format === 'email') return /^[^\s@]+@[^\s@]+$/.test(value);
+    if (spec.format === 'date' || spec.format === 'date-time') {
+      const date = /^\d{4}-\d{2}-\d{2}/.exec(value)?.[0];
+      const time = date && Date.parse(date);
+      if (!Number.isFinite(time) || !new Date(time).toISOString().startsWith(date)) return false;
+      if (spec.format === 'date') return date === value;
+      return /^T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/i.test(value.slice(date.length));
+    }
+    return true;
+  }
+
+  function mcpFormField(requestId, field, index) {
+    const { key, spec, choices, required } = field;
+    const id = `mcp-${requestId}-${index}`;
+    const title = typeof spec.title === 'string' && spec.title ? spec.title : key;
+    const label = required ? `${title} *` : title;
+    const desc = typeof spec.description === 'string' && spec.description
+      ? h('div.ask-desc', { id: `${id}-desc`, text: spec.description }) : null;
+    const attrs = { id, autocomplete: 'off', 'aria-describedby': desc ? desc.id : null, 'aria-required': required ? 'true' : null };
+    const { type, default: initial } = spec;
+    let control;
+    if (type === 'array') {
+      control = h('div.ask-options', { ...attrs, role: 'group', 'aria-labelledby': `${id}-label` },
+        choices.map(({ value, label }, i) => h('label.ask-opt', null,
+          h('input', { type: 'checkbox', value: i, checked: Array.isArray(initial) && initial.includes(value) }),
+          h('span.ask-mark', { 'aria-hidden': 'true' }),
+          h('span.ask-label', { text: label }))));
+    } else if (choices || type === 'boolean') {
+      const items = choices || [{ value: true, label: tr('是') }, { value: false, label: tr('否') }];
+      const selected = items.findIndex((option) => option.value === initial);
+      control = h('select.text-input', attrs,
+        h('option', { value: '', text: tr('请选择'), selected: selected === -1 }),
+        items.map((option, i) => h('option', { value: i, text: option.label, selected: i === selected })));
+    } else {
+      const numeric = type === 'number' || type === 'integer';
+      control = h('input.text-input', {
+        ...attrs, type: numeric ? 'number' : spec.format === 'date' ? 'date' : 'text',
+        step: numeric ? 'any' : null, min: spec.minimum, max: spec.maximum,
+        value: typeof initial === (numeric ? 'number' : 'string') ? initial : null
+      });
+    }
+    return h('div.ask-q', { 'data-mcp-field': index },
+      type === 'array' ? h('div.ask-q-text', { id: `${id}-label`, text: label }) : h('label.ask-q-text', { for: id, text: label }),
+      desc, control);
+  }
+
+  function mcpFormValue(block, { spec, required, choices }) {
+    if (spec.type === 'array') {
+      const picked = [...block.querySelectorAll('input:checked')].map((input) => choices[Number(input.value)].value);
+      if (!picked.length && !required) return {};
+      const valid = picked.length >= (spec.minItems ?? 0) && picked.length <= (spec.maxItems ?? Infinity);
+      return valid ? { value: picked } : { error: true };
+    }
+    const input = block.querySelector('input, select');
+    if (input.validity.badInput) return { error: true };
+    if (!input.value) return required ? { error: true } : {};
+    if (choices) {
+      const value = choices[Number(input.value)]?.value;
+      return value !== undefined && validMcpString(value, spec) ? { value } : { error: true };
+    }
+    if (spec.type === 'boolean') return { value: input.value === '0' };
+    if (spec.type === 'string') return validMcpString(input.value, spec) ? { value: input.value } : { error: true };
+    const value = input.valueAsNumber;
+    const valid = Number.isFinite(value) && (spec.type !== 'integer' || Number.isInteger(value)) && input.validity.valid;
+    return valid ? { value } : { error: true };
+  }
+
+  function mcpElicitationForm(requestId, fields, onDecide) {
+    return h('form', {
+      // Ignore browser form submission entirely; answers only go to this MCP request.
+      novalidate: true,
+      onsubmit: (event) => {
+        event.preventDefault();
+        const form = event.currentTarget;
+        const entries = [];
+        // Read from the live controls: streaming updates morph the card in place.
+        for (const block of form.querySelectorAll('[data-mcp-field]')) {
+          const field = fields[Number(block.dataset.mcpField)];
+          const result = mcpFormValue(block, field);
+          if (result.error) {
+            form.querySelector('[role="status"]').textContent = tr('请检查字段「{0}」的填写。', [field.spec.title || field.key]);
+            block.querySelector('input, select')?.focus();
+            return;
+          }
+          if (Object.hasOwn(result, 'value')) entries.push([field.key, result.value]);
+        }
+        onDecide(requestId, { action: 'accept', content: Object.fromEntries(entries), _meta: null });
+      },
+      oninput: ({ currentTarget }) => { currentTarget.querySelector('[role="status"]').textContent = ''; }
+    },
+    fields.map((field, i) => mcpFormField(requestId, field, i)),
+    h('div.ask-desc', { role: 'status' }));
+  }
+
   function approvalCard(requestId, req, onDecide) {
     const p = req.params || {};
     const card = h('div.approval-card', { 'data-key': `approval-${requestId}` });
     let title = '';
     let detail = '';
     let buttons = [];
+    let form = null;
 
     if (req.method === 'item/commandExecution/requestApproval') {
       title = p.reason ? tr("需要你的批准：{0}", [p.reason]) : tr('是否允许运行此命令？');
@@ -1777,7 +1949,6 @@
     } else if (req.method === 'mcpServer/elicitation/request') {
       title = `${p.serverName || 'MCP'}：${p.message || tr('请求确认')}`;
       const meta = p._meta || {};
-      const emptyForm = !p.requestedSchema || !Object.keys(p.requestedSchema.properties || {}).length;
       if (meta.codex_approval_kind === 'mcp_tool_call') {
         // codex asks before an MCP tool call through an empty form.
         const tool = ((p.message || '').match(/tool "([^"]+)"/) || [])[1] || '';
@@ -1789,24 +1960,36 @@
           [tr('允许'), 'primary', { action: 'accept', content: {}, _meta: null }],
           [tr('拒绝'), 'danger', { action: 'decline', content: null, _meta: null }]
         ];
-      } else if (p.mode !== 'url' && emptyForm) {
-        buttons = [
-          [tr('确认'), 'primary', { action: 'accept', content: {}, _meta: null }],
-          [tr('拒绝'), 'danger', { action: 'decline', content: null, _meta: null }]
-        ];
       } else if (p.mode === 'url') {
         detail = `<div class="cmd-meta">${esc(p.url)}</div>`;
+        let safeUrl = null;
+        try {
+          const url = new URL(p.url);
+          if (url.protocol === 'https:' && !url.username && !url.password) safeUrl = url.href;
+        } catch {}
         buttons = [
-          [tr('打开链接并继续'), 'primary', { action: 'accept', content: null, _meta: null }, () => window.agent.openExternal(p.url)],
+          ...(safeUrl ? [[tr('打开链接并继续'), 'primary', { action: 'accept', content: null, _meta: null }, () => window.agent.openExternal(safeUrl)]] : []),
           [tr('拒绝'), '', { action: 'decline', content: null, _meta: null }],
           [tr('取消'), 'danger', { action: 'cancel', content: null, _meta: null }]
         ];
       } else {
-        detail = tr('<div class="cmd-meta">此表单类型暂不支持在应用内填写。</div>');
-        buttons = [
-          [tr('拒绝'), '', { action: 'decline', content: null, _meta: null }],
-          [tr('取消'), 'danger', { action: 'cancel', content: null, _meta: null }]
-        ];
+        const credentials = mcpFormRequestsCredentials(p.requestedSchema, p.message);
+        const fields = !credentials && (p.mode === 'form' || p.mode == null) ? mcpFormFields(p.requestedSchema) : null;
+        if (fields && !fields.length) {
+          buttons = [
+            [tr('确认'), 'primary', { action: 'accept', content: {}, _meta: null }],
+            [tr('拒绝'), 'danger', { action: 'decline', content: null, _meta: null }]
+          ];
+        } else {
+          if (fields) form = mcpElicitationForm(requestId, fields, onDecide);
+          else detail = credentials
+            ? `<div class="cmd-meta">${esc(tr('已阻止索取密码、令牌或验证码的表单。请在服务的官方网站完成登录。'))}</div>`
+            : tr('<div class="cmd-meta">此表单类型暂不支持在应用内填写。</div>');
+          buttons = [
+            [tr('拒绝'), '', { action: 'decline', content: null, _meta: null }],
+            [tr('取消'), 'danger', { action: 'cancel', content: null, _meta: null }]
+          ];
+        }
       }
     } else if (req.method === 'item/tool/requestUserInput') {
       return userInputCard(requestId, p, onDecide);
@@ -1816,6 +1999,7 @@
       ? `<div class="muted">${esc(tr('子智能体申请：{0}；需要你确认。', [String(p.subagentOrigin).slice(0, 120)]))}</div>` : '';
     card.innerHTML = `<div class="approval-title">${icon('alert')}<span>${esc(title)}</span></div>${subagent}${detail}`;
     const actions = h('div.approval-actions');
+    if (form) actions.appendChild(h('button.btn.primary', { type: 'submit', text: tr('提交') }));
     for (const [label, kind, result, before] of buttons) {
       actions.appendChild(h(`button.btn${kind ? `.${kind}` : ''}`, {
         type: 'button',
@@ -1826,7 +2010,8 @@
         }
       }));
     }
-    card.appendChild(actions);
+    if (form) form.appendChild(actions);
+    card.appendChild(form || actions);
     return card;
   }
 
@@ -2170,6 +2355,10 @@
       if (turn.error) node.appendChild(h('div.turn-error', { text: friendlyError(turn.error.message) || tr('压缩失败') }));
       return node;
     }
+    // A long idle gap can outlive the provider's prompt cache; the divider
+    // makes the full-price turn visible without blocking anything.
+    const cacheTip = window.CacheTip && window.CacheTip.forTurn(tview, turn);
+    if (cacheTip) node.appendChild(window.CacheTip.divider(cacheTip));
     const rerender = () => hooks.rerenderTurn(turn.id);
 
     /*
@@ -2703,11 +2892,12 @@
       const text = card && card.getAttribute('data-memory-text');
       if (!card || !text) return;
       const project = card.getAttribute('data-memory-project');
+      const replaces = card.getAttribute('data-memory-replaces') || '';
       const adds = card.querySelectorAll('[data-memory-add]');
       adds.forEach((btn) => { btn.disabled = true; });
       const skip = card.querySelector('[data-memory-skip]');
       if (skip) skip.disabled = true;
-      window.agent.memory.add(text, memoryAdd.dataset.memoryAdd === 'project' ? project : null, window.App?.activeThreadId?.()).then((result) => {
+      window.agent.memory.add(text, memoryAdd.dataset.memoryAdd === 'project' ? project : null, window.App?.activeThreadId?.(), replaces).then((result) => {
         // 'failed' keeps the buttons so the user can retry. Legacy handlers
         // returned a boolean, where false meant "already there" (or failure).
         if (result === 'failed' || result === 'empty') {

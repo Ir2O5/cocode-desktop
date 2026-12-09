@@ -11,8 +11,103 @@ try {
 contextBridge.exposeInMainWorld('__COCODE_LANG__', bootLang);
 
 // Every invoke resolves to {ok, value} | {ok:false, error}; unwrap into a normal promise.
+const CLONE_ERROR = 'could not be cloned';
+const DROP = Symbol('drop');
+const ipcDrops = [];
+
+// IPC serializes arguments with the structured clone algorithm. A UI object
+// that carries a click handler, a DOM node or a promise by accident makes the
+// whole call fail with the opaque "An object could not be cloned."; the main
+// process cannot use those values anyway, so drop them and keep the call.
+// SharedArrayBuffers are copied: Electron cannot clone them on Windows.
+function uncloneable(value) {
+  if (typeof value === 'function') return 'function';
+  if (typeof value === 'symbol') return 'symbol';
+  if (typeof Node !== 'undefined' && value instanceof Node) return `DOM node <${value.nodeName.toLowerCase()}>`;
+  if (typeof Promise !== 'undefined' && value instanceof Promise) return 'promise';
+  if (typeof WeakMap !== 'undefined' && value instanceof WeakMap) return 'WeakMap';
+  if (typeof WeakSet !== 'undefined' && value instanceof WeakSet) return 'WeakSet';
+  if (typeof MessagePort !== 'undefined' && value instanceof MessagePort) return 'MessagePort';
+  if (typeof ReadableStream !== 'undefined' && value instanceof ReadableStream) return 'stream';
+  return '';
+}
+
+function cleanForIpc(value, path, dropped, seen) {
+  const kind = uncloneable(value);
+  if (kind) { dropped.push(`${path} (${kind})`); return DROP; }
+  if (value === null || typeof value !== 'object') return value;
+
+  const tag = Object.prototype.toString.call(value);
+  if (tag === '[object SharedArrayBuffer]') {
+    const copy = new Uint8Array(value.byteLength);
+    copy.set(new Uint8Array(value));
+    dropped.push(`${path} (SharedArrayBuffer copied)`);
+    return copy;
+  }
+  if (tag === '[object ArrayBuffer]') return value;
+  if (ArrayBuffer.isView(value)) {
+    if (Object.prototype.toString.call(value.buffer) === '[object SharedArrayBuffer]') {
+      const copy = new Uint8Array(value.byteLength);
+      copy.set(new Uint8Array(value.buffer, value.byteOffset || 0, value.byteLength));
+      dropped.push(`${path} (SharedArrayBuffer copied)`);
+      return copy;
+    }
+    return value;
+  }
+  // Types the structured clone algorithm already understands, which the main
+  // process may need unchanged (File powers drag and drop / paste).
+  if (['[object Date]', '[object RegExp]', '[object Error]', '[object Map]', '[object Set]', '[object URL]', '[object File]'].includes(tag)) return value;
+
+  if (seen.has(value)) return seen.get(value);
+  const out = Array.isArray(value) ? [] : {};
+  seen.set(value, out);
+  let keys;
+  try { keys = Object.keys(value); } catch (_) { dropped.push(`${path} (unreadable)`); return DROP; }
+  for (const key of keys) {
+    let child;
+    try { child = value[key]; } catch (_) { dropped.push(`${path}.${key} (throwing getter)`); continue; }
+    const cleaned = cleanForIpc(child, `${path}.${key}`, dropped, seen);
+    if (cleaned !== DROP) out[key] = cleaned;
+  }
+  return out;
+}
+
+function ipcArgs(channel, args) {
+  const check = args.some((value) => value !== null && ['object', 'function', 'symbol'].includes(typeof value));
+  if (!check) return args;
+  try {
+    structuredClone(args);
+    return args;
+  } catch (_) {
+    const dropped = [];
+    const safe = args.map((value, index) => {
+      const cleaned = cleanForIpc(value, `arg${index}`, dropped, new WeakMap());
+      return cleaned === DROP ? undefined : cleaned;
+    });
+    if (dropped.length) {
+      const line = `${channel}: ${dropped.join(', ')}`;
+      ipcDrops.push(line);
+      if (ipcDrops.length > 8) ipcDrops.shift();
+      console.warn(`[ipc] ${line}`);
+    }
+    return safe;
+  }
+}
+
 async function call(channel, ...args) {
-  const res = await ipcRenderer.invoke(channel, ...args);
+  let res;
+  try {
+    res = await ipcRenderer.invoke(channel, ...ipcArgs(channel, args));
+  } catch (err) {
+    // A value the main process returned could not be cloned. Name the channel:
+    // the bare message gave no clue which action failed.
+    if (err && String(err.message || '').includes(CLONE_ERROR)) {
+      const wrapped = new Error(`${channel}: ${err.message}`);
+      wrapped.code = err.code;
+      throw wrapped;
+    }
+    throw err;
+  }
   if (res && res.ok) return res.value;
   const err = new Error((res && res.error && res.error.message) || `${channel} failed`);
   err.code = res && res.error && res.error.code;
@@ -102,9 +197,12 @@ contextBridge.exposeInMainWorld('agent', {
     collect: (ctx) => call('feedback:collect', ctx),
     send: (payload) => call('feedback:send', payload)
   },
+  // Fields dropped while making an IPC payload cloneable; sent with feedback.
+  ipcDrops: () => ipcDrops.slice(),
 
   listModels: () => call('models:list'),
   searchThreads: (query) => call('threads:search', query),
+  suggestThreadTitle: (input) => call('threads:suggest-title', input),
   worktree: {
     info: (dir) => call('worktree:info', dir),
     create: (dir) => call('worktree:create', dir),
@@ -141,7 +239,7 @@ contextBridge.exposeInMainWorld('agent', {
   memory: {
     list: (scope) => call('memory:list', scope),
     change: (scope, edit) => call('memory:change', scope, edit),
-    add: (text, projectId, threadId) => call('memory:add', text, projectId, threadId),
+    add: (text, projectId, threadId, replaces) => call('memory:add', text, projectId, threadId, replaces),
     check: (list) => call('memory:check', list),
     status: (list, projectId) => call('memory:status', list, projectId),
     dismiss: (text) => call('memory:dismiss', text)

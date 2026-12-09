@@ -14,8 +14,10 @@
 
   function format(text, params) {
     if (params === undefined || params === null) return text;
+    const positional = Array.isArray(params) || typeof params !== 'object';
+    const values = positional && !Array.isArray(params) ? [params] : params;
     return String(text).replace(/\{(\w+)\}/g, (m, k) => {
-      const v = Array.isArray(params) ? params[Number(k)] : params[k];
+      const v = positional ? values[Number(k)] : values[k];
       return v === undefined || v === null ? m : String(v);
     });
   }

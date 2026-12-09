@@ -14,9 +14,9 @@
  * through a negative animation-delay recomputed on every update, which snapped
  * the breath to another phase each time the notice cleared or the model paused.)
  *
- * While the model is only thinking between two actions the colours glide to a
- * stop and the breath turns slower and shallower; the next action eases both
- * back. Every change is an exponential approach, so nothing starts or stops
+ * While the model is only thinking between two actions the colours slow down
+ * and the breath turns slower and shallower; the next action eases both back.
+ * Every change is an exponential approach, so nothing starts or stops
  * abruptly, and its integral is exact, so positions stay deterministic.
  *
  * Browser global: window.GlowMotion. Node: module.exports.
@@ -27,20 +27,22 @@
   else root.GlowMotion = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   // One breath. Drawing in takes the shorter part, letting go the longer one,
-  // as in a calm resting breath.
-  const BREATH_MS = 6000;
+  // as in a calm resting breath, but quick enough that the light reads alive.
+  const BREATH_MS = 4200;
   const INHALE = 0.4;
   // The band widens a moment after it brightens, so the light seems to well up
   // and then spread rather than pulse as one block.
-  const SPREAD_LAG_MS = 260;
+  const SPREAD_LAG_MS = 200;
   // One trip of the colours round a strip.
-  const FLOW_MS = 18000;
+  const FLOW_MS = 9000;
   // Time constant of every change between working and thinking (about 95% of
   // the way after three of them).
-  const EASE_MS = 900;
-  // While thinking: the breath runs at 70% speed and swings 55% as far.
-  const REST_SLOWER = 0.3;
-  const REST_SHALLOWER = 0.45;
+  const EASE_MS = 800;
+  // While thinking: the breath runs at 85% speed and swings 70% as far, and the
+  // colours keep half their speed — the light rests, it never freezes.
+  const REST_SLOWER = 0.15;
+  const REST_SHALLOWER = 0.3;
+  const REST_FLOW = 0.5;
 
   const mod = (a, b) => ((a % b) + b) % b;
 
@@ -51,8 +53,9 @@
 
   /**
    * The clock at `t`. `rest` eases from 0 (working) to 1 (thinking); the flow
-   * advances at 1 - rest and the breath at 1 - REST_SLOWER * rest, so both
-   * positions are the exact integral of an exponential approach.
+   * advances at 1 - (1 - REST_FLOW) * rest and the breath at
+   * 1 - REST_SLOWER * rest, so both positions are the exact integral of an
+   * exponential approach.
    */
   function sample(clock, t) {
     const dt = Math.max(0, t - clock.at);
@@ -62,7 +65,7 @@
     const rested = to * dt + (clock.rest - to) * EASE_MS * (1 - k);
     return {
       rest,
-      flow: clock.flow + dt - rested,
+      flow: clock.flow + dt - (1 - REST_FLOW) * rested,
       breath: clock.breath + dt - REST_SLOWER * rested
     };
   }

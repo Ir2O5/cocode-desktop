@@ -39,8 +39,13 @@ for (const file of files) {
 
 global.window = {};
 require(path.join(ROOT, 'src/renderer/i18n-en.js'));
+const mainCatalog = require(path.join(ROOT, 'src/main/i18n.cjs')).EN;
 const rendererKeys = new Set(Object.keys(window.I18N_EN));
-const mainKeys = new Set(Object.keys(require(path.join(ROOT, 'src/main/i18n.cjs')).EN));
+const mainKeys = new Set(Object.keys(mainCatalog));
+const variables = (s) => [...new Set(s.match(/\{\w+\}/g) || [])].sort().join(',');
+const invalidTranslations = [window.I18N_EN, mainCatalog].flatMap((catalog) =>
+  Object.entries(catalog).filter(([key, value]) =>
+    typeof value !== 'string' || !value.trim() || variables(key) !== variables(value)).map(([key]) => key));
 const literal = (quote, body) => vm.runInNewContext('(' + quote + body + quote + ')');
 
 function scan(dir, keys, re, skip) {
@@ -74,5 +79,7 @@ for (const item of syntax.slice(0, 20)) console.log(`  ${item.file}: ${item.erro
 console.log(`i18n missing: renderer ${rendererMissing.length}, main ${mainMissing.length}${syntaxOnly ? ' (not enforced with --syntax-only)' : ''}`);
 for (const item of [...rendererMissing, ...mainMissing].slice(0, 30)) console.log(`  ${item.file}: ${JSON.stringify(item.key).slice(0, 120)}`);
 
-if (syntax.length || (!syntaxOnly && (rendererMissing.length || mainMissing.length))) process.exit(1);
+console.log(`English entries: renderer ${rendererKeys.size}, main ${mainKeys.size}; invalid strings/placeholders: ${invalidTranslations.length}`);
+for (const key of invalidTranslations.slice(0, 20)) console.log(`  ${JSON.stringify(key)}`);
+if (syntax.length || (!syntaxOnly && (rendererMissing.length || mainMissing.length || invalidTranslations.length))) process.exit(1);
 console.log('sources ok');

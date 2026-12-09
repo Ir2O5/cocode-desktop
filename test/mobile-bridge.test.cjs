@@ -4,7 +4,7 @@
 
 const assert = require('assert');
 const { MobileBridge } = require('../src/main/mobile-bridge.cjs');
-const { approvalResult } = require('../src/main/mobile-approvals.cjs');
+const { approvalResult, approvalView } = require('../src/main/mobile-approvals.cjs');
 
 async function main() {
   // ---- pure result shapes -------------------------------------------------
@@ -20,6 +20,15 @@ async function main() {
     approvalResult('mcpServer/elicitation/request', {}, 'decline'),
     { action: 'decline', content: null, _meta: null }
   );
+  const mcp = 'mcpServer/elicitation/request';
+  const form = { mode: 'form', requestedSchema: { type: 'object', properties: { choice: { type: 'string' } } } };
+  for (const desktopOnly of [form, { mode: 'url', url: 'https://example.test/' }]) {
+    assert.deepStrictEqual(approvalView('test', mcp, desktopOnly).actions.map((action) => action.key), ['decline', 'cancel']);
+    assert.throws(() => approvalResult(mcp, desktopOnly, 'accept'), { code: 'not_approvable' });
+    assert.deepStrictEqual(approvalResult(mcp, desktopOnly, 'decline'), { action: 'decline', content: null, _meta: null });
+  }
+  const emptyForm = { mode: 'form', requestedSchema: { type: 'object', properties: {} } };
+  assert.deepStrictEqual(approvalResult(mcp, emptyForm, 'accept'), { action: 'accept', content: {}, _meta: null });
   assert.throws(() => approvalResult('item/permissions/requestApproval', {}, 'acceptForSession'), /不支持/);
 
   // ---- a bridge with an in-memory settings file ---------------------------

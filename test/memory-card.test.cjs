@@ -52,7 +52,7 @@ test('a dismissed card is never appended', () => {
 
 test('an accepted card is built settled instead of being fixed asynchronously', () => {
   const fn = body('memoryCard');
-  assert.ok(/function memoryCard\(suggest, status, project\)/.test(fn), 'takes a status and scope');
+  assert.ok(/function memoryCard\(suggest, status, project, replaces\)/.test(fn), 'takes a status, scope and optional replacement');
   assert.ok(/status === 'accepted'/.test(fn) && /settleCard\(card, true\)/.test(fn), 'settles at construction');
   assert.ok(!/memory\.check/.test(fn), 'no post-render check that morph can undo');
 });
@@ -65,7 +65,7 @@ test('status is cached and in-flight requests are shared', () => {
 });
 
 test('the render path uses the state-aware append', () => {
-  assert.ok(/appendMemoryCard\(node, parsed\.suggest\)/.test(THREAD), 'agentMessage uses appendMemoryCard');
+  assert.ok(/appendMemoryCard\(node, parsed\.suggest, parsed\.replaces\)/.test(THREAD), 'agentMessage uses appendMemoryCard');
   assert.ok(!/node\.appendChild\(memoryCard\(parsed\.suggest\)\)/.test(THREAD), 'old direct append removed');
 });
 

@@ -533,7 +533,7 @@ class BrowserAgent {
     const granted = this.sessionGrants.get(threadId);
     if (granted && granted.has(host)) return true;
     const id = `ba_${process.pid}_${++this.seq}`;
-    const question = this.t('AI 想在内置浏览器中打开 {0} 并替你操作这个网页。\n\n它会在右侧栏后台运行，不会抢走焦点；你随时可以打开右侧栏看它正在做什么。页面内容和截图会提供给模型。允许吗？', host);
+    const question = this.t('AI 想在内置浏览器中打开 {0} 并替你操作这个网页。\n\n它会在右侧栏后台运行，不会抢走焦点；你随时可以打开右侧栏看它正在做什么。页面内容和截图会提供给模型。允许吗？', [host]);
     const card = {
       threadId,
       turnId: null,
@@ -745,7 +745,7 @@ class BrowserAgent {
 
   async click(guest, ref) {
     const info = await this.evaluate(guest, ELEMENT_JS(ref), { userGesture: true });
-    if (!info) throw new Error(this.t('找不到 ref={0} 的元素，请重新调用 browser_snapshot', ref));
+    if (!info) throw new Error(this.t('找不到 ref={0} 的元素，请重新调用 browser_snapshot', [ref]));
     const dbg = await this.debuggerFor(guest);
     if (dbg) {
       const x = Math.round(info.x);
@@ -755,7 +755,7 @@ class BrowserAgent {
       await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
     } else {
       const ok = await this.evaluate(guest, `(() => { const el = document.querySelector('[data-cocode-ref="${ref}"]'); if (!el) return false; el.click(); return true; })()`, { userGesture: true });
-      if (!ok) throw new Error(this.t('找不到 ref={0} 的元素，请重新调用 browser_snapshot', ref));
+      if (!ok) throw new Error(this.t('找不到 ref={0} 的元素，请重新调用 browser_snapshot', [ref]));
     }
     await sleep(600);
     return info;
@@ -763,7 +763,7 @@ class BrowserAgent {
 
   async type(guest, ref, text) {
     const focused = await this.evaluate(guest, FOCUS_JS(ref), { userGesture: true });
-    if (!focused) throw new Error(this.t('ref={0} 的元素无法聚焦', ref));
+    if (!focused) throw new Error(this.t('ref={0} 的元素无法聚焦', [ref]));
     const dbg = await this.debuggerFor(guest);
     if (dbg) {
       await dbg.sendCommand('Input.insertText', { text: String(text) });
@@ -831,16 +831,24 @@ class BrowserAgent {
   }
 
   async screenshot(guest) {
+    // capturePage reads the guest's own compositor frame: it is the fast path
+    // and keeps working while the tab is parked behind a folded panel. CDP is
+    // only the fallback, because Page.captureScreenshot can wait for a frame
+    // that a background guest never produces.
+    try {
+      const image = await timeout(guest.capturePage(), 5000, this.t('截图超时'));
+      if (image && !image.isEmpty()) {
+        return { data: image.toJPEG(72).toString('base64'), mimeType: 'image/jpeg' };
+      }
+    } catch (_) {}
     const dbg = await this.debuggerFor(guest);
     if (dbg) {
       const shot = await timeout(dbg.sendCommand('Page.captureScreenshot', {
         format: 'jpeg', quality: 72, fromSurface: true, captureBeyondViewport: false
-      }), ACTION_TIMEOUT, this.t('截图超时'));
+      }), 10000, this.t('截图超时')).catch(() => null);
       if (shot && shot.data) return { data: shot.data, mimeType: 'image/jpeg' };
     }
-    const image = await guest.capturePage();
-    if (!image || image.isEmpty()) throw new Error(this.t('截图是空的。打开右侧栏让页面显示后再试。'));
-    return { data: image.toJPEG(72).toString('base64'), mimeType: 'image/jpeg' };
+    throw new Error(this.t('截图是空的。等页面加载完再试。'));
   }
 
   async navigateGuest(guest, rawUrl) {
@@ -868,12 +876,12 @@ class BrowserAgent {
         const url = normalizeUrl(args.url);
         const allowed = await this.ensureAllowed(threadId, url);
         if (!allowed) {
-          return this.text(this.t('用户没有批准在内置浏览器中打开 {0}。不要再打开系统浏览器、cua-driver 或 Playwright 绕过这个决定；请向用户说明任务需要网页访问。', hostOf(url)), true);
+          return this.text(this.t('用户没有批准在内置浏览器中打开 {0}。不要再打开系统浏览器、cua-driver 或 Playwright 绕过这个决定；请向用户说明任务需要网页访问。', [hostOf(url)]), true);
         }
         const { rec, guest } = await this.openTab(threadId, url);
         await this.waitForLoad(guest);
         const data = await this.snapshot(guest);
-        return this.text(this.formatSnapshot(data, this.t('已在内置浏览器打开（右侧栏标签页 {0}）', rec.tabId || 'URL')));
+        return this.text(this.formatSnapshot(data, this.t('已在内置浏览器打开（右侧栏标签页 {0}）', [rec.tabId || 'URL'])));
       }
       const tab = this.tabFor(threadId);
       if (!tab) {
@@ -894,20 +902,20 @@ class BrowserAgent {
         await sleep(350);
         const after = await this.pageState(tab.guest);
         const changed = before && after && (before.url !== after.url || before.title !== after.title)
-          ? this.t('\n页面已变化：{0}（{1}）', clip(after.title, 120), clip(after.url, 300))
+          ? this.t('\n页面已变化：{0}（{1}）', [clip(after.title, 120), clip(after.url, 300)])
           : '';
         return this.text(`${done}${changed}\n${this.t('需要继续操作时重新调用 browser_snapshot 获取新的 ref。')}`);
       }
       if (name === 'browser_navigate') {
         const { state } = await this.navigateGuest(tab.guest, args.url);
         const data = await this.snapshot(tab.guest);
-        return this.text(this.formatSnapshot(data, this.t('已跳转到 {0}（{1}）', clip(state.title, 120), clip(state.url, 300))));
+        return this.text(this.formatSnapshot(data, this.t('已跳转到 {0}（{1}）', [clip(state.title, 120), clip(state.url, 300)])));
       }
       if (name === 'browser_screenshot') {
         const shot = await this.screenshot(tab.guest);
         return {
           content: [
-            { type: 'text', text: this.t('当前页面截图：{0}', clip(tab.guest.getTitle() || tab.rec.title || '', 120)) },
+            { type: 'text', text: this.t('当前页面截图：{0}', [clip(tab.guest.getTitle() || tab.rec.title || '', 120)]) },
             { type: 'image', data: shot.data, mimeType: shot.mimeType }
           ],
           isError: false
@@ -915,7 +923,7 @@ class BrowserAgent {
       }
       throw new Error(`没有这个工具：${name}`);
     } catch (err) {
-      return this.text(this.t('内置浏览器操作失败：{0}', err.message), true);
+      return this.text(this.t('内置浏览器操作失败：{0}', [err.message]), true);
     }
   }
 }

@@ -121,6 +121,14 @@ test('quotes and file references can arrive together', () => {
   assert.deepStrictEqual(plain(parsed.files), ['/tmp/report.pdf']);
 });
 
+test('the English attachment note parses into files, not bubble text', () => {
+  const raw = '看看这个\n\nAttachments (local paths, read them as needed):\n- /tmp/report.pdf\n- /tmp/陈凯.docx';
+  const parsed = parseUserMessage(raw);
+  assert.strictEqual(parsed.text, '看看这个');
+  assert.deepStrictEqual(plain(parsed.files), ['/tmp/report.pdf', '/tmp/陈凯.docx']);
+  assert.ok(!parsed.text.includes('Attachments'), 'the model-facing note is not user text');
+});
+
 test('a box annotation block is model-facing, not shown in the bubble', () => {
   const raw = '看看这个\n\n<annotations>\n批注（第 1 段）：改标题\n对应文件：/tmp/a.docx\n截图：第 1 张图片（框选区域四周各多留 14px，便于定位）\n</annotations>';
   const parsed = parseUserMessage(raw);

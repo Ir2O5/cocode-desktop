@@ -752,6 +752,14 @@
     }
     s.appendChild(settingRow(tr('发送快捷键'), tr('默认 Enter 发送、Shift+Enter 换行；选择「⌘/Ctrl+Enter 发送」后，Enter 用于换行。任一模式下，⌘/Ctrl+Enter 都会跳过排队，立即插入当前轮次。'), sendKeySeg));
 
+    s.appendChild(settingRow(tr('自动生成对话标题'), tr('发送第一条消息时，让当前模型起一个简短标题；关闭后仍用第一条消息开头作为标题。生成会多一次很小的模型调用。'), toggle(settings.autoTitle !== false, async (on) => {
+      try {
+        await save({ autoTitle: on });
+      } catch (err) {
+        toast(err.message, { kind: 'error' });
+      }
+    })));
+
     const linkSeg = h('div.segmented');
     for (const [key, label] of [['inapp', tr('应用内')], ['external', tr('默认浏览器')], ['ask', tr('每次询问')]]) {
       linkSeg.appendChild(h('button', {
@@ -1948,6 +1956,13 @@
       const actions = h('div.prompt-actions', { style: 'display:flex;gap:4px;align-items:center;flex-wrap:wrap' });
       if (item.kind === 'cobot') {
         const reset = iconAction('refresh', '恢复默认', async () => {
+          const ok = await dialog({
+            title: tr('恢复「{0}」的默认提示词？', [tr(item.label)]),
+            body: tr('这会删除你当前的修改，之后模型会使用随客户端更新的最新内置提示词。此操作不可撤销。'),
+            confirmText: tr('恢复默认'),
+            danger: true
+          });
+          if (!ok) return;
           try {
             await api.prompts.reset(item.id);
             item.exists = false;
@@ -2117,7 +2132,7 @@
     scope.append(h('option', { value: 'global', text: tr('跨项目偏好') }), h('option', { value: 'global-local', text: tr('本机偏好') }));
     for (const p of await api.projects.list()) scope.appendChild(h('option', { value: p.id, text: p.name }));
     const rows = h('div'), search = h('input.text-input', { type: 'search', placeholder: tr('查找记忆') });
-    let currentList, seq = 0;
+    let currentList, seq = 0, showArchived = false;
     const refresh = async () => {
       const run = ++seq;
       currentList = null;
@@ -2144,15 +2159,19 @@
       const query = search.value.trim().toLowerCase();
       for (const [i, n] of [...(currentList?.notes || []).entries()].reverse()) {
         if (!n.text.toLowerCase().includes(query)) continue;
-        rows.appendChild(settingRow(n.text, [n.date, n.threadId && tr('来源会话：{0}', [n.threadId])].filter(Boolean).join(' · '), h('div.row', null,
-          h('button.btn.small', { text: tr('更正'), onclick: () => edit(i) }),
+        if (n.status === 'superseded' && !showArchived) continue;
+        const meta = [n.date, n.status === 'superseded' && tr('已替换'), n.threadId && tr('来源会话：{0}', [n.threadId])].filter(Boolean).join(' · ');
+        rows.appendChild(settingRow(n.text, meta, h('div.row', null,
+          h('button.btn.small', { text: n.status === 'superseded' ? tr('恢复') : tr('更正'), onclick: () => edit(i) }),
           h('button.btn.small', { text: tr('忘记'), onclick: () => edit(i, true) }))));
       }
       if (!rows.childElementCount) rows.appendChild(h('p.settings-desc', { text: tr('没有匹配的记忆') }));
     };
     scope.onchange = refresh;
     search.oninput = paint;
-    box.append(scope, h('div.row', null, search, h('button.btn', { text: tr('添加记忆'), onclick: () => edit(null) })), rows);
+    const archivedToggle = toggle(false, (on) => { showArchived = on; paint(); });
+    box.append(scope, h('div.row', null, search, h('button.btn', { text: tr('添加记忆'), onclick: () => edit(null) })),
+      settingRow(tr('显示已替换的旧记忆'), tr('模型提议替换记忆时，旧内容会归档在这里；手动更正是直接修改这条记录。勾选后可查看或恢复。'), archivedToggle), rows);
     await refresh();
   }
 
@@ -3228,6 +3247,12 @@
     const engine = info.engine || {};
     const statusText = { ready: tr('运行中'), starting: tr('启动中'), error: tr('异常'), stopped: tr('已停止'), stopping: tr('停止中') }[engine.status] || engine.status;
     s.appendChild(settingRow(tr('版本'), null, h('span', { text: `${info.version}（${info.platform}-${info.arch}）` })));
+    const repoUrl = 'https://github.com/Ir2O5/cocode-desktop';
+    s.appendChild(settingRow(tr('开源仓库'), tr('客户端源代码、版本发布记录与问题反馈'), h('button.btn.link', {
+      type: 'button',
+      text: 'github.com/Ir2O5/cocode-desktop',
+      onclick: () => api.openExternal(repoUrl).catch((err) => toast(err.message, { kind: 'error' }))
+    })));
 
     // 更新属于「关于」，不属于上下文设置：这里是用户找版本号的地方。
     if (!root.isConnected || current !== 'about') return;
