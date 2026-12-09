@@ -58,6 +58,27 @@ CoBot 支持独立配置人设、头像、工作目录与权限范围，既可�
 
 ---
 
+## 动画演示
+
+> 浅色主题预览，录制自客户端真实 renderer；点击任意动图查看全尺寸，完整素材见 [动画演示](docs/animations/README.md)。
+
+<table>
+<tr>
+<td width="50%" align="center"><a href="docs/animations/full/light/new-message.gif"><img src="docs/animations/preview/light/new-message.gif" width="100%" alt="浅色 · 新消息气泡"></a><br><sub>新消息气泡</sub></td>
+<td width="50%" align="center"><a href="docs/animations/full/light/streaming.gif"><img src="docs/animations/preview/light/streaming.gif" width="100%" alt="浅色 · 流式回复"></a><br><sub>流式回复</sub></td>
+</tr>
+<tr>
+<td width="50%" align="center"><a href="docs/animations/full/light/panel-sidebar.gif"><img src="docs/animations/preview/light/panel-sidebar.gif" width="100%" alt="浅色 · 右侧面板与项目文件"></a><br><sub>右侧面板与项目文件</sub></td>
+<td width="50%" align="center"><a href="docs/animations/full/light/scroll-to-latest.gif"><img src="docs/animations/preview/light/scroll-to-latest.gif" width="100%" alt="浅色 · 回到最新消息"></a><br><sub>回到最新消息</sub></td>
+</tr>
+<tr>
+<td width="50%" align="center"><a href="docs/animations/full/light/glow-rainbow.gif"><img src="docs/animations/preview/light/glow-rainbow.gif" width="100%" alt="浅色 · 屏幕光晕彩虹"></a><br><sub>屏幕光晕 · 彩虹 · <a href="docs/animations/full/light/glow-rainbow.mp4">MP4</a></sub></td>
+<td width="50%" align="center"><a href="docs/animations/full/light/glow-orange.gif"><img src="docs/animations/preview/light/glow-orange.gif" width="100%" alt="浅色 · 屏幕光晕琥珀"></a><br><sub>屏幕光晕 · 琥珀 · <a href="docs/animations/full/light/glow-orange.mp4">MP4</a></sub></td>
+</tr>
+</table>
+
+---
+
 ## 主要功能
 
 ### 多引擎接入与会话切换

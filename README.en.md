@@ -58,6 +58,27 @@ CoBots have independent personas, avatars, workspaces, and permission boundaries
 
 ---
 
+## Animation Demos
+
+> Light-theme previews captured from the real client renderer. Click any image for the full-size GIF; the complete assets are in [Animation demos](docs/animations/README.md).
+
+<table>
+<tr>
+<td width="50%" align="center"><a href="docs/animations/full/light/new-message.gif"><img src="docs/animations/preview/light/new-message.gif" width="100%" alt="Light · new message bubble"></a><br><sub>New message bubble</sub></td>
+<td width="50%" align="center"><a href="docs/animations/full/light/streaming.gif"><img src="docs/animations/preview/light/streaming.gif" width="100%" alt="Light · streaming reply"></a><br><sub>Streaming reply</sub></td>
+</tr>
+<tr>
+<td width="50%" align="center"><a href="docs/animations/full/light/panel-sidebar.gif"><img src="docs/animations/preview/light/panel-sidebar.gif" width="100%" alt="Light · right panel and project files"></a><br><sub>Right panel &amp; project files</sub></td>
+<td width="50%" align="center"><a href="docs/animations/full/light/scroll-to-latest.gif"><img src="docs/animations/preview/light/scroll-to-latest.gif" width="100%" alt="Light · jump to latest"></a><br><sub>Jump to latest</sub></td>
+</tr>
+<tr>
+<td width="50%" align="center"><a href="docs/animations/full/light/glow-rainbow.gif"><img src="docs/animations/preview/light/glow-rainbow.gif" width="100%" alt="Light · screen glow rainbow"></a><br><sub>Screen glow · rainbow · <a href="docs/animations/full/light/glow-rainbow.mp4">MP4</a></sub></td>
+<td width="50%" align="center"><a href="docs/animations/full/light/glow-orange.gif"><img src="docs/animations/preview/light/glow-orange.gif" width="100%" alt="Light · screen glow amber"></a><br><sub>Screen glow · amber · <a href="docs/animations/full/light/glow-orange.mp4">MP4</a></sub></td>
+</tr>
+</table>
+
+---
+
 ## Features
 
 ### Multi-Engine Support & Handoff
