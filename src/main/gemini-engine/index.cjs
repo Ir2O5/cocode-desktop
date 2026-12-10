@@ -24,10 +24,42 @@ const IMAGE_JPEG_QUALITY = 85;
 let nativeImage;
 try { ({ nativeImage } = require('electron')); } catch (_) {}
 
+const IMAGE_CACHE_MAX = 24;
+const IMAGE_CACHE_CHARS_MAX = 64 * 1024 * 1024;
+const IMAGE_CACHE = new Map();
+let imageCacheChars = 0;
+
+function cachedImagePart(key) {
+  const hit = IMAGE_CACHE.get(key);
+  if (!hit) return null;
+  IMAGE_CACHE.delete(key);
+  IMAGE_CACHE.set(key, hit);
+  return hit;
+}
+
+function rememberImagePart(key, part) {
+  if (part.data.length > IMAGE_CACHE_CHARS_MAX / 4) return;
+  while (IMAGE_CACHE.size >= IMAGE_CACHE_MAX || imageCacheChars + part.data.length > IMAGE_CACHE_CHARS_MAX) {
+    const first = IMAGE_CACHE.entries().next().value;
+    if (!first) break;
+    IMAGE_CACHE.delete(first[0]);
+    imageCacheChars -= first[1].data.length;
+  }
+  IMAGE_CACHE.set(key, part);
+  imageCacheChars += part.data.length;
+}
+
 function imagePartFromPath(p) {
   try {
     const ext = path.extname(p).slice(1).toLowerCase().replace('jpg', 'jpeg');
-    const size = fs.statSync(p).size;
+    const st = fs.statSync(p);
+    const size = st.size;
+    const key = `${p}\0${size}\0${st.mtimeMs}`;
+    if (size > MAX_RAW_IMAGE_BYTES) {
+      const hit = cachedImagePart(key);
+      if (hit) return hit;
+    }
+    let part = null;
     if (size > MAX_RAW_IMAGE_BYTES && nativeImage) {
       const img = nativeImage.createFromPath(p);
       if (img && !img.isEmpty()) {
@@ -42,12 +74,16 @@ function imagePartFromPath(p) {
           : img;
         const jpeg = out.toJPEG(IMAGE_JPEG_QUALITY);
         if (jpeg && jpeg.length && jpeg.length <= MAX_INLINE_IMAGE_BYTES) {
-          return { type: 'image', mimeType: 'image/jpeg', data: jpeg.toString('base64') };
+          part = { type: 'image', mimeType: 'image/jpeg', data: jpeg.toString('base64') };
         }
       }
     }
-    if (size > MAX_INLINE_IMAGE_BYTES) return null;
-    return { type: 'image', mimeType: `image/${ext}`, data: fs.readFileSync(p).toString('base64') };
+    if (!part) {
+      if (size > MAX_INLINE_IMAGE_BYTES) return null;
+      part = { type: 'image', mimeType: `image/${ext}`, data: fs.readFileSync(p).toString('base64') };
+    }
+    if (size > MAX_RAW_IMAGE_BYTES) rememberImagePart(key, part);
+    return part;
   } catch (_) {
     return null;
   }
@@ -1091,7 +1127,8 @@ class GeminiEngine extends EventEmitter {
     if (userItem) this.emit('notification', 'item/completed', { threadId: t.id, turnId, item: userItem });
 
     this.prompting.add(st);
-    entry.conn.request('session/prompt', { sessionId: acpId, prompt, _meta: { cocodeThreadId: t.id } }, 0)
+    let busyRetry = false;
+    const deliver = () => entry.conn.request('session/prompt', { sessionId: acpId, prompt, _meta: { cocodeThreadId: t.id } }, 0)
       .then((res) => {
         this.prompting.delete(st);
         if (res?._meta?.cocodeRecycleWhenIdle === true) entry.recycleWhenIdle = true;
@@ -1117,6 +1154,16 @@ class GeminiEngine extends EventEmitter {
       .catch((err) => {
         this.prompting.delete(st);
         if (this.state.get(t.id) !== st) return;
+        // The fixed-account pool can briefly answer 409 while its bound slot
+        // is full. One short backoff is safe: no output has started yet.
+        if (!st.cancelled && !busyRetry && (err.code === 409 || /bound account busy/i.test(String(err.message || '')))) {
+          busyRetry = true;
+          this.prompting.add(st);
+          return new Promise((resolve) => setTimeout(resolve, 5000)).then(() => {
+            if (this.state.get(t.id) !== st || st.cancelled) { this.prompting.delete(st); return; }
+            return deliver();
+          });
+        }
         if (!st.cancelled && err.code === 413) {
           return this._finishTurn(t.id, 'failed', {
             code: 'payload_too_large',
@@ -1149,8 +1196,8 @@ class GeminiEngine extends EventEmitter {
           ? 'Gemini 的上游响应在传输中断开。已保留收到的内容，可以继续当前对话。'
           : err.message;
         this._finishTurn(t.id, st.cancelled ? 'interrupted' : 'failed', { ...(disconnected ? { code: 'stream_disconnected' } : {}), message });
-      })
-      .finally(() => { entry.busy = Math.max(0, entry.busy - 1); });
+      });
+    deliver().finally(() => { entry.busy = Math.max(0, entry.busy - 1); });
 
     return { turn: { id: turnId, status: 'inProgress', items: [] } };
   }
