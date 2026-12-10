@@ -454,15 +454,46 @@ class Updater {
     // A stale cache still shows the dot immediately; the timer refreshes it.
     this._publish();
     if (Date.now() - this.lastCheck > CHECK_INTERVAL_MS) this.check().catch(() => {});
-    this.timer = setInterval(() => this.check().catch(() => {}), CHECK_INTERVAL_MS);
-    if (this.timer.unref) this.timer.unref();
+    this._scheduleDailyCheck();
     this.autoTimer = setInterval(() => this.autoTick().catch(() => {}), AUTO_POLL_MS);
     if (this.autoTimer.unref) this.autoTimer.unref();
     this.autoTick().catch(() => {});
   }
 
+  _scheduleDailyCheck() {
+    if (this.timer) clearTimeout(this.timer);
+    const now = new Date();
+    const next = new Date(now);
+    next.setHours(5, 0, 0, 0);
+    if (next <= now) next.setDate(next.getDate() + 1);
+    this.timer = setTimeout(() => {
+      this.check().catch(() => {});
+      this._scheduleDailyCheck();
+    }, Math.max(1000, next - now));
+    if (this.timer.unref) this.timer.unref();
+  }
+
+  /**
+   * Server-initiated urgent update. Delivered through the existing 90s notice
+   * poll; silent by design. It only stages the package — the normal idle policy
+   * (10 minutes without an active request) decides when to restart.
+   */
+  async applyPush(signal) {
+    if (!signal || !this._autoEnabled()) return;
+    const version = String(signal.version || '');
+    if (!parseVersion(version) || compareVersions(version, this.current) <= 0) return;
+    if (signal.urgent !== true) return;
+    if (this.pending || this.installPromise) return;
+    try {
+      await this.check();
+      if (this.state().available && this._selfInstallable()) {
+        await this.install({ automatic: true });
+      }
+    } catch (_) {}
+  }
+
   stop() {
-    if (this.timer) clearInterval(this.timer);
+    if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     if (this.autoTimer) clearInterval(this.autoTimer);
     this.autoTimer = null;

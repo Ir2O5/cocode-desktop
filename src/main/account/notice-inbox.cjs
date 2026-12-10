@@ -22,10 +22,11 @@ function normalize(data) {
 }
 
 class AccountNoticeInbox {
-  constructor({ scope, request, onChange, clock = Date.now }) {
+  constructor({ scope, request, onChange, onUpdate, clock = Date.now }) {
     this.scope = scope;
     this.request = request;
     this.onChange = onChange;
+    this.onUpdate = onUpdate;
     this.clock = clock;
     this.slot = null;
     this.timer = null;
@@ -60,6 +61,9 @@ class AccountNoticeInbox {
       try {
         const data = await this.request(slot.key, action);
         if (this._current() !== slot) return;
+        if (data && data.update) {
+          try { this.onUpdate?.(data.update); } catch (_) {}
+        }
         const list = normalize(data);
         if (JSON.stringify(slot.entries) !== JSON.stringify(list)) {
           slot.entries = list;

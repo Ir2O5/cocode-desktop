@@ -206,10 +206,10 @@ test('staged payload tampering is rejected before helper launch', async () => {
 });
 
 test('idle predicate covers each engine, pending starts, approvals and background work', () => {
-  const base = { powerMonitor: { getSystemIdleTime: () => 60 } };
+  const base = { powerMonitor: { getSystemIdleTime: () => 600 } };
   assert.strictEqual(isUpdateIdle(base), true);
   for (const patch of [
-    { powerMonitor: { getSystemIdleTime: () => 59 } }, { requests: 1 }, { quitting: true },
+    { powerMonitor: { getSystemIdleTime: () => 599 } }, { requests: 1 }, { quitting: true },
     { engine: { activeTurns: new Map([['a', 'b']]) } },
     { engine: { client: { pending: new Map([['a', {}]]) } } },
     { engine: { requestsInFlight: 1 } },

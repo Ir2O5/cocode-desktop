@@ -3283,7 +3283,7 @@
       }
     });
     s.appendChild(settingRow(tr('软件更新'), tr('后台每 24 小时检查一次；有新版本时设置入口和这里的「关于」会显示红点，打开本页就清除。'), h('div.setting-inline', null, checkBtn)));
-    s.appendChild(settingRow(tr('自动更新'), tr('开启后在后台下载更新，无运行中的任务且设备空闲一分钟后自动安装并重启；关闭后仅提醒。'), toggle(settings.autoUpdate, (on) => save({ autoUpdate: on }))));
+    s.appendChild(settingRow(tr('自动更新'), tr('开启后每天凌晨 5 点检查更新并在后台下载；连续 10 分钟没有活跃请求且没有运行中的任务时自动安装并重启；关闭后仅提醒。'), toggle(settings.autoUpdate, (on) => save({ autoUpdate: on }))));
     updatePaint = paintUpdate;
     paintUpdate(updateSnapshot || { current: info.version });
     try {

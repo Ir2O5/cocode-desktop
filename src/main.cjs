@@ -159,6 +159,7 @@ let geminiWindowsNoticeShown = false;
 let backgroundShells = null;
 let updater = null;
 let updateRequests = 0;
+let lastActivityAt = Date.now();
 let capabilities = null;
 let notifications = null;
 let accountNoticeInbox = null;
@@ -1337,7 +1338,8 @@ function registerIpc() {
     getServer: () => loadSettings().account.serverUrl,
     isAuto: () => Boolean(loadSettings().autoUpdate),
     isIdle: () => isUpdateIdle({ powerMonitor, engine, claude, gemini, automations, backgroundShells,
-      pluginLlm, pluginQuestions, nativeTools, renderQueue, pluginInstaller, requests: updateRequests, quitting }),
+      pluginLlm, pluginQuestions, nativeTools, renderQueue, pluginInstaller, requests: updateRequests,
+      lastActivityAt, quitting }),
     requestQuit: requestUpdateQuit,
     send,
     t
@@ -1702,6 +1704,7 @@ function registerIpc() {
     }
     finally {
       updateRequests--;
+      lastActivityAt = Date.now();
       endPowerRequest?.();
       if (threadId) {
         const n = startingTurns.get(threadId) - 1;
@@ -2620,6 +2623,7 @@ app.whenReady().then(async () => {
   accountNoticeInbox = new AccountNoticeInbox({
     scope: () => loadSettings().authMode === 'account' ? accountManager.noticeScope() : null,
     request: (scope, action) => accountManager.accountNotices(scope, action),
+    onUpdate: (signal) => updater?.applyPush(signal),
     onChange: (entries) => notifications.setAccountEntries(entries)
   });
   retryGuard = new RetryGuard({ engine, getSettings: loadSettings });

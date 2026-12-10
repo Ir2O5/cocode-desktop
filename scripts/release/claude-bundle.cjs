@@ -34,7 +34,10 @@ function claudeBundle(context) {
   const tool = manifest.tools.find((entry) => entry.id === 'opencode');
   const expected = config.tools.find((entry) => entry.id === 'opencode');
   const file = tool && tool.files && tool.files[target];
-  const expectedUrl = expected && `opencode/${expected.version}/${(expected.assets || {})[target] || ''}`;
+  const asset = (expected && (expected.assets || {})[target]) || '';
+  const revision = (expected && expected.revision) ? `-${expected.revision}` : '';
+  const patched = asset.replace(/(\.zip|\.tar\.gz)$/, `${revision}$1`);
+  const expectedUrl = expected && `opencode/${expected.version}/${patched}`;
   if (!file) {
     throw new Error(`Missing Claude engine bundle for ${target}; build the patched opencode and put it in native-tools/out/opencode/`);
   }

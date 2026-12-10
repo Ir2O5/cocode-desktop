@@ -2010,6 +2010,7 @@ window.I18N_EN = {
   "还有任务正在运行，立即重启会中断这些任务。确定现在重启吗？": "Tasks are still running. Restarting will interrupt them. Restart now?",
   "重启失败：{0}": "Restart failed: {0}",
   "开启后在后台下载更新，无运行中的任务且设备空闲一分钟后自动安装并重启；关闭后仅提醒。": "When on, updates download in the background and install with a restart once no task is running and the device has been idle for a minute. When off, you are only notified.",
+  "开启后每天凌晨 5 点检查更新并在后台下载；连续 10 分钟没有活跃请求且没有运行中的任务时自动安装并重启；关闭后仅提醒。": "When on, checks for updates daily at 05:00 and downloads them in the background; installs with a restart after 10 minutes without an active request and no running task. When off, you are only notified.",
   "在这里建立新项目": "Create a new project here",
   "为不同任务建立项目，选择各自的工作文件夹，文件和对话更好整理。": "Create projects for different tasks and choose their working folders to keep files and conversations organized.",
   "也可以调整思考强度：想要更快选低一点，更深入选高一点。": "You can also set the thinking depth: lower for speed, higher for deeper answers.",
