@@ -26,6 +26,10 @@ const TOOL_ITEM_TYPES = new Set([
   'commandExecution',
   'fileChange',
   'mcpToolCall',
+  // Codex reports custom/MCP-backed tools as dynamicToolCall. It was missing
+  // here, so a long-running dynamic tool looked like a silent turn and the
+  // watchdog interrupted healthy work after ten minutes.
+  'dynamicToolCall',
   'webSearch',
   'imageGeneration',
   'collabToolCall'
