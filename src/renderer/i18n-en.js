@@ -2907,5 +2907,13 @@ Object.assign(window.I18N_EN, {
   "发现新版本 {0}（当前 {1}）": "New version {0} available (current {1})",
   "已是最新版本（{0}）": "You're on the latest version ({0})",
   "当前版本 {0}": "Current version {0}",
-  "立即更新": "Update now"
+  "立即更新": "Update now",
+  "重新生成配置并让引擎重新加载 MCP，新会话生效": "Regenerate the config and reload MCP in the engine; new sessions will use it.",
+  "{0}<span>重新加载</span>": "{0}<span>Reload</span>",
+  "配置文件中的服务器": "Servers in the config file",
+  "config.user.toml": "config.user.toml",
+  "内置": "Built-in",
+  "配置文件：{0}": "Config file: {0}",
+  "用户覆盖：{0}": "User override: {0}",
+  "已重新加载 MCP：{0} 个连接器。新会话会使用最新配置。": "Reloaded MCP: {0} connectors. New sessions will use the latest config."
 });
