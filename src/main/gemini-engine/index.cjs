@@ -13,6 +13,46 @@ const { unifiedDiff } = require('./unified-diff.cjs');
 const { acpModel } = require('../gemini-effort.cjs');
 const { ToolBudget, PROFILES, LOOP_NUDGE_PROMPT, stopError } = require('../tool-budget.cjs');
 
+// Inline images above this size are re-encoded before they enter the ACP
+// prompt. Without this a handful of 4K screenshots can exceed V8's maximum
+// string length while the JSON-RPC message is being serialized.
+const MAX_RAW_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_INLINE_IMAGE_BYTES = 20 * 1024 * 1024;
+const MAX_TOTAL_IMAGE_CHARS = 96 * 1024 * 1024;
+const IMAGE_MAX_EDGE = 2048;
+const IMAGE_JPEG_QUALITY = 85;
+let nativeImage;
+try { ({ nativeImage } = require('electron')); } catch (_) {}
+
+function imagePartFromPath(p) {
+  try {
+    const ext = path.extname(p).slice(1).toLowerCase().replace('jpg', 'jpeg');
+    const size = fs.statSync(p).size;
+    if (size > MAX_RAW_IMAGE_BYTES && nativeImage) {
+      const img = nativeImage.createFromPath(p);
+      if (img && !img.isEmpty()) {
+        const { width, height } = img.getSize();
+        const longest = Math.max(width, height);
+        const out = longest > IMAGE_MAX_EDGE
+          ? img.resize({
+            width: Math.max(1, Math.round(width * IMAGE_MAX_EDGE / longest)),
+            height: Math.max(1, Math.round(height * IMAGE_MAX_EDGE / longest)),
+            quality: 'good'
+          })
+          : img;
+        const jpeg = out.toJPEG(IMAGE_JPEG_QUALITY);
+        if (jpeg && jpeg.length && jpeg.length <= MAX_INLINE_IMAGE_BYTES) {
+          return { type: 'image', mimeType: 'image/jpeg', data: jpeg.toString('base64') };
+        }
+      }
+    }
+    if (size > MAX_INLINE_IMAGE_BYTES) return null;
+    return { type: 'image', mimeType: `image/${ext}`, data: fs.readFileSync(p).toString('base64') };
+  } catch (_) {
+    return null;
+  }
+}
+
 // ACP stream shapes, for diagnosing "no thinking shown": one line per update
 // kind, never the text itself. Trimmed to the last few hundred lines.
 const UPDATE_LOG = path.join(os.homedir(), '.codex-agent', 'engines', 'gemini', 'updates.log');
@@ -972,15 +1012,23 @@ class GeminiEngine extends EventEmitter {
 
   _promptFrom(input) {
     const prompt = [];
+    let imageChars = 0;
     for (const c of input || []) {
       if (c.type === 'text' && c.text) prompt.push({ type: 'text', text: c.text });
       else if (c.type === 'localImage' || c.type === 'image') {
         const p = c.path;
         if (!p) continue;
-        try {
-          const ext = path.extname(p).slice(1).toLowerCase().replace('jpg', 'jpeg');
-          prompt.push({ type: 'image', mimeType: `image/${ext}`, data: fs.readFileSync(p).toString('base64') });
-        } catch (_) {}
+        const part = imagePartFromPath(p);
+        if (!part) {
+          prompt.push({ type: 'text', text: `[image skipped: ${path.basename(p)} could not be attached]` });
+          continue;
+        }
+        if (imageChars + part.data.length > MAX_TOTAL_IMAGE_CHARS) {
+          prompt.push({ type: 'text', text: '[remaining images skipped: this message has too many images]' });
+          break;
+        }
+        imageChars += part.data.length;
+        prompt.push(part);
       }
     }
     if (!prompt.length) prompt.push({ type: 'text', text: '' });
@@ -1725,4 +1773,4 @@ class GeminiEngine extends EventEmitter {
   }
 }
 
-module.exports = { GeminiEngine, mergeMessageChunks, permissionVerdict };
+module.exports = { GeminiEngine, imagePartFromPath, mergeMessageChunks, permissionVerdict };
