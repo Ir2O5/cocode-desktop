@@ -238,7 +238,9 @@ function prepareHome(appSettings, sessionModelRouting = false) {
       // The antigravity container returns no googleSearch grounding, so
       // google_web_search fails on every call. Hide it; the model uses the
       // shell's `websearch`, which tries Exa first and falls back to Bing RSS.
-      exclude: [...new Set([...((settings.tools || {}).exclude || []), 'google_web_search', 'update_topic'])]
+      // read_many_files turns one folder reference into every file at once
+      // (gemini-cli#22446); the model must read files in small batches.
+      exclude: [...new Set([...((settings.tools || {}).exclude || []), 'google_web_search', 'update_topic', 'read_many_files'])]
     }
   };
   if (Object.keys(agents).length) next.agents = agents;
@@ -333,7 +335,7 @@ function systemSettings() {
     general: { checkpointing: { enabled: false } },
     tools: {
       sandbox: false,
-      exclude: ['google_web_search', 'update_topic']
+      exclude: ['google_web_search', 'update_topic', 'read_many_files']
     }
   };
 }

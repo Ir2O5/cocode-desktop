@@ -240,6 +240,7 @@ test('google_web_search is excluded and the context points at the shell search',
   const runtime = require('../src/main/gemini-engine/runtime.cjs');
   const text = fs.readFileSync(path.join(__dirname, '..', 'src/main/gemini-engine/runtime.cjs'), 'utf-8');
   assert.ok(/exclude: .*google_web_search/.test(text), 'the tool the gateway cannot serve is excluded');
+  assert.ok(/exclude: .*read_many_files/.test(text), 'folder-wide reads are disabled at the tool layer');
   assert.ok(text.includes('Use the shell command `websearch`'));
   assert.ok(typeof runtime.writeContext === 'function');
 });
