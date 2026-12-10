@@ -103,6 +103,38 @@ function syncCopy(file, source) {
   return true;
 }
 
+// One-shot migration for the Gemini prompt fix (batch folder reads / 64 MB
+// upload limit). Refresh the Gemini copies once, even when the user edited
+// them, and keep a backup beside each file. Bump FORCE_REFRESH_ID only when
+// another forced refresh is intended; later releases leave it unchanged, so
+// this overwrite never runs twice.
+const FORCE_REFRESH_ID = 1;
+const FORCED_GEMINI_COPIES = [
+  ['models/gemini.md', 'gemini.md'],
+  ['models/gemini.base.md', 'gemini.core.md']
+];
+
+function forceRefreshGeminiCopies() {
+  const state = copyState();
+  if (state.forcedRefresh === FORCE_REFRESH_ID) return false;
+  let changed = false;
+  for (const [copy, builtin] of FORCED_GEMINI_COPIES) {
+    const file = path.join(USER_DIR, copy);
+    const source = path.join(BUILTIN_MODELS, builtin);
+    if (!fs.existsSync(file) || !fs.existsSync(source)) continue;
+    const sourceBuf = fs.readFileSync(source);
+    if (digest(fs.readFileSync(file)) !== digest(sourceBuf)) {
+      fs.copyFileSync(file, `${file}.bak-forced-${FORCE_REFRESH_ID}`);
+      fs.copyFileSync(source, file);
+      changed = true;
+    }
+    state.files[copy] = digest(sourceBuf);
+  }
+  state.forcedRefresh = FORCE_REFRESH_ID;
+  saveCopyState(state);
+  return changed;
+}
+
 function mounted(settings, id) {
   const m = (settings && settings.promptMounts) || {};
   if (id === 'system') return m.system !== false;
@@ -314,6 +346,7 @@ module.exports = {
   ensureFolder,
   materialize,
   materializeAll,
+  forceRefreshGeminiCopies,
   isUnmodifiedCopy,
   reset,
   readPrompt

@@ -171,6 +171,25 @@ test('prompt mount switches are persisted through settings normalization', () =>
   settings.updateSettings({ promptMounts: { system: true, models: { claude: true } } });
 });
 
+test('the Gemini prompt copies are force-refreshed exactly once', () => {
+  fs.mkdirSync(userModels, { recursive: true });
+  const gemini = path.join(userModels, 'gemini.md');
+  const base = path.join(userModels, 'gemini.base.md');
+  fs.writeFileSync(gemini, 'OLD CUSTOM GEMINI');
+  fs.writeFileSync(base, 'OLD CUSTOM BASE');
+  assert.strictEqual(store.forceRefreshGeminiCopies(), true);
+  const builtinGemini = fs.readFileSync(path.join(__dirname, '../src/main/prompts/models/gemini.md'), 'utf-8');
+  const builtinBase = fs.readFileSync(path.join(__dirname, '../src/main/prompts/models/gemini.core.md'), 'utf-8');
+  assert.strictEqual(fs.readFileSync(gemini, 'utf-8'), builtinGemini);
+  assert.strictEqual(fs.readFileSync(base, 'utf-8'), builtinBase);
+  assert.strictEqual(fs.readFileSync(gemini + '.bak-forced-1', 'utf-8'), 'OLD CUSTOM GEMINI');
+  assert.strictEqual(fs.readFileSync(base + '.bak-forced-1', 'utf-8'), 'OLD CUSTOM BASE');
+  // The marker makes this a one-release migration: later launches keep edits.
+  fs.writeFileSync(gemini, 'NEW CUSTOM GEMINI');
+  assert.strictEqual(store.forceRefreshGeminiCopies(), false);
+  assert.strictEqual(fs.readFileSync(gemini, 'utf-8'), 'NEW CUSTOM GEMINI');
+});
+
 let passed = 0;
 cases.forEach(({ name, fn }) => {
   try { fn(); passed++; console.log(`  ok  ${name}`); }

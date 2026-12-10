@@ -2461,6 +2461,10 @@ process.on('unhandledRejection', (err) => {
 
 app.whenReady().then(async () => {
   ensureAppDirs();
+  // One release only: replace the old Gemini prompt copies (including edited
+  // ones, with a .bak-forced-1 backup) so the batch-read fix reaches everyone.
+  // Packaged builds only: a dev run must not consume the one-shot marker.
+  if (app.isPackaged) promptStore.forceRefreshGeminiCopies();
   // Warm the skill catalog while the window is still settling: the discover
   // panel then opens on a list instead of a spinner. The 6-hour cache turns
   // this into a no-op on most launches.
