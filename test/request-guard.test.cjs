@@ -218,5 +218,19 @@ test('Gemini inline images are collected and trimmed by the lossy guard', () => 
   assert.ok(parts[parts.length - 1].inlineData, 'newest image survives');
 });
 
+test('Gemini function responses are truncated only in lossy mode', () => {
+  const value = {
+    contents: [{ role: 'user', parts: [{ functionResponse: {
+      name: 'read_file', response: { output: 'x'.repeat(HARD_LIMIT_BYTES + 8192) } } }] }]
+  };
+  const raw = encode(value);
+  const keep = shrinkRequest(raw, 'application/json', { keepContent: true });
+  assert.strictEqual(keep.stats, null, 'preserve mode must not rewrite history');
+  const lossy = shrinkRequest(raw, 'application/json', { keepContent: false });
+  assert.ok(lossy.stats && lossy.stats.truncated === 1, `truncated=${lossy.stats && lossy.stats.truncated}`);
+  const out = JSON.parse(lossy.buffer.toString('utf8')).contents[0].parts[0].functionResponse.response.output;
+  assert.ok(out.length < HARD_LIMIT_BYTES && out.includes('truncated'));
+});
+
 console.log(`\n${passed} passed, ${failures.length} failed`);
 process.exit(failures.length ? 1 : 0);

@@ -176,6 +176,17 @@ function collectToolOutputs(root) {
       found.push({ type: 'tool', get content() { return node.content; }, set content(v) { node.content = v; } });
       return;
     }
+    // Gemini native tool results: parts[].functionResponse.response.<field>.
+    const fr = node.functionResponse || node.function_response;
+    if (fr && fr.response && typeof fr.response === 'object' && !Array.isArray(fr.response)) {
+      for (const key of Object.keys(fr.response)) {
+        const value = fr.response[key];
+        if (typeof value === 'string' && value.length > TOOL_OUTPUT_KEEP_CHARS) {
+          found.push({ type: 'function_response', get output() { return fr.response[key]; }, set output(v) { fr.response[key] = v; } });
+        }
+      }
+      return;
+    }
     for (const key of Object.keys(node)) visit(node[key]);
   };
   visit(root);
