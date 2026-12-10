@@ -30,7 +30,8 @@ const { loadSettings } = require('../settings.cjs');
 const { readCatalogSlugs, resolveCatalogSlug } = require('../model-catalog.cjs');
 
 // The CoCode account gateway applies this limit after decompressing the body.
-const COCODE_GEMINI_REQUEST_LIMIT = 32 * 1024 * 1024;
+// Keep in sync with COCODE_MAX_BODY_BYTES (server default: 32 MB).
+const COCODE_GEMINI_REQUEST_LIMIT = 64 * 1024 * 1024;
 const GEMINI_PAYLOAD_WARNING_FRACTION = 3 / 8; // warn at 12 MiB for the account gateway
 const GEMINI_NATIVE_REQUEST = /^\/v1beta\/models\/([a-z0-9_.%/-]+):(?:streamGenerateContent|generateContent|countTokens)$/i;
 
