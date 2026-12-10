@@ -534,6 +534,16 @@ class GatewayProxy {
       );
     }
     let full = shrunk.buffer;
+    if (limit && full?.length > limit) {
+      // A long tool loop can still exceed the cap after per-image resizing.
+      // Drop the oldest inline images (stashed on disk) so the turn runs
+      // instead of dying with 413; the newest KEEP_IMAGES stay attached.
+      const trimmed = shrinkRequest(guarded, req.headers['content-type'], { keepContent: false });
+      if (trimmed.buffer.length < full.length) {
+        full = trimmed.buffer;
+        console.log(`[request-guard] Gemini over limit: ${full.length} bytes after dropping old images`);
+      }
+    }
     if (limit && full?.length > limit) return rejectPayload(full.length);
     if (limit && full?.length >= limit * GEMINI_PAYLOAD_WARNING_FRACTION && req.headers[SESSION_HEADER]) {
       try { this.onGeminiPayload?.(req.headers[SESSION_HEADER], full.length, limit); } catch (_) {}
