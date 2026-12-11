@@ -2,7 +2,7 @@
   "name": "codex-agent-desktop",
   "productName": "CoCode",
   "private": true,
-  "version": "2.3.3",
+  "version": "2.3.4",
   "description": "CoCode desktop agent, built on the open-source Codex engine",
   "main": "src/main.cjs",
   "type": "commonjs",
@@ -24,7 +24,7 @@
     "privacy:check": "node scripts/release/privacy.cjs",
     "lint": "oxlint src test scripts",
     "check:sources": "node scripts/check-sources.cjs",
-    "check:all": "node scripts/check-sources.cjs && oxlint src test scripts"
+    "check:all": "node scripts/check-sources.cjs && oxlint src test scripts && node scripts/release/check-sync.cjs"
   },
   "codexAgent": {
     "accountServerUrl": "https://cocode.one",
