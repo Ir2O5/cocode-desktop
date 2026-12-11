@@ -1,8 +1,17 @@
 /* ==========================================================================
    Tokens
    ========================================================================== */
+/* Some glyphs used by kaomoji (∀, halfwidth katakana) are missing from
+   BlinkMacSystemFont and PingFang SC; without an explicit local fallback
+   Chromium paints .notdef boxes for them. */
+@font-face {
+  font-family: "Kaomoji Fallback";
+  src: local("Arial Unicode MS"), local("STIXGeneral"), local("Noto Sans Math"), local("DejaVu Sans");
+  unicode-range: U+2200, U+FF61-FF9F;
+}
+
 :root {
-  --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", Roboto, sans-serif;
+  --font: "Kaomoji Fallback", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", Roboto, sans-serif;
   --mono: "SF Mono", ui-monospace, Menlo, Consolas, "Cascadia Mono", "Liberation Mono", monospace;
 
   --bg: #ffffff;
