@@ -29,9 +29,9 @@ function attachEditingMenu(window, Menu, t) {
         }
       } catch (_) { /* The document may have navigated or closed while opening. */ }
     }
-    // A selection inside an AI reply gets one extra action: quote it into the
-    // composer. Only replies qualify — quoting the user's own message would be
-    // circular, and quoting a tool log is almost never what was meant.
+    // A selection inside a message bubble gets one extra action: quote it into
+    // the composer. Both the agent's replies and the user's own messages
+    // qualify; tool logs and other transcript chrome do not.
     let quote = '';
     let sourceQuote = null;
     if (typeof window.webContents.executeJavaScript === 'function') {
@@ -41,7 +41,7 @@ function attachEditingMenu(window, Menu, t) {
     if (!sourceQuote && !params.isEditable && String(params.selectionText || '').trim() && typeof window.webContents.executeJavaScript === 'function') {
       try {
         const inReply = await window.webContents.executeJavaScript(
-          "(() => { const s = window.getSelection(); if (!s || s.isCollapsed || !s.rangeCount) return false; const inside = (n) => { const el = n && (n.nodeType === 1 ? n : n.parentElement); return Boolean(el && el.closest && el.closest('.agent-msg')); }; return inside(s.anchorNode) && inside(s.focusNode); })()"
+          "(() => { const s = window.getSelection(); if (!s || s.isCollapsed || !s.rangeCount) return false; const inside = (n) => { const el = n && (n.nodeType === 1 ? n : n.parentElement); return Boolean(el && el.closest && el.closest('.agent-msg, .user-msg')); }; return inside(s.anchorNode) && inside(s.focusNode); })()"
         );
         if (inReply === true) quote = String(params.selectionText).trim();
       } catch (_) { /* The document may have navigated or closed while opening. */ }

@@ -208,6 +208,18 @@ test('there is a real "test connection" path', () => {
   assert.ok(/mcp:test/.test(fs.readFileSync(path.join(ROOT, 'src/preload.cjs'), 'utf-8')), 'preload exposes it');
 });
 
+test('settings shows the real MCP paths and can reload without a restart', () => {
+  const main = fs.readFileSync(path.join(ROOT, 'src/main/ipc/connectors.cjs'), 'utf-8');
+  const preload = fs.readFileSync(path.join(ROOT, 'src/preload.cjs'), 'utf-8');
+  assert.ok(/api\.mcp\.paths\?\./.test(SRC), 'renderer asks for the paths');
+  assert.ok(/api\.mcp\.openPath\?\./.test(SRC), 'renderer can open them');
+  assert.ok(/api\.mcp\.reload\(\)/.test(SRC), 'renderer can reload');
+  assert.ok(/mcp:paths/.test(main) && /mcp:open/.test(main) && /mcp:reload/.test(main), 'main handles all three');
+  assert.ok(/mcp:paths/.test(preload) && /mcp:open/.test(preload) && /mcp:reload/.test(preload), 'preload exposes all three');
+  assert.ok(/config\.user\.toml/.test(SRC), 'the overlay file is named in the UI');
+  assert.ok(/\[mcp\] reload/.test(main), 'reload logs the server names');
+});
+
 process.stdout.write('\nconnectors: oauth\n');
 
 test('the feishu card can authorize in the browser', () => {

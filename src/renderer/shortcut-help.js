@@ -31,17 +31,19 @@
     const card = h('div.help-card');
     card.appendChild(h('div.help-head', null,
       h('span', { text: tr('快捷键') }),
-      h('button.mini-btn', { type: 'button', text: tr('关闭'), onclick: close })));
+      h('button.btn.small', { type: 'button', text: tr('关闭'), onclick: close })));
+    const body = h('div.help-body');
     for (const [key, label] of GROUPS) {
       const settings = (window.AppState && window.AppState.settings) || {};
       const items = window.Shortcuts.resolved(settings.shortcuts || {}).filter((a) => a.group === key);
       if (!items.length) continue;
-      card.appendChild(h('div.help-group', { text: label }));
-      for (const action of items) card.appendChild(row(action));
+      body.appendChild(h('div.help-group', { text: label }));
+      for (const action of items) body.appendChild(row(action));
     }
+    card.appendChild(body);
     card.appendChild(h('div.help-foot', null,
       h('span.muted', { text: tr('可以在 设置 › 快捷键 里改成自己的习惯。') }),
-      h('button.mini-btn', { type: 'button', text: tr('去设置'), onclick: () => { close(); window.Settings.open('shortcuts'); } })));
+      h('button.btn.small', { type: 'button', text: tr('去设置'), onclick: () => { close(); window.Settings.open('shortcuts'); } })));
     return card;
   }
 

@@ -47,6 +47,10 @@
   function openMenu(anchor, { file, api, inBrowser }) {
     const { h, icon, popover, closePopover } = window.UI;
     const tr = window.I18N.t;
+    // `file` may be a getter (a recovered preview updates the tab path). Resolve
+    // it once here: IPC only clones plain values, so a function would make the
+    // whole call fail with "An object could not be cloned.".
+    const filePath = typeof file === 'function' ? file() : file;
     const body = h('div.preview-app-list');
     const row = (label, action, { glyph = 'openWindow', image, hint } = {}) => h('button.menu-item', {
       type: 'button', onclick: (event) => { event.stopPropagation(); closePopover(); report(action)(); }
@@ -57,21 +61,21 @@
     const draw = ({ apps, risky }, loading = false) => {
       const primary = apps.find((app) => app.default);
       const items = [];
-      if (!risky || primary) items.push(row(primary?.name || tr('系统默认应用'), () => api.preview.openApp(file, primary?.id || 'default'),
+      if (!risky || primary) items.push(row(primary?.name || tr('系统默认应用'), () => api.preview.openApp(filePath, primary?.id || 'default'),
         { image: primary?.icon, hint: primary ? tr('默认应用') : null }));
       for (const app of apps.filter((entry) => entry !== primary)) {
-        items.push(row(app.name, () => api.preview.openApp(file, app.id), { image: app.icon }));
+        items.push(row(app.name, () => api.preview.openApp(filePath, app.id), { image: app.icon }));
       }
       if (inBrowser) items.push(row(tr('CoCode 浏览器'), inBrowser, { glyph: 'globe' }));
       if (loading) items.push(h('div.menu-header', { text: tr('正在查找应用…') }));
       if (risky && !primary) items.push(h('div.menu-header', { text: tr('脚本仅可使用文本编辑器打开') }));
-      items.push(h('div.menu-sep'), row(tr('选择其他应用…'), () => api.preview.chooseApp(file), { glyph: 'folder' }));
+      items.push(h('div.menu-sep'), row(tr('选择其他应用…'), () => api.preview.chooseApp(filePath), { glyph: 'folder' }));
       body.replaceChildren(...items);
     };
     draw({ apps: [], risky: false }, true);
     const menu = popover(anchor, { content: body, align: 'end', width: 236, className: 'preview-app-menu' });
     if (!menu) return;
-    Promise.resolve().then(() => api.preview.apps(file)).then((result) => {
+    Promise.resolve().then(() => api.preview.apps(filePath)).then((result) => {
       if (menu.isConnected) draw(result);
     }).catch((err) => {
       if (menu.isConnected) {
@@ -97,7 +101,7 @@
     const open = button('打开', 'external', (event) => openMenu(event.currentTarget, { file, api, inBrowser }), { 'aria-haspopup': 'menu' });
     const element = h('div.preview-actions', null, editButton,
       button('独立窗口', 'openWindow', detached, { disabled: !detached }),
-      open, button('在文件夹中显示', 'folder', () => api.showInFolder(file)));
+      open, button('在文件夹中显示', 'folder', () => api.showInFolder(current())));
     return {
       element, editButton,
       mode(name, action) {

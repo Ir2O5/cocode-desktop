@@ -10,6 +10,7 @@
 (function () {
   const tr = window.I18N.t;
   const { h } = window.UI;
+  const { requestAnimationFrame, cancelAnimationFrame } = window.UI.frames;
   const Look = window.CobotLook;
 
   const TAU = Math.PI * 2;
@@ -17,8 +18,7 @@
 
   const characterLook = (look, id) => Look.normalizeLook({ ...look, mode: 'character', image: null }, id);
   const rand = (min, max) => min + Math.random() * (max - min);
-  const motionMedia = window.matchMedia?.('(prefers-reduced-motion: reduce)');
-  const reducedMotion = () => document.documentElement.dataset.motion === 'reduced' || motionMedia?.matches;
+  const reducedMotion = window.UI.motionReduced;
 
   // ---- animation -----------------------------------------------------------
 
@@ -274,7 +274,6 @@
       paint(view, clock());
     }
   }
-  motionMedia?.addEventListener('change', motionChanged);
   new MutationObserver(motionChanged).observe(document.documentElement, { attributes: true, attributeFilter: ['data-motion'] });
 
   function animate(holder, look, key, { busy, track }) {

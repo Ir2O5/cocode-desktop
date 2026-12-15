@@ -28,12 +28,19 @@ const OUTPUT_TAIL = 16 * 1024;
 const IDLE_LIMIT_MS = 12 * 3600 * 1000;
 const REAP_EVERY_MS = 60 * 1000;
 
+function stateStamp() {
+  try {
+    const s = fs.statSync(STATE, { throwIfNoEntry: false });
+    return s ? `${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}` : '';
+  } catch (_) { return null; }
+}
+
 const readState = () => {
   try {
     const data = JSON.parse(fs.readFileSync(STATE, 'utf-8'));
     return Array.isArray(data.jobs) ? data.jobs : [];
-  } catch (_) {
-    return [];
+  } catch (err) {
+    return err.code === 'ENOENT' ? [] : null;
   }
 };
 
@@ -63,8 +70,9 @@ class BackgroundShells extends EventEmitter {
     super();
     this.watcher = null;
     this.poll = null;
-    this.reaper = null;
     this.timer = null;
+    this.stamp = null;
+    this.livePids = [];
     this.lastKey = '';
   }
 
@@ -72,10 +80,11 @@ class BackgroundShells extends EventEmitter {
     return jobs.map((j) => `${j.id}:${j.pid}:${j.status}:${j.exitCode ?? ''}:${j.ended ?? ''}`).join('|');
   }
 
-  _read() {
+  _read(threadId, rows = readState() || []) {
     // `bg run` records a command while it is still in the foreground; it is a
     // background job only once it has been handed over (or if its caller died).
-    const jobs = readState().filter((job) => job.foreground !== true).map((job) => ({
+    const jobs = rows.filter((job) => job.foreground !== true &&
+      (!threadId || (job.sessionID || job.threadId) === threadId)).map((job) => ({
       id: String(job.id || ''),
       pid: Number(job.pid) || null,
       command: String(job.command || ''),
@@ -99,9 +108,7 @@ class BackgroundShells extends EventEmitter {
    * none: listing it everywhere put every finished script above every chat.
    */
   list(threadId) {
-    const jobs = this._read();
-    const filtered = threadId ? jobs.filter((j) => j.threadId === threadId) : jobs;
-    return filtered.sort((a, b) => (b.started || 0) - (a.started || 0));
+    return this._read(threadId).sort((a, b) => (b.started || 0) - (a.started || 0));
   }
 
   /** Stop running jobs that have been silent for IDLE_LIMIT_MS. Returns the ids it stopped. */
@@ -157,8 +164,15 @@ class BackgroundShells extends EventEmitter {
     return { stopped: true };
   }
 
-  _emitIfChanged() {
-    const key = this._key(this._read());
+  _emitIfChanged(stamp = stateStamp()) {
+    const rows = readState();
+    // A locked or partially replaced registry is not an empty registry. Retry
+    // on the next safety poll even if its timestamps haven't changed.
+    if (!rows) { this.stamp = null; return; }
+    const jobs = this._read(null, rows);
+    this.stamp = stamp;
+    this.livePids = jobs.filter((job) => job.status === 'running').map((job) => job.pid);
+    const key = this._key(jobs);
     if (key === this.lastKey) return;
     this.lastKey = key;
     this.emit('changed');
@@ -167,9 +181,14 @@ class BackgroundShells extends EventEmitter {
   start() {
     this.stop();
     ensureDir(BACKGROUND_DIR);
-    const bump = () => {
-      clearTimeout(this.timer);
-      this.timer = setTimeout(() => this._emitIfChanged(), 250);
+    const bump = (_event, file) => {
+      // The same directory contains constantly appended output logs.
+      if (file && String(file).toLowerCase() !== 'jobs.json') return;
+      if (this.timer) return;
+      this.timer = setTimeout(() => {
+        this.timer = null;
+        this._emitIfChanged();
+      }, 250);
       if (this.timer.unref) this.timer.unref();
     };
     try {
@@ -178,23 +197,34 @@ class BackgroundShells extends EventEmitter {
     } catch (_) {}
     // A PID can die without the plugin writing an exit record (engine crash);
     // this also covers a missed fs.watch event on network/synced folders.
-    this.poll = setInterval(() => this._emitIfChanged(), 5000);
+    let nextReap = Date.now() + REAP_EVERY_MS;
+    const reap = () => {
+      if (!this.livePids.length) return;
+      this.reapIdle().then((stopped) => {
+        if (stopped.length && this.poll) bump();
+      }).catch(() => {});
+    };
+    this.poll = setInterval(() => {
+      const stamp = stateStamp();
+      if (stamp === null || stamp !== this.stamp || this.livePids.some((pid) => !pidAlive(pid))) {
+        this._emitIfChanged(stamp);
+      }
+      if (Date.now() >= nextReap) {
+        nextReap = Date.now() + REAP_EVERY_MS;
+        reap();
+      }
+    }, 5000);
     if (this.poll.unref) this.poll.unref();
-    const reap = async () => { try { if ((await this.reapIdle()).length) bump(); } catch (_) {} };
-    this.reaper = setInterval(reap, REAP_EVERY_MS);
-    if (this.reaper.unref) this.reaper.unref();
-    reap();
     this._emitIfChanged();
+    reap();
   }
 
   stop() {
     try { this.watcher && this.watcher.close(); } catch (_) {}
     this.watcher = null;
     clearInterval(this.poll);
-    clearInterval(this.reaper);
     clearTimeout(this.timer);
     this.poll = null;
-    this.reaper = null;
     this.timer = null;
   }
 }

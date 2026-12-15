@@ -31,18 +31,6 @@ function portAnswers(port, timeoutMs = 800) {
 }
 
 /**
- * One line per configured server. When a connector is missing from a
- * conversation, this is the first place to look: it shows exactly which servers
- * the generated config.toml handed to codex and whether each one is enabled.
- * Credentials never appear here — only names, transports and on/off.
- */
-function logMcpServers(settings, extra) {
-  const all = [...(Array.isArray(settings.mcpServers) ? settings.mcpServers : []), ...extra];
-  const list = all.map((s) => `${s.name}(${s.transport === 'http' ? 'http' : 'stdio'}${s.enabled === false ? ',off' : ''})`);
-  console.log(`[mcp] ${path.join(CODEX_HOME, 'config.toml')} · ${all.length} server(s): ${list.join(' ') || '(none)'}`);
-}
-
-/**
  * GUI apps on macOS/Linux start with a minimal PATH, so tools installed through
  * Homebrew, nvm, pyenv… would be invisible to the agent's shell. Resolve the PATH a
  * login shell would see, once.
@@ -76,6 +64,7 @@ class Engine extends EventEmitter {
     this.app = app;
     this.isUpdating = isUpdating;
     this.requestsInFlight = 0;
+    this._catalogSync = null;
     // More built-in MCP servers owned by main.cjs (DSH plugin tools).
     this.extraServers = extraServers;
     this.accountManager = accountManager;
@@ -102,7 +91,6 @@ class Engine extends EventEmitter {
   /** Regenerate CODEX_HOME/config.toml; new threads pick it up without a restart. */
   writeConfig() {
     const settings = loadSettings();
-    const extra = [screenControl.mcpServer(settings), ...this.extraServers(settings)].filter(Boolean);
     writeCodexConfig(settings, {
       accountGatewayUrl: this.gatewayProxy.baseUrl,
       apiGatewayUrl: this.apiProxy ? this.apiProxy.baseUrl : null,
@@ -117,10 +105,9 @@ class Engine extends EventEmitter {
       // Built-in servers next to the user's connectors. Web search stays a shell
       // command (`websearch`, see tools/): every model already has exec_command,
       // so it works even on channels the tool-shape adapter does not cover.
-      extraMcpServers: extra,
+      extraMcpServers: [screenControl.mcpServer(settings), ...this.extraServers(settings)].filter(Boolean),
       hooksToml: renderHooksToml(settings, this.app)
     });
-    logMcpServers(settings, extra);
   }
 
   /** Skill roots codex should scan: the app bundle plus the user's external folder. */
@@ -203,8 +190,23 @@ class Engine extends EventEmitter {
    * Make sure every model the user can pick is in the model catalog with the
    * configured context window. codex reads the catalog only at startup, so a change
    * restarts the engine (after running turns finish).
+   *
+   * A background refresh and a turn/start can ask at the same time; serialize
+   * them and share the promise when both want the same list so the engine is
+   * never restarted twice for one change.
    */
-  async syncCatalog(slugs) {
+  syncCatalog(slugs) {
+    const key = (slugs && slugs.length ? slugs : readCatalogSlugs()).join('\0');
+    if (this._catalogSync && this._catalogSync.key === key) return this._catalogSync.promise;
+    const prev = this._catalogSync ? this._catalogSync.promise.catch(() => {}) : Promise.resolve();
+    const promise = prev.then(() => this._syncCatalog(slugs));
+    const entry = { key, promise };
+    this._catalogSync = entry;
+    promise.finally(() => { if (this._catalogSync === entry) this._catalogSync = null; }).catch(() => {});
+    return promise;
+  }
+
+  async _syncCatalog(slugs) {
     const settings = loadSettings();
     if (!settings.authMode) return;
     const known = readCatalogSlugs();
@@ -460,6 +462,9 @@ class Engine extends EventEmitter {
     this.requestsInFlight = (this.requestsInFlight || 0) + 1;
     let clearImage;
     try {
+      // A background catalog refresh may be restarting codex right now; wait
+      // for it so this turn talks to the process that loaded the new list.
+      if (method === 'turn/start' && this.restartChain) await this.restartChain.catch(() => {});
       if (!this.client || !this.client.alive) await this.start();
       if (!this.client) throw new Error(this.state.error || 'codex 未运行');
       // A new turn must never start against a stale gateway address.

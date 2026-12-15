@@ -7,93 +7,23 @@ const crypto = require('crypto');
 const { EventEmitter } = require('events');
 const { AcpConnection } = require('../claude-engine/acp-connection.cjs');
 const { ensureDir, resourceDir, writeFileAtomic } = require('../paths.cjs');
+const { historyIndex, pageOf, readTurnPage } = require('../turn-pages.cjs');
 const worktree = require('../worktree.cjs');
 const runtime = require('./runtime.cjs');
 const { unifiedDiff } = require('./unified-diff.cjs');
 const { acpModel } = require('../gemini-effort.cjs');
+const screenRules = require('../../shared/screen-rules.js');
 const { ToolBudget, PROFILES, LOOP_NUDGE_PROMPT, stopError } = require('../tool-budget.cjs');
-
-// Inline images above this size are re-encoded before they enter the ACP
-// prompt. Without this a handful of 4K screenshots can exceed V8's maximum
-// string length while the JSON-RPC message is being serialized.
-const MAX_RAW_IMAGE_BYTES = 8 * 1024 * 1024;
-const MAX_INLINE_IMAGE_BYTES = 20 * 1024 * 1024;
-const MAX_TOTAL_IMAGE_CHARS = 96 * 1024 * 1024;
-const IMAGE_MAX_EDGE = 2048;
-const IMAGE_JPEG_QUALITY = 85;
-let nativeImage;
-try { ({ nativeImage } = require('electron')); } catch (_) {}
-
-const IMAGE_CACHE_MAX = 24;
-const IMAGE_CACHE_CHARS_MAX = 64 * 1024 * 1024;
-const IMAGE_CACHE = new Map();
-let imageCacheChars = 0;
-
-function cachedImagePart(key) {
-  const hit = IMAGE_CACHE.get(key);
-  if (!hit) return null;
-  IMAGE_CACHE.delete(key);
-  IMAGE_CACHE.set(key, hit);
-  return hit;
-}
-
-function rememberImagePart(key, part) {
-  if (part.data.length > IMAGE_CACHE_CHARS_MAX / 4) return;
-  while (IMAGE_CACHE.size >= IMAGE_CACHE_MAX || imageCacheChars + part.data.length > IMAGE_CACHE_CHARS_MAX) {
-    const first = IMAGE_CACHE.entries().next().value;
-    if (!first) break;
-    IMAGE_CACHE.delete(first[0]);
-    imageCacheChars -= first[1].data.length;
-  }
-  IMAGE_CACHE.set(key, part);
-  imageCacheChars += part.data.length;
-}
-
-function imagePartFromPath(p) {
-  try {
-    const ext = path.extname(p).slice(1).toLowerCase().replace('jpg', 'jpeg');
-    const st = fs.statSync(p);
-    const size = st.size;
-    const key = `${p}\0${size}\0${st.mtimeMs}`;
-    if (size > MAX_RAW_IMAGE_BYTES) {
-      const hit = cachedImagePart(key);
-      if (hit) return hit;
-    }
-    let part = null;
-    if (size > MAX_RAW_IMAGE_BYTES && nativeImage) {
-      const img = nativeImage.createFromPath(p);
-      if (img && !img.isEmpty()) {
-        const { width, height } = img.getSize();
-        const longest = Math.max(width, height);
-        const out = longest > IMAGE_MAX_EDGE
-          ? img.resize({
-            width: Math.max(1, Math.round(width * IMAGE_MAX_EDGE / longest)),
-            height: Math.max(1, Math.round(height * IMAGE_MAX_EDGE / longest)),
-            quality: 'good'
-          })
-          : img;
-        const jpeg = out.toJPEG(IMAGE_JPEG_QUALITY);
-        if (jpeg && jpeg.length && jpeg.length <= MAX_INLINE_IMAGE_BYTES) {
-          part = { type: 'image', mimeType: 'image/jpeg', data: jpeg.toString('base64') };
-        }
-      }
-    }
-    if (!part) {
-      if (size > MAX_INLINE_IMAGE_BYTES) return null;
-      part = { type: 'image', mimeType: `image/${ext}`, data: fs.readFileSync(p).toString('base64') };
-    }
-    if (size > MAX_RAW_IMAGE_BYTES) rememberImagePart(key, part);
-    return part;
-  } catch (_) {
-    return null;
-  }
-}
 
 // ACP stream shapes, for diagnosing "no thinking shown": one line per update
 // kind, never the text itself. Trimmed to the last few hundred lines.
 const UPDATE_LOG = path.join(os.homedir(), '.codex-agent', 'engines', 'gemini', 'updates.log');
+const windowsUpdates = process.platform === 'win32'
+  ? require('./windows-update-log.cjs').createWindowsUpdateLog(path.join(runtime.ENGINE_DIR, 'updates.log'))
+  : null;
 let updateLogLines = 0;
 function logUpdate(kind) {
+  if (windowsUpdates) return windowsUpdates.record(kind);
   try {
     fs.appendFileSync(UPDATE_LOG, `${new Date().toISOString()} ${kind}\n`);
     if (++updateLogLines % 200 === 0) {
@@ -113,7 +43,9 @@ const CUA_TOOLS = new Set([
   'get_window_state', 'hotkey', 'invoke_menu', 'kill_app', 'launch_app', 'move_cursor', 'page',
   'parse_visual_regions', 'press_key', 'right_click', 'run_script', 'run_steps', 'scroll', 'set_value',
   'set_window_frame', 'type_text', 'verify_state', 'zoom', 'list_apps', 'list_windows', 'get_screen_size',
-  'get_cursor_position', 'check_permissions', 'get_guide'
+  'get_cursor_position', 'check_permissions', 'get_guide', 'agent_display', 'paste', 'select_text', 'set_agent_cursor_enabled',
+  'set_agent_cursor_theme', 'set_agent_cursor_motion', 'set_agent_cursor_badge', 'get_agent_cursor_state',
+  'start_session', 'end_session'
 ]);
 
 /*
@@ -199,6 +131,7 @@ function addUsage(sum, usage) {
 }
 
 const sumUsage = (turns) => turns.reduce((sum, turn) => addUsage(sum, turn.usage), null);
+const lastContext = (turns) => turns.findLast((turn) => turn.usage?.lastContext > 0)?.usage.lastContext || 0;
 const nativeId = (value) => typeof value === 'string' && value.trim() === value && value.length > 0;
 const validCut = (value) => value === null || nativeId(value);
 const publicTurn = ({ geminiFork, ...turn }) => turn;
@@ -341,6 +274,33 @@ class GeminiEngine extends EventEmitter {
   _saveTurns(id, turns) {
     ensureDir(TURNS_DIR);
     writeFileAtomic(turnsPath(id), JSON.stringify(turns));
+    const index = historyIndex(turnsPath(id));
+    if (index) index.usage = { total: sumUsage(turns), context: lastContext(turns) };
+  }
+
+  async _turnPage(params) {
+    const id = params.threadId;
+    const file = turnsPath(id);
+    const index = historyIndex(file);
+    const thread = this.thread(id);
+    // Old sessions without cumulative usage need one complete accounting pass.
+    // Reuse it for the first page and the immediately following resume.
+    if (index && (index.usage || thread?.usageTotal !== undefined)) {
+      const page = await readTurnPage(file, index, params);
+      if (page) {
+        if (!params.cursor && !index.usage) {
+          const context = page.data.find((turn) => turn.usage?.lastContext > 0)?.usage.lastContext;
+          if (context || !page.nextCursor) index.usage = { total: thread.usageTotal, context: context || 0 };
+        }
+        page.data = mergeMessageChunks(page.data).map(publicTurn);
+        return page;
+      }
+    }
+    const turns = this._turns(id);
+    if (index && !index.usage && turns.length) index.usage = { total: sumUsage(turns), context: lastContext(turns) };
+    const page = pageOf(turns, params);
+    page.data = page.data.map(publicTurn);
+    return page;
   }
 
   owns(threadId) {
@@ -357,7 +317,7 @@ class GeminiEngine extends EventEmitter {
 
   _public(t) {
     if (!t) return null;
-    const { acpId, pendingContext, usageTotal, unconfirmedNativeTail, ...rest } = t;
+    const { acpId, pendingContext, usageTotal, unconfirmedNativeTail, developerInstructions, _developerContextSig, ...rest } = t;
     return {
       ...rest,
       modelProvider: 'cocode-gemini',
@@ -699,13 +659,7 @@ class GeminiEngine extends EventEmitter {
       }
       case 'thread/read': return { thread: this._public(this.thread(params.threadId)) };
       case 'thread/tokenUsage/refresh': return { refreshed: this._refreshUsage(params.threadId) };
-      case 'thread/turns/list': {
-        const turns = this._turns(params.threadId);
-        const limit = params.limit || 30;
-        const desc = turns.slice().reverse();
-        const start = params.cursor ? Number(params.cursor) : 0;
-        return { data: desc.slice(start, start + limit).map(publicTurn), nextCursor: start + limit < desc.length ? String(start + limit) : null };
-      }
+      case 'thread/turns/list': return this._turnPage(params);
       case 'thread/list': {
         const list = this.threads.filter((t) => Boolean(t.archived) === Boolean(params.archived) && (!params.cwd || t.cwd === params.cwd));
         return { data: list.sort((a, b) => b.updatedAt - a.updatedAt).map((t) => this._public(t)), nextCursor: null };
@@ -774,6 +728,7 @@ class GeminiEngine extends EventEmitter {
       cwd,
       model,
       mode,
+      developerInstructions: typeof params.developerInstructions === 'string' ? params.developerInstructions : '',
       createdAt: now(),
       updatedAt: now(),
       archived: false,
@@ -933,7 +888,7 @@ class GeminiEngine extends EventEmitter {
     turns.push({ ...turn, geminiFork: { sessionId: t.acpId, after: null, digest: true } });
     this._saveTurns(t.id, turns);
     this.emit('notification', 'item/completed', { threadId: t.id, turnId, item });
-    this.emit('notification', 'turn/completed', { threadId: t.id, turn });
+    this.emit('notification', 'turn/completed', { threadId: t.id, turn, historySaved: true });
     this._emitUsage(t.id, t.usageTotal ?? sumUsage(turns), 0, t.contextWindow);
     return {};
   }
@@ -1037,6 +992,7 @@ class GeminiEngine extends EventEmitter {
     entry.sessions.add(acpId);
     t.acpId = acpId;
     delete t.unconfirmedNativeTail;
+    t._developerContextSig = '';
     t.pendingContext = digest || '';
     t.mode = mode;
     t.updatedAt = now();
@@ -1048,23 +1004,15 @@ class GeminiEngine extends EventEmitter {
 
   _promptFrom(input) {
     const prompt = [];
-    let imageChars = 0;
     for (const c of input || []) {
       if (c.type === 'text' && c.text) prompt.push({ type: 'text', text: c.text });
       else if (c.type === 'localImage' || c.type === 'image') {
         const p = c.path;
         if (!p) continue;
-        const part = imagePartFromPath(p);
-        if (!part) {
-          prompt.push({ type: 'text', text: `[image skipped: ${path.basename(p)} could not be attached]` });
-          continue;
-        }
-        if (imageChars + part.data.length > MAX_TOTAL_IMAGE_CHARS) {
-          prompt.push({ type: 'text', text: '[remaining images skipped: this message has too many images]' });
-          break;
-        }
-        imageChars += part.data.length;
-        prompt.push(part);
+        try {
+          const ext = path.extname(p).slice(1).toLowerCase().replace('jpg', 'jpeg');
+          prompt.push({ type: 'image', mimeType: `image/${ext}`, data: fs.readFileSync(p).toString('base64') });
+        } catch (_) {}
       }
     }
     if (!prompt.length) prompt.push({ type: 'text', text: '' });
@@ -1085,8 +1033,9 @@ class GeminiEngine extends EventEmitter {
       this._killThreadConn(t.id);
     }
     const mode = modeFromParams(params);
-    const model = params.model || t.model || this.deps.settings().model || '';
-    const effort = params.effort || (t.model === model && t.effort) || this.deps.settings().reasoningEffort;
+    const settings = this.deps.settings() || {};
+    const model = params.model || t.model || settings.model || '';
+    const effort = params.effort || (t.model === model && t.effort) || settings.reasoningEffort;
     const acpId = t.acpId || t.id;
     const entry = await this._attach(t.id, mode);
     await this._applyMode(entry, acpId, mode);
@@ -1099,6 +1048,19 @@ class GeminiEngine extends EventEmitter {
 
     const turnId = rid('turn');
     const prompt = this._promptFrom(params.input || []);
+    const rawScreenRules = screenRules.rules();
+    const baseInstructions = typeof t.developerInstructions === 'string' ? t.developerInstructions : '';
+    const threadInstructions = baseInstructions.split(rawScreenRules).join('').replace(/\n{3,}/g, '\n\n').trim();
+    const notes = runtime.modelNotes(model, settings);
+    const developerContext = [
+      notes && `Current model notes (replace any previous model notes):\n${notes}`,
+      threadInstructions, screenRules.text(this.deps.settings() || {})
+    ].filter(Boolean).join('\n\n');
+    const developerSig = developerContext ? crypto.createHash('sha1').update(developerContext).digest('hex') : '';
+    if ((t._developerContextSig || '') !== developerSig) {
+      const clear = !notes && t._developerContextSig ? 'Previous model notes no longer apply.\n' : '';
+      prompt.unshift({ type: 'text', text: `<cocode_context>\n${clear}${developerContext}\n</cocode_context>` });
+    }
     if (t.pendingContext) {
       prompt.unshift({
         type: 'text',
@@ -1108,7 +1070,7 @@ class GeminiEngine extends EventEmitter {
     }
     const userItem = params._noUserItem ? null : require('../memory-transport.cjs').publicView({ type: 'userMessage', id: params.clientUserMessageId || rid('user'), content: params.input || [] });
     const st = {
-      entry, threadId: t.id, turnId, model, effort, mode, items: userItem ? [userItem] : [], open: new Map(), started: new Set(), current: null,
+      entry, threadId: t.id, turnId, model, effort, mode, developerSig, items: userItem ? [userItem] : [], open: new Map(), started: new Set(), current: null,
       startedAt: Date.now(), lastEvent: Date.now(), cancelled: false, usage: null, contextUsed: 0, steer: null,
       priorUsage: t.usageTotal === undefined ? sumUsage(this._turns(t.id)) : t.usageTotal,
       sandboxPolicy: params.sandboxPolicy || null, sandbox: params.sandbox || null
@@ -1127,8 +1089,7 @@ class GeminiEngine extends EventEmitter {
     if (userItem) this.emit('notification', 'item/completed', { threadId: t.id, turnId, item: userItem });
 
     this.prompting.add(st);
-    let busyRetry = false;
-    const deliver = () => entry.conn.request('session/prompt', { sessionId: acpId, prompt, _meta: { cocodeThreadId: t.id } }, 0)
+    entry.conn.request('session/prompt', { sessionId: acpId, prompt, _meta: { cocodeThreadId: t.id } }, 0)
       .then((res) => {
         this.prompting.delete(st);
         if (res?._meta?.cocodeRecycleWhenIdle === true) entry.recycleWhenIdle = true;
@@ -1154,16 +1115,6 @@ class GeminiEngine extends EventEmitter {
       .catch((err) => {
         this.prompting.delete(st);
         if (this.state.get(t.id) !== st) return;
-        // The fixed-account pool can briefly answer 409 while its bound slot
-        // is full. One short backoff is safe: no output has started yet.
-        if (!st.cancelled && !busyRetry && (err.code === 409 || /bound account busy/i.test(String(err.message || '')))) {
-          busyRetry = true;
-          this.prompting.add(st);
-          return new Promise((resolve) => setTimeout(resolve, 5000)).then(() => {
-            if (this.state.get(t.id) !== st || st.cancelled) { this.prompting.delete(st); return; }
-            return deliver();
-          });
-        }
         if (!st.cancelled && err.code === 413) {
           return this._finishTurn(t.id, 'failed', {
             code: 'payload_too_large',
@@ -1196,8 +1147,8 @@ class GeminiEngine extends EventEmitter {
           ? 'Gemini 的上游响应在传输中断开。已保留收到的内容，可以继续当前对话。'
           : err.message;
         this._finishTurn(t.id, st.cancelled ? 'interrupted' : 'failed', { ...(disconnected ? { code: 'stream_disconnected' } : {}), message });
-      });
-    deliver().finally(() => { entry.busy = Math.max(0, entry.busy - 1); });
+      })
+      .finally(() => { entry.busy = Math.max(0, entry.busy - 1); });
 
     return { turn: { id: turnId, status: 'inProgress', items: [] } };
   }
@@ -1286,6 +1237,9 @@ class GeminiEngine extends EventEmitter {
     this._saveTurns(threadId, turns);
     const t = this.thread(threadId);
     if (t) {
+      // A rejected ACP request may never have recorded the new context. Only
+      // suppress it on later turns after the session acknowledged this one.
+      if (status === 'completed' && st.developerSig !== undefined) t._developerContextSig = st.developerSig;
       t.usageTotal = total;
       if (!this.prompting.has(st)) delete t.unconfirmedNativeTail;
       t.updatedAt = now();
@@ -1293,7 +1247,7 @@ class GeminiEngine extends EventEmitter {
     }
     for (const [pid, r] of this.requests) if (r.threadId === threadId) this.requests.delete(pid);
     if (u) this._emitUsage(threadId, total, u.lastContext, st.contextWindow || t?.contextWindow);
-    this.emit('notification', 'turn/completed', { threadId, turn });
+    this.emit('notification', 'turn/completed', { threadId, turn, historySaved: true });
     this.emit('notification', 'thread/status/changed', { threadId, status: { type: 'idle' } });
     // ACP has one prompt at a time; Gemini aborts the current turn if a second
     // session/prompt arrives. Deliver steered messages as the next turn instead,
@@ -1349,11 +1303,17 @@ class GeminiEngine extends EventEmitter {
   _refreshUsage(threadId) {
     const t = this.thread(threadId);
     if (!t) return false;
-    const turns = this._turns(threadId);
+    const index = historyIndex(turnsPath(threadId));
+    let usage = index?.usage;
+    if (!usage) {
+      const turns = this._turns(threadId);
+      usage = { total: sumUsage(turns), context: lastContext(turns) };
+      if (index && turns.length) index.usage = usage;
+    }
     const st = this.state.get(threadId);
-    const total = addUsage(t.usageTotal === undefined ? sumUsage(turns) : t.usageTotal,
+    const total = addUsage(t.usageTotal === undefined ? usage.total : t.usageTotal,
       st?.usage && this._usageFromAcp(st.usage, st));
-    const context = st?.contextUsed || turns.findLast((turn) => turn.usage?.lastContext > 0)?.usage.lastContext || 0;
+    const context = st?.contextUsed || usage.context;
     this._emitUsage(threadId, total, context, st?.contextWindow || t.contextWindow);
     return Boolean(total || context);
   }
@@ -1806,6 +1766,7 @@ class GeminiEngine extends EventEmitter {
 
   stop() {
     this.quitting = true;
+    windowsUpdates?.flush();
     for (const threadId of [...this.state.keys()]) {
       try { this._finishTurn(threadId, 'interrupted'); } catch (_) {}
     }
@@ -1820,4 +1781,4 @@ class GeminiEngine extends EventEmitter {
   }
 }
 
-module.exports = { GeminiEngine, imagePartFromPath, mergeMessageChunks, permissionVerdict };
+module.exports = { GeminiEngine, mergeMessageChunks, permissionVerdict };

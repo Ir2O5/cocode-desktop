@@ -22,6 +22,13 @@ const GPT6_NONE_LEVELS = [
   ...GPT6_LEVELS
 ];
 
+// GPT-6.3 Astra adds Persistent mode: 24h budget with automatic renewal.
+// Codex 0.177.4 advertises it only on 6.3 Astra; older Astra models reject it.
+const GPT63_ASTRA_LEVELS = [
+  ...GPT6_LEVELS,
+  { effort: 'persistent', label: '∞', description: '持续模式：在 24 小时预算内自主迭代，适合长时间任务' }
+];
+
 // GPT-5.5/5.4 stop at xhigh, GPT-5.6 adds max, and neither accepts minimal.
 const GPT5_LEVELS = GPT6_NONE_LEVELS.slice(0, 5);
 
@@ -82,8 +89,11 @@ const MODEL_EFFORT_LEVELS = {
   'gpt-5.5': GPT5_LEVELS,
   'gpt-5.4': GPT5_LEVELS,
   'gpt-5.4-mini': GPT5_LEVELS,
-  // The upstream Codex catalog omits none/minimal for both 6.2 models. It
-  // lists ultra, but our bundled 0.162.0-alpha.17.2 sends that as max.
+  // The upstream Codex catalog omits none/minimal for the 6.2 and 6.3
+  // Astra/Sol models. It lists ultra, but our bundled Codex sends that as max.
+  // Measured 2026-12-12 against codex/gpt-6.3-astra: none and minimal both
+  // return 400; low..max are the only accepted values.
+  'gpt-6.3-astra': GPT63_ASTRA_LEVELS,
   'gpt-6.2-astra': GPT6_LEVELS,
   'gpt-6.2-sol': GPT6_LEVELS,
   'gpt-6-astra': GPT6_LEVELS,
@@ -92,6 +102,10 @@ const MODEL_EFFORT_LEVELS = {
   'gpt-6.1-terra': GPT6_NONE_LEVELS,
   'gpt-6-luna': GPT6_NONE_LEVELS,
   'gpt-6': GPT6_NONE_LEVELS,
+  // Image models take no reasoning level. One explicit `none` keeps the
+  // generated catalog valid without offering a menu the model cannot use; the
+  // picker hides effort for every image model (see `imageForModel`).
+  'gpt-image': [{ effort: 'none', description: 'No reasoning' }],
   'grok-4.5': GROK_45_LEVELS,
   'grok-4.6': GROK_LEVELS,
   'grok-4.7': GROK_LEVELS,
@@ -131,8 +145,10 @@ const MODEL_EFFORT_KEYS = Object.keys(MODEL_EFFORT_LEVELS).sort((a, b) => b.leng
 // the GPT template's `medium`, which is not in these menus at all and leaves the
 // picker pointing at a level the model never declared.
 const MODEL_DEFAULT_EFFORTS = {
+  'gpt-6.3-astra': 'low',
   'gpt-6.2-astra': 'low',
   'gpt-6.2-sol': 'low',
+  'gpt-image': 'none',
   'kimi-k3.1-pro': 'max',
   'kimi-k3.1-pro-highspeed': 'max',
   'kimi-k3': 'max',
@@ -144,11 +160,12 @@ const MODEL_DEFAULT_EFFORTS = {
   'glm-5.2': 'max'
 };
 const MODEL_DEFAULT_KEYS = Object.keys(MODEL_DEFAULT_EFFORTS).sort((a, b) => b.length - a.length);
-const GPT_LEVELS = [
-  { effort: 'none', description: 'No reasoning; not supported by every GPT model' },
-  { effort: 'minimal', description: 'Minimal reasoning; not supported by every GPT model' },
-  ...GPT6_LEVELS
-];
+// Unknown GPT models fall back to the levels every Codex GPT model accepts.
+// The Codex backend rejects `minimal` on every GPT model we serve (measured
+// 2026-12-15: gpt-5.6-*, gpt-6-sol and gpt-6.1-terra all return 400), and the
+// Astra/Sol families also reject `none`, so the fallback stays on low..max.
+// Exact model entries below widen it where `none` is supported.
+const GPT_LEVELS = GPT6_LEVELS;
 
 /*
  * Per-family tuning for the model catalog. Claude executes on modified OpenCode;
@@ -167,7 +184,27 @@ const GPT_LEVELS = [
 const FAMILIES = [
   {
     id: 'openai', label: 'OpenAI', match: /gpt|^(o\d|codex)/i,
-    prompt: 'gpt.md', searchTool: true,
+    prompt: 'gpt.md', searchTool: true, persistentPrompt: 'gpt/persistent.md',
+    // Public filenames use the picker IDs. Reusing a bundled supplement never
+    // links two editable copies. Unlisted IDs inherit the common prompt.
+    promptVariants: {
+      'GPT-6.3-Astra': 'gpt/6.3-astra.md',
+      'GPT-6.2-Astra': 'gpt/6.2-astra.md',
+      'GPT-6.2-Sol': 'gpt/6.2-sol.md',
+      'GPT-6.1-Sol': 'gpt/6.1-sol.md',
+      'GPT-6.1-Terra': 'gpt/6-astra.md',
+      'GPT-6-Astra': 'gpt/6-astra.md',
+      'GPT-6-Sol': 'gpt/6-sol.md',
+      'GPT-6-Luna': 'gpt/6-luna.md',
+      'GPT-6': 'gpt/6-sol.md',
+      'GPT-5.6-Sol': 'gpt/5.md',
+      'GPT-5.6-Terra': 'gpt/5.md',
+      'GPT-5.6-Luna': 'gpt/5.md',
+      'GPT-5.6': 'gpt/5.md',
+      'GPT-5.5': 'gpt/5.md',
+      'GPT-5.4': 'gpt/5.md',
+      'GPT-5.4-mini': 'gpt/5.md'
+    },
     reasoningMatch: /gpt/i,
     // Telling a GPT model what language to reason in empties its reasoning
     // summaries (thinking-language.cjs); it gets the reply language only.
@@ -188,6 +225,18 @@ const FAMILIES = [
     label: 'Claude',
     match: /claude|anthropic|克劳德/i,
     prompt: 'claude.md',
+    promptVariants: {
+      'Claude-Opus-5.5': 'claude/opus.md',
+      'Claude-Sonnet-5.5': 'claude/sonnet.md',
+      'Claude-Haiku-5.5': 'claude/haiku.md',
+      'Claude-Opus-5': 'claude/opus.md',
+      'Claude-Sonnet-5': 'claude/sonnet.md',
+      'Claude-Haiku-5': 'claude/haiku.md',
+      'Claude-Opus-4.8': 'claude/opus.md',
+      'Claude-Opus-4.7': 'claude/opus.md',
+      'Claude-Opus-4.6': 'claude/opus.md',
+      'Claude-Sonnet-4.6': 'claude/sonnet.md'
+    },
     // Native levels, read straight out of opencode's ACP `session/new` configOptions
     // for the Claude 5.5 models: low / medium / high / xhigh / max / default.
     // `default` is not offered: opencode then sends no effort at all, and the
@@ -207,6 +256,21 @@ const FAMILIES = [
     label: 'Gemini',
     match: /gemini|gemma|双子/i,
     prompt: 'gemini.md',
+    // gemini.md describes Codex tools only. Editable notes run on both
+    // channels, so never put that adapter in a native Gemini session.
+    channelAdapter: true,
+    promptVariants: {
+      'Gemini-4-carbon': 'gemini/carbon.md',
+      'Gemini-4-hydrogen': 'gemini/hydrogen.md',
+      'Gemini-4-neon': 'gemini/neon.md',
+      'Gemini-4-argon': 'gemini/argon.md',
+      'Official-Gemini-4-carbon': 'gemini/carbon.md',
+      'Official-Gemini-4-hydrogen': 'gemini/hydrogen.md',
+      'Official-Gemini-4-neon': 'gemini/neon.md',
+      'Official-Gemini-4-argon': 'gemini/argon.md',
+      'Gemini-3.8-flash': 'gemini/flash.md',
+      'Gemini-3.5-flash-lite': 'gemini/flash-lite.md'
+    },
     // Context is only ever compacted where the user set it (see allowsSilentCompaction).
     noSilentCompaction: true,
     // The working contract (investigate, batches, evidence). The Gemini CLI
@@ -255,6 +319,7 @@ const FAMILIES = [
     id: 'deepseek',
     label: 'DeepSeek',
     match: /deepseek|深度求索/i,
+    // All V4.1 Flash routes, including historical checkpoint IDs, share one editable prompt.
     prompt: 'deepseek.md',
     noSilentCompaction: true,
     // Concise working-style notes supplement the shared rules; they must never
@@ -348,8 +413,6 @@ const FAMILIES = [
 ];
 const DEFAULT_FAMILY = { id: 'other', label: '其他', prompt: 'default.md' };
 
-const PROMPT_DIR = path.join(__dirname, 'prompts', 'models');
-
 /** Normalize display-name fields and slash/colon-prefixed routing ids alike. */
 function modelName(modelId) {
   return String(modelId || '').normalize('NFKC').trim();
@@ -367,11 +430,17 @@ function familyOf(modelId) {
  * `promptSignature()` changes, and a per-process cache would then write the old
  * text back into the new catalog.
  */
-function familyPrompt(family, settings) {
+function familyPrompt(family, settings, modelId) {
   // Claude runs only through the modified OpenCode engine. Never bake its
   // user-editable native tool contract into the Codex model catalog.
   if (family.id === 'claude') return '';
   if (!family.prompt) return '';
+  if (family.promptVariants) {
+    const notes = promptStore.promptForModel(family, modelId, settings).trim();
+    if (!family.channelAdapter || settings?.promptMounts?.models?.[family.id] === false) return notes;
+    const adapter = fs.readFileSync(path.join(__dirname, 'prompts', 'models', family.prompt), 'utf8');
+    return [adapter.trim(), notes].filter(Boolean).join('\n\n');
+  }
   return promptStore.modelPrompt(family.prompt, family.id, settings).trim();
 }
 
@@ -408,7 +477,7 @@ const AGENT_MESSAGES_NOTE = 'The user\'s other CoCode conversations can be reach
 function instructionsFor(base, modelId, settings, platform) {
   const family = familyOf(modelId);
   const own = familyBasePrompt(family, settings);
-  const extra = familyPrompt(family, settings);
+  const extra = familyPrompt(family, settings, modelId);
   let body = [base, own, extra, windowsShellPrompt(platform)].filter(Boolean).map((part) => part.trimEnd()).join('\n\n');
   if (base && !body.includes('cocode-msg send')) {
     body = `${body.trimEnd()}\n\n## Other conversations\n\n- ${AGENT_MESSAGES_NOTE}\n`;

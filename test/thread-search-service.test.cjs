@@ -47,6 +47,20 @@ test('a crash rejects all outstanding queries; late exits do not disturb the rep
   await assert.rejects(interrupted, /exited/);
 });
 
+test('duplicate requests share one in-flight scan, but a later search revalidates files', async () => {
+  const s = fixture();
+  const a = s.search(' topic '), b = s.search('topic');
+  const [child] = s.children;
+  assert.equal(child.sent.length, 1);
+  child.emit('message', { id: child.sent[0].id, hits: ['result'] });
+  assert.deepEqual(await Promise.all([a, b]), [['result'], ['result']]);
+  const next = s.search('topic');
+  assert.equal(child.sent.length, 2);
+  child.emit('message', { id: child.sent[1].id, hits: ['changed'] });
+  assert.deepEqual(await next, ['changed']);
+  s.stop();
+});
+
 test('idle cleanup releases the index, and shutdown settles in-flight requests', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const s = fixture(10);

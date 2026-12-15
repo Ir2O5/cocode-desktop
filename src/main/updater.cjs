@@ -28,6 +28,8 @@ const AUTO_POLL_MS = 30000;
 const IS_EXE = /\.exe(\?|$)/i;
 const STATE_FILE = path.join(require('./paths.cjs').CONFIG_DIR, 'update-state.json');
 const HISTORY_REQUESTS = new Set(['thread/list', 'thread/read', 'thread/resume', 'thread/turns/list']);
+const RELEASE_MIRROR = 'https://cocode.oss-cn-hangzhou.aliyuncs.com';
+const VALID_SHA256 = /^[a-f0-9]{64}$/i;
 
 /** electron-builder's `${os}-${arch}` for this build: mac-arm64, win-x64, linux-x64 … */
 const PLATFORM_KEY = `${{ darwin: 'mac', win32: 'win', linux: 'linux' }[process.platform] || process.platform}-${process.arch}`;
@@ -50,11 +52,20 @@ function installerFor(info, key = PLATFORM_KEY) {
   return key === 'mac-arm64' ? info.url || null : null;
 }
 
+function trustedDownloadUrl(target, base) {
+  const url = new URL(target, `${base.replace(/\/+$/, '')}/`);
+  if (url.protocol !== 'https:' || url.username || url.password ||
+      (url.origin !== new URL(base).origin && url.origin !== RELEASE_MIRROR)) {
+    throw new Error('更新包地址无效：不是受信任的发布地址');
+  }
+  return url;
+}
+
 /** Automatic traffic must never inherit an OSS URL from the public manifest. */
 function downloadUrl(info, base, { automatic = false, key = PLATFORM_KEY } = {}) {
   const target = (automatic && info?.background?.[key]) || installerFor(info, key);
   if (!target) return null;
-  const url = new URL(target, `${base.replace(/\/+$/, '')}/`);
+  const url = trustedDownloadUrl(target, base);
   if (!automatic) return url.toString();
   const file = decodeURIComponent(url.pathname.split('/').pop());
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(file) || file.includes('..')) throw new Error('更新包地址无效');
@@ -295,6 +306,7 @@ class Updater {
     try {
       ensureDir(path.dirname(this.stateFile));
       writeFileAtomic(this.stateFile, JSON.stringify({
+        releaseTrustVersion: 1,
         lastCheck: this.lastCheck, latest: this.latest, attempt: this.attempt || null,
         phase: this.phase, pending: this.pending, targetVersion: this.targetVersion, error: this.error,
         failedVersion: this.failedVersion || null
@@ -332,6 +344,9 @@ class Updater {
   _restore() {
     try {
       const saved = JSON.parse(fs.readFileSync(this.stateFile, 'utf-8'));
+      // Old manifests and staged files may have come from a custom account service
+      // or been staged without a publisher checksum. Re-check, never resume them.
+      if (saved.releaseTrustVersion !== 1) return;
       this.lastCheck = Number(saved.lastCheck) || 0;
       this.latest = saved.latest || null;
       this.attempt = saved.attempt && saved.attempt.version ? { version: String(saved.attempt.version), at: Number(saved.attempt.at) || 0 } : null;
@@ -546,16 +561,14 @@ class Updater {
     const target = installerFor(this.latest);
     if (!this.latest || !target) throw new Error('没有可用的更新');
     const base = String(this.deps.getServer()).replace(/\/+$/, '');
-    const abs = (u) => (u.startsWith('http') ? u : `${base}${u}`);
-    if (automatic && !this._selfInstallable()) throw new Error('当前安装不支持自动更新');
     if (!this._selfInstallable()) {
+      if (automatic) throw new Error('当前安装不支持自动更新');
       // Windows / Linux builds are a zip or AppImage the user replaces by hand:
       // send them to the installer itself (the download page as a fallback).
       const { shell } = require('electron');
-      await shell.openExternal(abs(target || this.latest.page || '/'));
+      await shell.openExternal(downloadUrl(this.latest, base));
       return { ok: true, manual: true };
     }
-    const url = downloadUrl(this.latest, base, { automatic });
     const version = this.latest.version;
     this.installAutomatic = automatic;
     this.expectedHash = this.latest.sha256?.[PLATFORM_KEY];
@@ -566,6 +579,10 @@ class Updater {
     this.totalBytes = 0;
     this._phase('downloading', 0);
     try {
+      if (typeof this.expectedHash !== 'string' || !VALID_SHA256.test(this.expectedHash)) {
+        throw new Error('更新清单缺少有效的 SHA-256 校验值');
+      }
+      const url = downloadUrl(this.latest, base, { automatic });
       const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cocode-update-'));
       const kind = this._kind();
       const prepared = kind === 'win' ? await this._installWindows(url, tmp)
@@ -606,9 +623,39 @@ class Updater {
       const result = await this._run('/usr/libexec/PlistBuddy', ['-c', 'Print :CFBundleShortVersionString', path.join(staged, 'Contents/Info.plist')]);
       if (!parseVersion(result.stdout) || compareVersions(result.stdout, version) !== 0) throw new Error('更新包版本不匹配');
       await this._run('codesign', ['--verify', '--deep', '--strict', staged]);
+      // Integrity is not identity: verify the new bundle carries the same
+      // Developer ID as the running app. An ad-hoc build has no Team ID, so it
+      // can only fall back to the sha256 checked above; a signed build must
+      // never silently accept someone else's signature.
+      const currentTeam = await this._teamIdentifier(appPath);
+      const nextTeam = await this._teamIdentifier(staged);
+      if (currentTeam && nextTeam !== currentTeam) throw new Error('更新包的签名身份与当前版本不一致，请到官网重新下载');
       return { appPath, staged };
     } finally {
       if (mounted) await this._run('hdiutil', ['detach', mount, '-quiet']).catch(() => {});
+    }
+  }
+
+  /** The Developer ID team carried by an app bundle, or null for ad-hoc. */
+  async _teamIdentifier(appPath) {
+    try {
+      const { stderr } = await this._run('codesign', ['-dv', '--verbose=4', appPath]);
+      return teamIdentifierFromCodesign(stderr);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /** The Authenticode publisher of a Windows file, or null when unsigned. */
+  async _authenticodePublisher(file) {
+    if (process.platform !== 'win32') return null;
+    try {
+      const literal = String(file).replace(/'/g, "''");
+      const script = `(Get-AuthenticodeSignature -LiteralPath '${literal}').SignerCertificate.Subject`;
+      const { stdout } = await this._run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script]);
+      return String(stdout || '').trim() || null;
+    } catch (_) {
+      return null;
     }
   }
 
@@ -626,7 +673,13 @@ class Updater {
     const fd = fs.openSync(file, 'r');
     try { fs.readSync(fd, header, 0, 2, 0); } finally { fs.closeSync(fd); }
     if (header.toString() !== 'MZ') throw new Error('更新包不是有效的 Windows 安装程序');
-    return { file, sha256: await this._verifyDownload(file) };
+    const sha = await this._verifyDownload(file);
+    // Same rule as macOS: once this copy is signed, only the same publisher
+    // may replace it. Unsigned copies keep the hash-only check.
+    const currentPublisher = await this._authenticodePublisher(process.execPath);
+    const nextPublisher = await this._authenticodePublisher(file);
+    if (currentPublisher && nextPublisher !== currentPublisher) throw new Error('更新包的签名发布者与当前版本不一致，请到官网重新下载');
+    return { file, sha256: sha };
   }
 
   async _launchWindows(pending) {
@@ -725,7 +778,7 @@ try {
   async _verifyDownload(file) {
     const digest = await sha256(file);
     const expected = this.expectedHash;
-    if (expected && (!/^[a-f0-9]{64}$/i.test(expected) || digest !== expected.toLowerCase())) throw new Error('更新包校验失败');
+    if (typeof expected !== 'string' || !VALID_SHA256.test(expected) || digest !== expected.toLowerCase()) throw new Error('更新包校验失败');
     return digest;
   }
 
@@ -761,8 +814,13 @@ try {
         try { await this._run('codesign', ['--verify', '--deep', '--strict', pending.staged]); }
         catch (_) { throw invalid('准备好的更新包验证失败，请重新更新'); }
       }
-      if (pending.sha256 && await sha256(prepared) !== pending.sha256) throw invalid('准备好的更新包校验失败，请重新更新');
+      if (pending.kind !== 'mac' && (!VALID_SHA256.test(pending.sha256 || '') || await sha256(prepared) !== pending.sha256)) throw invalid('准备好的更新包校验失败，请重新更新');
       if (automatic && !this._autoAllowed()) return { deferred: true };
+      // Record the permissions this version held right before the bundle is
+      // replaced; the new version compares against this snapshot on startup.
+      if (typeof this.deps.beforeReplace === 'function') {
+        try { await this.deps.beforeReplace(); } catch (_) {}
+      }
       // Block new turns before starting an asynchronous replacement helper.
       // launchedAt lets the next start tell "replaced" from "rolled back".
       pending.launchedAt = Date.now();
@@ -821,6 +879,7 @@ exec "$APP"${launchArgs} >/dev/null 2>&1
 
   _download(url, dest, redirects = 0) {
     return new Promise((resolve, reject) => {
+      trustedDownloadUrl(url, this.deps.getServer());
       let out = null;
       let settled = false;
       const fail = (err) => {
@@ -968,4 +1027,10 @@ exit 1
   }
 }
 
-module.exports = { Updater, compareVersions, installerFor, downloadUrl, windowsSelfInstallOk, selfInstallKind, PLATFORM_KEY };
+/** Parse the TeamIdentifier line of `codesign -dv --verbose=4` output. */
+function teamIdentifierFromCodesign(output) {
+  const match = /TeamIdentifier=(\S+)/.exec(String(output || ''));
+  return match && match[1] !== 'not' && match[1] !== 'set' ? match[1] : null;
+}
+
+module.exports = { Updater, compareVersions, installerFor, downloadUrl, windowsSelfInstallOk, selfInstallKind, PLATFORM_KEY, teamIdentifierFromCodesign };

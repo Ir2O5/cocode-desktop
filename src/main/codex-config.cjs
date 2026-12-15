@@ -257,10 +257,12 @@ function renderCodexConfig(settings, runtime = {}) {
   const profilesSupported = (runtime.platform || process.platform) !== 'win32';
   if (profilesSupported) tables.push(...readOnlyProfileTables(runtime));
 
-  // Trim the tool surface. The app has no goal UI, and multi-agent v1 is off
-  // unless the user opted into sub-agents; leaving both on adds eight tools
-  // (three goal tools, five sub-agent tools) that every model has to read and
-  // ignore.
+  // Trim the tool surface. Goals are on so the renderer can drive the same
+  // thread/goal/* app-server API as the Codex TUI; Codex 0.177.4 defers the
+  // goal tools (defer_goal_tools = true by default), so ordinary turns do not
+  // pay for them. Multi-agent v1 is off unless the user opted into sub-agents;
+  // leaving both on adds eight tools (three goal tools, five sub-agent tools)
+  // that every model has to read and ignore.
   //
   // Note: this flag governs the *v1* tool set only. The switch the app actually
   // uses is `multi_agent_version: "v2"` in the model catalog (model-catalog.cjs),
@@ -275,7 +277,12 @@ function renderCodexConfig(settings, runtime = {}) {
   // turn that tried to call it got back "request_user_input is unavailable in
   // Default mode" and fell back to listing options in prose — exactly what the
   // card exists to replace.
-  const features = ['goals = false', 'multi_agent = false', 'default_mode_request_user_input = true'];
+  // codex 0.163+ turns steering into an instant interrupt: a message sent while
+  // the model is replying aborts the in-flight response (and code-mode cells)
+  // before the new input is applied. That breaks the long-standing behaviour
+  // where a follow-up waited for the current response to finish, so pin the
+  // feature off and keep the pre-0.163 semantics.
+  const features = ['goals = true', 'multi_agent = false', 'default_mode_request_user_input = true', 'instant_interrupt = false'];
   tables.push(`[features]\n${features.join('\n')}\n`);
 
   // Omission restores Codex's built-in limit, so unlimited mode still needs an
@@ -358,7 +365,11 @@ function writeCodexConfig(settings, runtime) {
   ensureAppDirs();
   // Role files first: config.toml points at them.
   syncCustomRoles(settings, runtime);
-  writeFileAtomic(path.join(CODEX_HOME, 'config.toml'), renderCodexConfig(settings, runtime), 0o600);
+  const configPath = path.join(CODEX_HOME, 'config.toml');
+  writeFileAtomic(configPath, renderCodexConfig(settings, runtime), 0o600);
+  // One line support can grep for. The path is what tells two Codex-based
+  // products on the same Mac apart.
+  console.log('[codex-config] wrote', configPath);
   // The first prototype wrote a persona prompt here which overrode the user's own
   // AGENTS.md files; drop it if it is still around.
   const legacyAgents = path.join(CODEX_HOME, 'AGENTS.md');

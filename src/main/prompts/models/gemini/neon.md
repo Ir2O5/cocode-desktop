@@ -1,0 +1,1 @@
+For work involving multiple inputs, identify the authoritative source and preserve identifiers, units and order. Resolve discrepancies before combining results. Check coverage and inspect the output in its intended format; distinguish spot checks from full verification.

@@ -46,6 +46,7 @@
   let pointEl = null;
   let menuEl = null;
   let enabled = false; // the main process says screen work is under way and a preview is wanted
+  let windowHidden = false;
   let threads = []; // conversations operating the screen right now
   let activeThread = null; // the conversation on screen
   let runId = 0; // counts screen tasks, so "hide" can last until the next one
@@ -68,7 +69,7 @@
   }
 
   function wanted() {
-    if (!enabled || settings.pipHidden || dismissedRun === runId) return false;
+    if (windowHidden || !enabled || settings.pipHidden || dismissedRun === runId) return false;
     // The main process could not tell which conversation is acting: show it
     // wherever the user is rather than nowhere.
     if (!threads.length) return true;
@@ -145,17 +146,19 @@
 
   /** Play the operated window at a few frames a second; screenshots stay as the fallback. */
   async function startLive() {
-    if (!card || !videoEl || !sourceId || streamFor === sourceId) return;
+    if (!card || !videoEl || !sourceId || streamFor?.id === sourceId || !wanted()) return;
     stopLive();
-    const want = sourceId;
-    streamFor = want;
+    // A hide/show can request the same source twice before the first
+    // getUserMedia resolves. Only the newest request may attach its tracks.
+    const request = streamFor = { id: sourceId };
     try {
       const s = await navigator.mediaDevices.getUserMedia({
         audio: false,
-        video: { mandatory: { chromeMediaSource: 'desktop', chromeMediaSourceId: want, maxFrameRate: 4, maxWidth: 1280, maxHeight: 1280 } }
+        video: { mandatory: { chromeMediaSource: 'desktop', chromeMediaSourceId: request.id, maxFrameRate: 4, maxWidth: 1280, maxHeight: 1280 } }
       });
-      if (streamFor !== want || !card || !videoEl) {
+      if (streamFor !== request || !card || !videoEl || !wanted()) {
         s.getTracks().forEach((t) => t.stop());
+        if (streamFor === request) streamFor = null;
         return;
       }
       stream = s;
@@ -165,7 +168,7 @@
       if (track) track.addEventListener('ended', () => { if (stream === s) stopLive(); });
     } catch (_) {
       // No Screen Recording permission, or the window is gone: keep the screenshots.
-      if (streamFor === want) streamFor = null;
+      if (streamFor === request) streamFor = null;
     }
   }
 
@@ -274,6 +277,7 @@
   function appear() {
     clearTimeout(hideTimer);
     build();
+    if (sourceId && !streamFor) startLive();
     paintText();
     place();
     requestAnimationFrame(() => card && card.classList.add('on'));
@@ -395,6 +399,16 @@
   }
 
   // ---- inputs ---------------------------------------------------------------
+
+  api.on.windowHidden?.((hidden) => {
+    windowHidden = hidden;
+    if (hidden) {
+      clearTimeout(hideTimer);
+      clearTimeout(pointTimer);
+      closeMenu();
+      destroy();
+    } else if (enabled) refresh();
+  });
 
   function loadSettings() {
     return Promise.resolve(api.getSettings())

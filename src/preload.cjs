@@ -200,7 +200,7 @@ contextBridge.exposeInMainWorld('agent', {
   // Fields dropped while making an IPC payload cloneable; sent with feedback.
   ipcDrops: () => ipcDrops.slice(),
 
-  listModels: () => call('models:list'),
+  listModels: (opts) => call('models:list', opts || {}),
   searchThreads: (query) => call('threads:search', query),
   suggestThreadTitle: (input) => call('threads:suggest-title', input),
   worktree: {
@@ -343,18 +343,24 @@ contextBridge.exposeInMainWorld('agent', {
     ready: (payload) => call('browser:agent-ready', payload),
     state: (payload) => call('browser:agent-state', payload),
     closed: (payload) => call('browser:agent-closed', payload),
+    tabs: (payload) => call('browser:agent-tabs', payload),
+    viewport: (payload) => call('browser:agent-viewport', payload),
     setActiveThread: (id) => call('browser:active-thread', id),
     onOpen: subscribe('browser:agent-open'),
+    onActivate: subscribe('browser:agent-activate'),
+    onBusy: subscribe('browser:agent-busy'),
+    onRefocus: subscribe('browser:agent-refocus'),
     onClose: subscribe('browser:agent-close')
   },
 
   mcp: {
     save: (list) => call('mcp:save', list),
     status: () => call('mcp:status'),
-    inspect: () => call('mcp:inspect'),
-    reload: () => call('mcp:reload'),
     test: (name) => call('mcp:test', name),
     prepare: () => call('mcp:prepare'),
+    paths: () => call('mcp:paths'),
+    openPath: (target) => call('mcp:open', target),
+    reload: () => call('mcp:reload'),
     importConfig: (text) => call('mcp:import', text),
     oauthLogin: (payload) => call('mcp:oauth-login', payload),
     oauth: (payload) => call('mcp:oauth', payload),
@@ -460,6 +466,7 @@ contextBridge.exposeInMainWorld('agent', {
     notification: subscribe('codex:notification'),
     serverRequest: subscribe('codex:server-request'),
     engineState: subscribe('engine:state'),
+    windowHidden: subscribe('window:hidden'),
     updateState: subscribe('updates:state'),
     authChanged: subscribe('auth:changed'),
     deviceLoginFailed: subscribe('auth:device-login-failed'),
@@ -483,6 +490,9 @@ contextBridge.exposeInMainWorld('agent', {
     linkOpen: subscribe('link:open'),
     browserOpenTab: subscribe('browser:open-tab'),
     browserAgentOpen: subscribe('browser:agent-open'),
+    browserAgentActivate: subscribe('browser:agent-activate'),
+    browserAgentBusy: subscribe('browser:agent-busy'),
+    browserAgentRefocus: subscribe('browser:agent-refocus'),
     browserAgentClose: subscribe('browser:agent-close'),
     previewQuote: subscribe('preview:quote'),
     openThread: subscribe('automation:open-thread'),

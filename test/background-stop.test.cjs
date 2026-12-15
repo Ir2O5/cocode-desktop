@@ -53,9 +53,10 @@ const write = (pid, extra = {}) => fs.writeFileSync(path.join(dir, 'jobs.json'),
   const requests = [];
   const S = { activeThreadId: 'one' };
   const chip = { hidden: true, classList: { toggle() {} }, querySelector: () => null, addEventListener() {} };
-  const window = {};
+  const window = { UI: { frames: { hidden: false } } };
+  const document = Object.assign(new EventTarget(), { querySelector: () => null });
   const ctx = {
-    window, document: { querySelector: () => null }, setTimeout() {}, setInterval: () => 1, clearInterval() {},
+    window, document, setTimeout() {}, setInterval: () => 1, clearInterval() {},
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../src/renderer/features/background-tasks.js'), 'utf8'), ctx);
   const feature = window.Features.backgroundTasks({

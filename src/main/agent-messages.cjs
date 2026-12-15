@@ -23,6 +23,8 @@ const { format: formatMessage, parse: parseMessage } = require('../shared/agent-
  */
 
 const POLL_MS = 1000;
+// Well inside cocode-msg's 20s receipt deadline even if a watch event is lost.
+const WATCHED_SWEEP_MS = 5000;
 const ID_RE = /^[A-Za-z0-9_.:-]{4,120}$/;
 const MSG_PREFIX = 'agentmsg_';
 const RECENT_LIMIT = 60;
@@ -49,6 +51,8 @@ class AgentMessages {
     this.retryAt = new Map();
     this.recovering = new Set();
     this.busy = false;
+    this.rescan = false;
+    this.stopped = false;
     this.timer = null;
     this.watcher = null;
     if (deps.inboxFile) {
@@ -66,20 +70,35 @@ class AgentMessages {
   }
 
   start() {
+    if (this.timer) return;
     try { fs.mkdirSync(this.dir, { recursive: true }); } catch (_) { return; }
+    this.stopped = false;
     const tick = () => { this.sweep().catch((err) => console.warn('[agent-messages]', err.message)); };
-    try { this.watcher = fs.watch(this.dir, { persistent: false }, tick); } catch (_) {}
-    this.timer = setInterval(() => {
-      tick();
-      for (const [threadId, rows] of this.inbox) {
-        if (rows.some((row) => !row.sent) && (this.retryAt.get(threadId) || 0) <= Date.now()) this.schedule(threadId);
-      }
-    }, POLL_MS);
-    if (this.timer.unref) this.timer.unref();
+    const arm = () => {
+      clearInterval(this.timer);
+      this.timer = setInterval(tick, this.watcher ? WATCHED_SWEEP_MS : POLL_MS);
+      this.timer.unref?.();
+    };
+    try {
+      const watcher = fs.watch(this.dir, { persistent: false }, (_event, file) => {
+        if (!file || String(file).endsWith('.req.json')) tick();
+      });
+      this.watcher = watcher;
+      watcher.on('error', () => {
+        if (this.watcher !== watcher) return;
+        this.watcher = null;
+        watcher.close();
+        arm();
+      });
+    } catch (_) {}
+    arm();
+    for (const threadId of this.inbox.keys()) this.schedule(threadId);
     tick();
   }
 
   stop() {
+    this.stopped = true;
+    this.rescan = false;
     if (this.timer) clearInterval(this.timer);
     if (this.watcher) try { this.watcher.close(); } catch (_) {}
     this.timer = null;
@@ -104,6 +123,8 @@ class AgentMessages {
       this.activeTurns.delete(threadId);
       this.deferForTurn.delete(threadId);
       this.retryAt.delete(threadId);
+      clearTimeout(this.scheduled.get(threadId));
+      this.scheduled.delete(threadId);
       this.schedule(threadId);
     }
   }
@@ -116,44 +137,52 @@ class AgentMessages {
   }
 
   async sweep() {
-    if (this.busy) return;
+    if (this.busy) { this.rescan = true; return; }
     this.busy = true;
     try {
-      let names = [];
-      try { names = fs.readdirSync(this.dir).filter((f) => f.endsWith('.req.json')); } catch (_) { return; }
-      for (const name of names) {
-        const file = path.join(this.dir, name);
-        let req = null;
-        try { req = JSON.parse(fs.readFileSync(file, 'utf-8')); } catch (_) {}
-        try { fs.unlinkSync(file); } catch (_) {}
-        let res;
-        try {
-          res = { ok: true, ...(await this.handle(req || {})) };
-        } catch (err) {
-          res = { ok: false, error: err.message };
+      // An event may have arrived while handle() was waiting on the engine.
+      do {
+        this.rescan = false;
+        let names;
+        try { names = fs.readdirSync(this.dir); } catch (_) { return; }
+        this.cleanup(names);
+        for (const name of names) {
+          if (name.endsWith('.req.json')) await this.processRequest(name);
         }
-        const out = path.join(this.dir, name.replace(/\.req\.json$/, '.res.json'));
-        try {
-          fs.writeFileSync(`${out}.tmp`, JSON.stringify(res));
-          fs.renameSync(`${out}.tmp`, out);
-        } catch (_) {}
-      }
-      this.cleanup();
+      } while (this.rescan && !this.stopped);
     } finally {
       this.busy = false;
     }
   }
 
-  /** Answers nobody collected (the command gave up) do not pile up. */
-  cleanup() {
-    const cutoff = Date.now() - 5 * 60 * 1000;
+  async processRequest(name) {
+    const file = path.join(this.dir, name);
+    let req = null;
+    try { req = JSON.parse(fs.readFileSync(file, 'utf-8')); } catch (_) {}
+    try { fs.unlinkSync(file); } catch (_) {}
+    let res;
     try {
-      for (const f of fs.readdirSync(this.dir)) {
-        if (!/\.res\.json$|\.tmp$/.test(f)) continue;
+      res = { ok: true, ...(await this.handle(req || {})) };
+    } catch (err) {
+      res = { ok: false, error: err.message };
+    }
+    const out = path.join(this.dir, name.replace(/\.req\.json$/, '.res.json'));
+    try {
+      fs.writeFileSync(`${out}.tmp`, JSON.stringify(res));
+      fs.renameSync(`${out}.tmp`, out);
+    } catch (_) {}
+  }
+
+  /** Answers nobody collected (the command gave up) do not pile up. */
+  cleanup(names) {
+    const cutoff = Date.now() - 5 * 60 * 1000;
+    for (const f of names) {
+      if (!/\.res\.json$|\.tmp$/.test(f)) continue;
+      try {
         const p = path.join(this.dir, f);
         if (fs.statSync(p).mtimeMs < cutoff) fs.unlinkSync(p);
-      }
-    } catch (_) {}
+      } catch (_) {}
+    }
   }
 
   async threads() {
@@ -250,18 +279,21 @@ class AgentMessages {
   }
 
   schedule(threadId) {
-    if (this.scheduled.has(threadId) || this.delivering.has(threadId) || !this.inbox.get(threadId)?.some((row) => !row.sent)) return;
+    if (this.stopped || this.scheduled.has(threadId) || this.delivering.has(threadId) || !this.inbox.get(threadId)?.some((row) => !row.sent)) return;
+    const delay = Math.max(0, (this.retryAt.get(threadId) || 0) - Date.now());
     const timer = setTimeout(() => {
       this.scheduled.delete(threadId);
       this.flush(threadId).catch((err) => console.warn('[agent-messages] delivery:', err.code || 'unavailable'));
-    }, 0);
+    }, delay);
+    if (delay) timer.unref?.();
     this.scheduled.set(threadId, timer);
   }
 
   async flush(threadId) {
     const next = this.inbox.get(threadId)?.find((row) => !row.sent);
     if (!next || this.delivering.has(threadId)) return;
-    if ((this.retryAt.get(threadId) || 0) > Date.now()) return;
+    if ((this.retryAt.get(threadId) || 0) > Date.now()) return this.schedule(threadId);
+    this.retryAt.delete(threadId);
     const turnId = this.activeTurns.get(threadId);
     if (this.running.has(threadId) && (!turnId || this.deferForTurn.get(threadId) === turnId)) return;
     this.delivering.add(threadId);
@@ -285,8 +317,7 @@ class AgentMessages {
       throw err;
     } finally {
       this.delivering.delete(threadId);
-      if (!(this.retryAt.get(threadId) > Date.now()) &&
-          (!this.running.has(threadId) || (this.activeTurns.has(threadId) && this.deferForTurn.get(threadId) !== this.activeTurns.get(threadId)))) {
+      if (!this.running.has(threadId) || (this.activeTurns.has(threadId) && this.deferForTurn.get(threadId) !== this.activeTurns.get(threadId))) {
         this.schedule(threadId);
       }
     }

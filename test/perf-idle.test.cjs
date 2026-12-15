@@ -60,7 +60,15 @@ const ALLOWED_INFINITE = new Set([
   // Screen-control component download, before its size is known: the row is
   // shown only while installing, and the page is redrawn when it ends.
   '.screen-install:not([hidden]) .install-bar.indeterminate i',
-  '.voice-input:is([data-voice-state="starting"], [data-voice-state="transcribing"]) .voice-spinner'
+  '.voice-input:is([data-voice-state="starting"], [data-voice-state="transcribing"]) .voice-spinner',
+  // Effort slider: the colour blobs of the top level / ∞ and the fast-mode
+  // starfield. Attached but paused unless that state is on (so switching never
+  // snaps them back), transform/opacity only, and only inside the model menu
+  // popover, which is removed from the page when it closes.
+  '.effort-blob',
+  '.effort-blob > i',
+  '.effort-star-layer',
+  '.effort-star-layer.twinkle'
 ]);
 
 test('only known, state-gated rules animate forever', () => {
@@ -71,12 +79,119 @@ test('only known, state-gated rules animate forever', () => {
   assert.deepStrictEqual(unknown, [], `infinite animation on an element that may be idle: ${unknown.join(' | ')}`);
 });
 
+test('the effort slider keeps its endless animations paused unless their state is on', () => {
+  const css = CSS.replace(/\/\*[\s\S]*?\*\//g, '');
+  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  for (const sel of ['.effort-blob', '.effort-blob > i', '.effort-star-layer', '.effort-star-layer.twinkle']) {
+    const rule = new RegExp(`(?:^|\\})\\s*${esc(sel)}\\s*\\{[^}]*animation:[^}]*infinite[^}]*\\}`).exec(css);
+    assert.ok(rule && /paused/.test(rule[0]), `${sel} starts paused`);
+  }
+  assert.ok(/\.effort-slider:is\(\[data-top\], \[data-persistent\]\) :is\(\.effort-blob, \.effort-blob > i\) \{ animation-play-state: running; \}/.test(css));
+  assert.ok(/\.effort-slider\[data-fast\] \.effort-star-layer \{ animation-play-state: running; \}/.test(css));
+});
+
 test('the scroll-to-bottom dots breathe only when the button is shown, busy and not hovered', () => {
   assert.ok(!/(?:^|\})\s*\.scroll-dots i\s*\{[^}]*animation:\s*dot-breathe/.test(CSS), 'the base rule must not animate');
   assert.ok(/\.scroll-bottom\.show\.busy:not\(:hover\) \.scroll-dots i \{ animation: dot-breathe/.test(CSS));
 });
 
 console.log('\ntimers that never stop');
+
+function frameHarness() {
+  const body = require('./renderer-source.cjs').fnBody(read('src/renderer/ui.js'), 'createFrameClock');
+  const create = new Function(`return ${body}\n}`)();
+  const scheduled = new Map();
+  let id = 0;
+  const frames = create((fn) => { scheduled.set(++id, fn); return id; }, (key) => scheduled.delete(key));
+  const pulse = (now) => {
+    const callbacks = [...scheduled.values()];
+    scheduled.clear();
+    for (const fn of callbacks) fn(now);
+  };
+  return { frames, scheduled, pulse };
+}
+
+test('the frame clock never requests work while idle and follows the display up to the selected cap', () => {
+  for (const hz of [30, 60, 75, 90, 120, 144, 165, 240]) {
+    for (const limit of [false, true]) {
+      const { frames, scheduled, pulse } = frameHarness();
+      assert.equal(frames.fps, 120);
+      frames.setLimited(limit);
+      assert.equal(scheduled.size, 0);
+      let count = 0;
+      const tick = () => { count++; frames.requestAnimationFrame(tick); };
+      frames.requestAnimationFrame(tick);
+      for (let i = 0; i < hz * 3; i++) pulse(i * 1000 / hz);
+      assert.equal(count, Math.min(hz, limit ? 60 : 120) * 3, `${hz} Hz, limit ${limit}`);
+    }
+  }
+});
+
+test('one frame serves all animations, supports cancellation and resumes without a burst', () => {
+  const { frames, scheduled, pulse } = frameHarness();
+  const times = [];
+  const again = (now) => times.push(now);
+  frames.requestAnimationFrame((now) => {
+    times.push(now);
+    frames.cancelAnimationFrame(cancelled);
+    frames.requestAnimationFrame(again);
+  });
+  const cancelled = frames.requestAnimationFrame(() => times.push('cancelled'));
+  frames.requestAnimationFrame(again);
+  assert.equal(scheduled.size, 1);
+  pulse(0);
+  assert.deepStrictEqual(times, [0, 0]);
+  frames.setHidden(true);
+  assert.equal(scheduled.size, 0);
+  pulse(50);
+  frames.setHidden(false);
+  pulse(5000);
+  assert.deepStrictEqual(times, [0, 0, 5000]);
+  assert.equal(scheduled.size, 0);
+  frames.cancelAnimationFrame(frames.requestAnimationFrame(again));
+  assert.equal(scheduled.size, 0);
+});
+
+test('tray and minimised windows throttle; covering the preview does not', () => {
+  const src = read('src/main.cjs');
+  const body = require('./renderer-source.cjs').fnBody(src, 'throttleHiddenWindow');
+  const win = new (require('events').EventEmitter)();
+  let visible = true, minimized = false;
+  const changes = [];
+  win.isVisible = () => visible;
+  win.isMinimized = () => minimized;
+  win.isDestroyed = () => false;
+  win.webContents = Object.assign(new (require('events').EventEmitter)(), {
+    isDestroyed: () => false,
+    setBackgroundThrottling(on) { changes.push(on); this.backgroundThrottling = on; }
+  });
+  const notices = [];
+  const preview = [];
+  new Function('win', 'send', 'screenIndicator', `${body}\n}\nthrottleHiddenWindow(win);`)(win, (channel, hidden) => {
+    assert.equal(channel, 'window:hidden');
+    notices.push(hidden);
+  }, { setPreviewHidden: (hidden) => preview.push(hidden) });
+  win.emit('blur');
+  minimized = true;
+  win.emit('minimize');
+  visible = false;
+  win.emit('hide');
+  minimized = false;
+  win.emit('restore');
+  assert.deepStrictEqual(changes, [true], 'still in the tray');
+  win.webContents.emit('did-finish-load');
+  assert.deepStrictEqual(notices, [true, true], 'a reloaded renderer learns it is hidden');
+  visible = true;
+  win.emit('show');
+  visible = false;
+  win.emit('hide');
+  visible = true;
+  win.emit('show');
+  assert.deepStrictEqual(changes, [true, false, true, false]);
+  assert.deepStrictEqual(notices, [true, true, false, true, false]);
+  assert.deepStrictEqual(preview, notices, 'the live preview follows the same visibility signal');
+  assert.ok(src.includes('  throttleHiddenWindow(win);'));
+});
 
 test('the "N seconds" ticker sleeps with no label, with a hidden window, and is woken by a new label', () => {
   const block = APP.slice(APP.indexOf('let elapsedTimer = 0;'), APP.indexOf('/** Per-row menu'));
@@ -187,6 +302,48 @@ test('the Claude channel manages its own lifecycle and is never unsubscribed her
   u.unloadIdleThread('c');
   assert.deepStrictEqual(u.rpc, []);
   assert.strictEqual(u.S.views.get('c').turns.length, 1);
+});
+
+test('only persisted native pages cool down; small views stay warm longer without keeping the engine subscribed', () => {
+  for (const engine of ['claude', 'gemini']) {
+    const u = unloader();
+    const completed = { id: 'done', status: 'completed', _historySaved: true, items: [] };
+    const view = u.view({ meta: { engine }, turns: [completed] });
+    u.S.views.set('a', view);
+    u.unloadIdleThread('a');
+    assert.equal(view.turns.length, 1);
+    assert.equal(u.timers.length, 1);
+    u.timers[0].fn();
+    assert.deepStrictEqual(view.turns, []);
+    assert.equal(view.loaded, false);
+    assert.equal(view.resumed, false);
+    assert.equal(view.turnsCursor, null);
+    assert.deepStrictEqual(u.rpc, []);
+    const large = u.view({ meta: { engine }, turns: [{ ...completed, items: [{ text: 'x'.repeat(600000) }] }] });
+    u.S.views.set('b', large);
+    u.unloadIdleThread('b');
+    assert.equal(large.turns.length, 0);
+    assert.deepStrictEqual(u.rpc, []);
+  }
+});
+
+test('native cache eviction keeps local changes, failed saves, loads, live work and outstanding approvals', () => {
+  for (const extra of [
+    { historyLoad: {} }, { olderPage: {} }, { historyOnly: true }, { goal: { status: 'active' } },
+    { approvals: new Map([['id', {}]]) }, { answered: new Map([['question', {}]]) },
+    ...[{ _historySaved: false }, { status: 'inProgress' }, { _placeholder: true }, { _pendingUser: [{}] },
+      { items: [{ _editing: true }] }, { diff: 'unsaved' }].map((fields) => ({
+      turns: [{ id: 't', status: 'completed', _historySaved: true, ...fields }]
+    }))
+  ]) {
+    const u = unloader();
+    const v = u.view({ meta: { engine: 'claude' }, turns: [{ _historySaved: true, status: 'completed' }], ...extra });
+    u.S.views.set('a', v);
+    u.unloadIdleThread('a', true);
+    assert.equal(v.turns.length, 1);
+    assert.ok(v.loaded && v.resumed);
+    assert.deepStrictEqual(u.rpc, []);
+  }
 });
 
 test('scheduling twice keeps one timer; coming back cancels it', () => {

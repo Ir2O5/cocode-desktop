@@ -41,6 +41,33 @@ test('unreadable project metadata is not a successful empty list or a basis for 
   }
 });
 
+test('startup overlaps layout, projects and automation IPC but paints only after all three resolve', async () => {
+  const source = appSource();
+  const calls = [], resolvers = {};
+  const wait = (name) => () => new Promise((resolve) => { calls.push(name); resolvers[name] = resolve; });
+  const S = { projects: [], settings: {}, automationThreadIds: new Set() };
+  const ctx = vm.createContext({
+    S, api: { sidebarLayout: { get: wait('layout') }, projects: { list: wait('projects') },
+      automations: { list: wait('automations') } },
+    renderSidebar: () => calls.push('render'), showNewThread: () => calls.push('new'),
+    refreshAllThreadLists: async () => calls.push('history')
+  });
+  for (const name of ['loadProjects', 'refreshProjects', 'refreshAutomationThreadIds']) {
+    vm.runInContext(`async ${fnBody(source, name)}\n}`, ctx);
+  }
+  const boot = ctx.loadProjects();
+  assert.deepEqual(calls, ['layout', 'projects', 'automations']);
+  resolvers.projects([{ id: 'a' }]);
+  resolvers.layout({ projectOrder: ['a'] });
+  await new Promise(setImmediate);
+  assert.equal(calls.length, 3);
+  resolvers.automations([{ threadIds: ['background'] }]);
+  assert.equal(await boot, true);
+  assert.equal(S.activeProjectId, 'a');
+  assert.ok(S.automationThreadIds.has('background'));
+  assert.deepEqual(calls.slice(3), ['render', 'new', 'history']);
+});
+
 test('sidebar distinguishes loading and failure from genuinely empty saved history', async () => {
   const source = appSource();
   const S = {

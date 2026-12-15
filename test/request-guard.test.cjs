@@ -198,39 +198,5 @@ test('preserve-content mode never truncates historical tool output above the leg
   }
 });
 
-test('Gemini inline images are collected and trimmed by the lossy guard', () => {
-  const gemini = {
-    contents: [{
-      role: 'user',
-      parts: Array.from({ length: KEEP_IMAGES + 2 }, (_, i) => ({
-        inlineData: { mimeType: 'image/png', data: `${Buffer.from(`img-${i}-`).toString('base64')}${'A'.repeat(2000)}` }
-      }))
-    }]
-  };
-  const raw = encode(gemini);
-  assert.strictEqual(collectImages(gemini).length, KEEP_IMAGES + 2);
-  const { buffer, stats } = shrinkRequest(raw, 'application/json', { keepContent: false });
-  assert.ok(stats && stats.dropped === 2, `expected two dropped, got ${stats && stats.dropped}`);
-  const parsed = JSON.parse(buffer.toString('utf8'));
-  assert.strictEqual(collectImages(parsed).length, KEEP_IMAGES);
-  const parts = parsed.contents[0].parts;
-  assert.ok(parts[0].text && parts[0].text.includes('image omitted'), 'oldest parts become text stubs');
-  assert.ok(parts[parts.length - 1].inlineData, 'newest image survives');
-});
-
-test('Gemini function responses are truncated only in lossy mode', () => {
-  const value = {
-    contents: [{ role: 'user', parts: [{ functionResponse: {
-      name: 'read_file', response: { output: 'x'.repeat(HARD_LIMIT_BYTES + 8192) } } }] }]
-  };
-  const raw = encode(value);
-  const keep = shrinkRequest(raw, 'application/json', { keepContent: true });
-  assert.strictEqual(keep.stats, null, 'preserve mode must not rewrite history');
-  const lossy = shrinkRequest(raw, 'application/json', { keepContent: false });
-  assert.ok(lossy.stats && lossy.stats.truncated === 1, `truncated=${lossy.stats && lossy.stats.truncated}`);
-  const out = JSON.parse(lossy.buffer.toString('utf8')).contents[0].parts[0].functionResponse.response.output;
-  assert.ok(out.length < HARD_LIMIT_BYTES && out.includes('truncated'));
-});
-
 console.log(`\n${passed} passed, ${failures.length} failed`);
 process.exit(failures.length ? 1 : 0);

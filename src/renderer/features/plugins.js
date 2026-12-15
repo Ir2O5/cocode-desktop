@@ -143,7 +143,6 @@
 
     let pet = null; // { key, meta, sheet, el, canvas, row, frame, timer, transient }
     let pulseTimer = null;
-    const reducedMotion = () => Boolean(S.settings.powerSaving) || window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
     function petPrefs() {
       const p = S.settings.pet || {};
@@ -248,10 +247,10 @@
     }
 
     function step() {
-      if (!pet) return;
+      if (!pet || document.hidden || window.UI.frames.hidden) return;
       const st = pet.meta.states[pet.row];
       draw();
-      if (reducedMotion() || document.hidden) return;
+      if (window.UI.motionReduced()) return;
       pet.timer = setTimeout(() => {
         if (!pet) return;
         pet.frame += 1;
@@ -336,12 +335,15 @@
     }
 
     window.addEventListener('resize', placePet);
-    document.addEventListener('visibilitychange', () => {
+    function syncPetMotion() {
       if (!pet) return;
       clearTimeout(pet.timer);
       pet.timer = null;
-      if (!document.hidden) step();
-    });
+      step();
+    }
+    document.addEventListener('visibilitychange', syncPetMotion);
+    document.addEventListener('cocode:window-visibility', syncPetMotion);
+    new MutationObserver(syncPetMotion).observe(document.documentElement, { attributes: true, attributeFilter: ['data-motion'] });
 
     /** Settings changed (or first boot): re-read the chosen pet and theme. */
     function refreshPlugins() {

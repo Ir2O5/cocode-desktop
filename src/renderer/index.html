@@ -194,14 +194,19 @@
             </div>
             <div class="composer-banner" id="composer-banner" hidden></div>
             <div class="queue-bar" id="queue-bar" hidden></div>
+            <div class="goal-bar" id="goal-bar" hidden></div>
             <div class="composer" id="composer">
               <div class="composer-drafts">
                 <div class="quote-drafts" id="quote-drafts" hidden></div>
                 <div class="annotation-drafts" id="annotation-drafts" hidden></div>
                 <div class="attachments" id="attachments" hidden></div>
               </div>
-              <textarea id="prompt" rows="1" placeholder="描述你想完成的事，例如：帮我把这份 PDF 总结成要点"></textarea>
+              <div class="composer-input">
+                <div class="composer-ghost" id="composer-ghost" aria-hidden="true" hidden></div>
+                <textarea id="prompt" rows="1" placeholder="输入/获取命令"></textarea>
+              </div>
               <div class="mention-popup" id="mention-popup" hidden></div>
+              <div class="slash-popup" id="slash-popup" hidden></div>
               <!-- DSH conversation.input.dock: a plugin panel above the composer bar. -->
               <div class="plugin-composer-dock" id="plugin-composer-dock" data-slot="conversation.input.dock"></div>
               <div class="composer-bar">
@@ -294,9 +299,9 @@
   <script src="../shared/voice-simplify.js"></script>
   <script src="../shared/voice-segments.js"></script>
   <script src="../shared/voice-language.js"></script>
+  <script src="../shared/screen-rules.js"></script>
   <script src="../shared/voice-range.js"></script>
   <script src="voice-input.js"></script>
-  <script src="vendor/text-editor/editor.js"></script>
   <script src="preview-actions.js"></script>
   <script src="text-preview-editor.js"></script>
   <script src="cobot-chat.js"></script>
@@ -334,6 +339,7 @@
   <script src="features/drafts.js"></script>
   <script src="../shared/image-options.js"></script>
   <script src="image-picker.js"></script>
+  <script src="effort-slider.js"></script>
   <script src="features/paste-attachments.js"></script>
   <script src="features/queue.js"></script>
   <script src="features/share.js"></script>

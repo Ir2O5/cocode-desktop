@@ -76,8 +76,8 @@ async function fixture() {
   reopen();
   const { thread } = await engine.request('thread/start', { cwd: root, sandbox: 'read-only' });
   const source = thread.id;
-  async function begin(threadId, input) {
-    const { turn } = await engine.request('turn/start', { threadId, input: [text(input)], sandbox: 'read-only' });
+  async function begin(threadId, input, model) {
+    const { turn } = await engine.request('turn/start', { threadId, input: [text(input)], sandbox: 'read-only', model });
     return turn.id;
   }
   async function end(threadId, answer, result) {
@@ -101,6 +101,31 @@ async function fixture() {
   const history = (threadId) => sessions.get(engine.thread(threadId).acpId).map((m) => m.text);
   return { get engine() { return engine; }, root: source, reopen, calls, entries, sessions, controls, begin, end, turn, fork, history };
 }
+
+test('Gemini ACP applies notes on a model switch or edit, not on every message', async () => {
+  const f = await fixture();
+  const store = require('../src/main/prompt-store.cjs');
+  const { FAMILIES } = require('../src/main/model-profiles.cjs');
+  const dir = store.materialize('gemini', FAMILIES);
+  const send = async (model, input) => {
+    await f.begin(f.root, input, model);
+    const blocks = f.calls.findLast((c) => c.method === 'session/prompt').p.prompt;
+    await f.end(f.root, 'done');
+    assert.equal(blocks.at(-1).text, input);
+    return blocks.slice(0, -1).map((b) => b.text).join('\n');
+  };
+  assert.match(await send('Gemini-4-carbon', 'one'), /reproduce a finding/);
+  assert.equal(await send('Gemini-4-carbon', 'two'), '');
+  assert.match(await send('Gemini-4-neon', 'three'), /identifiers, units and order/);
+  fs.writeFileSync(path.join(dir, 'Gemini-4-neon.md'), 'EDITED NEON');
+  assert.match(await send('Gemini-4-neon', 'four'), /EDITED NEON/);
+  assert.doesNotMatch(await send('Gemini-4-carbon', 'five'), /EDITED NEON/);
+  await f.begin(f.root, 'six', 'Gemini-4-neon');
+  await f.end(f.root, '', { stopReason: 'cancelled' });
+  assert.match(await send('Gemini-4-neon', 'retry'), /EDITED NEON/);
+  assert.match(await send('gemini-unmapped', 'fallback'), /Previous model notes no longer apply/);
+  assert.doesNotMatch(JSON.stringify(f.engine._turns(f.root)), /EDITED NEON|reproduce a finding/);
+});
 
 test('selected prefix survives reopening, new prompts and fork-of-fork; parent is unchanged', async () => {
   const f = await fixture();

@@ -505,11 +505,11 @@ function buildConfig(o) {
   return config;
 }
 
-function basePrompt(settings) {
+function basePrompt(settings, model) {
   try {
     const s = settings || require('../settings.cjs').loadSettings();
     const system = promptStore.systemPrompt(s);
-    const channel = promptStore.claudePrompt(s);
+    const channel = promptStore.claudePrompt(s, model || s.model);
     // The shared system prompt carries the working rules; the Claude prompt
     // carries the modified OpenCode runtime's tool dialect. Either
     // layer can be unmounted, so a null channel still leaves the system rules.

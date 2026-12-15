@@ -1,0 +1,1 @@
+Keep planning proportional to the number of dependencies. Separate confirmed observations from interpretation. For iterative changes, inspect the affected result after each meaningful revision and stop when the user's acceptance criteria are met.

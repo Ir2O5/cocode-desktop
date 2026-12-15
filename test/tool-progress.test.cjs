@@ -148,15 +148,15 @@ test('distinguishes browser and desktop operations without relabeling unrelated 
   const activity = (tool, args, server = 'cua-driver', status = 'inProgress') => currentActivity({
     items: [{ type: 'mcpToolCall', status, server, tool, arguments: args }]
   });
-  assert.equal(activity('browser_click'), '正在操作浏览器');
-  assert.equal(activity('get_browser_state', {}, 'cua_driver'), '正在操作浏览器');
-  assert.equal(activity('get_window_state'), '正在操作桌面');
-  assert.equal(activity('run_steps', { steps: [{ tool: 'get_window_state' }, { tool: 'click' }] }), '正在操作桌面');
-  assert.equal(activity('run_steps', '{"steps":[{"tool":"browser_click"}]}'), '正在操作浏览器');
+  assert.equal(activity('browser_click'), '正在操作浏览器 · 正在点击网页');
+  assert.equal(activity('get_browser_state', {}, 'cua_driver'), '正在操作浏览器 · 正在查看网页');
+  assert.equal(activity('get_window_state'), '正在操作桌面 · 正在查看窗口');
+  assert.equal(activity('run_steps', { steps: [{ tool: 'get_window_state' }, { tool: 'click' }] }), '正在操作桌面 · 正在执行 2 步');
+  assert.equal(activity('run_steps', '{"steps":[{"tool":"browser_click"}]}'), '正在操作浏览器 · 正在点击网页');
   assert.equal(activity('run_steps', { steps: [{ tool: 'browser_click' }, { tool: 'click' }] }), '正在调用工具');
   assert.equal(activity('run_steps', '{'), '正在调用工具');
-  assert.equal(activity('get_guide'), '正在调用工具');
+  assert.equal(activity('get_guide'), '正在阅读屏幕操控说明');
   assert.equal(activity('browser_click', {}, 'other-server'), '正在调用工具');
   assert.equal(activity('browser_click', {}, 'cua-driver', 'completed'), '正在思考');
-  assert.equal(currentActivity({ items: [{ type: 'commandExecution', status: 'inProgress', command: 'cua-driver browser_click' }] }), '正在操作浏览器');
+  assert.equal(currentActivity({ items: [{ type: 'commandExecution', status: 'inProgress', command: 'cua-driver browser_click' }] }), '正在操作浏览器 · 正在点击网页');
 });

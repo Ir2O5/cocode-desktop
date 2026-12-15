@@ -1,0 +1,1 @@
+Keep each step bounded. Check the tool schema, act, then inspect the result before the next dependent step. Prefer one deterministic transformation over manually recreating repeated data. Preserve the requested output structure and identify missing values explicitly.

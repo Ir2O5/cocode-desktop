@@ -25,10 +25,8 @@
   }
 
   function voiceLanguage() {
-    const locale = navigator.language || document.documentElement.lang || '';
-    return window.VoiceLanguage
-      ? window.VoiceLanguage.whisperLanguage(voiceLanguageSetting(), locale)
-      : (window.I18N.lang === 'en' ? 'english' : 'chinese');
+    const setting = voiceLanguageSetting();
+    return setting === 'zh' || setting === 'en' ? setting : '';
   }
 
   async function voiceConsent(dialog, tr) {
@@ -93,7 +91,7 @@
     const el = document.createElement('div');
     el.className = 'voice-tip';
     el.setAttribute('role', 'status');
-    el.textContent = run.tr('首次使用需在本机加载语音模型，通常几秒；之后可离线转写。');
+    el.textContent = run.tr('正在本机加载语音模型，通常几秒；录音已开始，加载完成后自动转写。');
     document.body.appendChild(el);
     loadTip = el;
     loadTipAnchor = run.button;
@@ -117,7 +115,7 @@
     button.setAttribute('aria-pressed', String(state === 'recording'));
   }
 
-  function finish(run, { cancelWorker = false } = {}) {
+  function finish(run) {
     if (job !== run) return;
     job = null;
     if (loadTipAnchor === run.button) dismissLoadTip();
@@ -130,18 +128,18 @@
     if (run.native) run.native.cancel().catch(() => {});
     if (worker) {
       if (run.onMessage) worker.port.removeEventListener('message', run.onMessage);
-      if (cancelWorker || !modelReady) {
-        worker.terminate();
-        worker = null;
-        modelReady = false;
-      }
+      // A model is loaded for one dictation only; release its WASM memory as
+      // soon as the transcript is complete (or the run is cancelled).
+      worker.terminate();
+      worker = null;
+      modelReady = false;
     }
     paint(run, 'idle');
   }
 
   function fail(run, key) {
     if (job !== run) return;
-    finish(run, { cancelWorker: true });
+    finish(run);
     run.toast(run.tr(key), { kind: 'error' });
   }
 
@@ -192,7 +190,7 @@
     if (run.onMessage) return modelReady;
     worker ||= voiceWorker();
     run.onMessage = ({ data }) => {
-      if (!live(run)) return finish(run, { cancelWorker: true });
+      if (!live(run)) return finish(run);
       if (data.unavailable) return fail(run, '本地语音识别组件不可用，请重新安装 CoCode。');
       if (data.error) return fail(run, MODEL_FAILURE);
       if (data.ready) {
@@ -217,12 +215,12 @@
     return new Promise((resolve) => {
       run.resolveModel = resolve;
       run.deadline = setTimeout(() => fail(run, MODEL_FAILURE), WAIT_MS);
-      worker.port.postMessage({ warmup: true });
+      worker.port.postMessage({ warmup: true, language: run.language });
     });
   }
 
   async function drain(run) {
-    if (!live(run)) return finish(run, { cancelWorker: true });
+    if (!live(run)) return finish(run);
     if (!run.processing && !run.pending.length && run.captureDone) {
       finish(run);
       if (!run.recognized) run.toast(run.tr(run.hadAudio
@@ -239,12 +237,12 @@
     } catch (_) {
       return fail(run, '无法读取录音，请再试一次');
     }
-    if (!live(run)) return finish(run, { cancelWorker: true });
+    if (!live(run)) return finish(run);
     run.hadAudio = true;
     try {
       if (run.native) {
         const text = await run.native.transcribe(run.language, samples).catch(() => null);
-        if (!live(run)) return finish(run, { cancelWorker: true });
+        if (!live(run)) return finish(run);
         if (text) {
           run.recognized = true;
           insert(run, text);
@@ -255,7 +253,7 @@
         // An installed recognizer can still miss a phrase. Retry the same audio locally.
         if (!await watchWorker(run)) return;
       }
-      if (!live(run)) return finish(run, { cancelWorker: true });
+      if (!live(run)) return finish(run);
       run.deadline = setTimeout(() => fail(run, '本地语音转写超时，请重试'), WAIT_MS);
       worker.port.postMessage({ samples, language: run.language }, [samples.buffer]);
     } catch (_) {
@@ -312,15 +310,21 @@
           if (!live(run)) return finish(run);
           if (!available) run.native = null;
         }
-        if (!run.native && !modelReady && !loadHintShown) {
-          loadHintShown = true;
-          showLoadTip(run);
+        if (!run.native) {
+          if (!loadHintShown) {
+            loadHintShown = true;
+            showLoadTip(run);
+          }
+          // Load the model while the microphone opens; recorded chunks queue
+          // in run.pending and are drained as soon as the worker is ready.
+          watchWorker(run).then((ok) => {
+            if (ok && live(run)) drain(run);
+          }).catch(() => {});
         }
-        if (!run.native && !await watchWorker(run)) return;
       } catch (_) {
         return fail(run, MODEL_FAILURE);
       }
-      if (!live(run)) return finish(run, { cancelWorker: true });
+      if (!live(run)) return finish(run);
       const allowed = await window.agent?.requestMicrophone?.();
       if (!live(run)) return finish(run);
       if (allowed === false) return fail(run, '麦克风权限未开启，请在系统设置中允许 CoCode 使用麦克风。');
@@ -335,7 +339,7 @@
       run.source = context.createMediaStreamSource(run.stream);
       run.capture = new AudioWorkletNode(context, 'cocode-voice-capture', { channelCount: 1, channelCountMode: 'explicit' });
       run.capture.port.onmessage = ({ data }) => {
-        if (!live(run)) return finish(run, { cancelWorker: true });
+        if (!live(run)) return finish(run);
         if (data.stopped) return endCapture(run);
         const rms = level(data.samples);
         if (run.phase === 'recording') meter(run, rms);
@@ -375,14 +379,14 @@
         // its pending transcript — reopening voice input looked like it wiped
         // the text. Let draining/transcribing finish; the next click starts a
         // fresh run.
-        if (job.phase === 'starting') return finish(job, { cancelWorker: true });
+        if (job.phase === 'starting') return finish(job);
         if (!job.busyHinted) {
           job.busyHinted = true;
           toast(tr('正在转写，请稍候…'), { kind: 'info' });
         }
         return;
       }
-      if (job) finish(job, { cancelWorker: true });
+      if (job) finish(job);
       start({ input, button, owner, ownerAtStart: owner(), tr, toast, pending: [], levels: [0, 0, 0],
         draft: input.value, insertAt: input.selectionStart, replaceTo: input.selectionEnd,
         bars: [...button.querySelectorAll('.voice-wave line')],
@@ -390,7 +394,7 @@
     });
     return button;
   };
-  features.cancelVoiceInput = () => { if (job) finish(job, { cancelWorker: true }); };
+  features.cancelVoiceInput = () => { if (job) finish(job); };
   features.voiceInputEnabled = () => localStorage.getItem(consentKey) === '1';
   features.setVoiceInputEnabled = (enabled) => {
     localStorage.setItem(consentKey, enabled ? '1' : '0');
@@ -398,7 +402,17 @@
   };
   features.voiceLanguageSetting = voiceLanguageSetting;
   features.setVoiceLanguageSetting = (value) => {
-    localStorage.setItem(languageKey, value === 'zh' || value === 'en' ? value : 'auto');
+    const next = value === 'zh' || value === 'en' ? value : 'auto';
+    if (next === voiceLanguageSetting()) return;
+    localStorage.setItem(languageKey, next);
+    // SenseVoice binds the spoken language when the recognizer is created, so a
+    // changed setting takes effect in a fresh worker.
+    if (job) finish(job);
+    else if (worker) {
+      worker.terminate();
+      worker = null;
+      modelReady = false;
+    }
   };
   features.localVoiceWorker = voiceWorker;
 })();

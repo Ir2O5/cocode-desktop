@@ -12,7 +12,12 @@ const server = `
     const { id, method, params } = JSON.parse(line);
     if (id === undefined) return;
     const properties = {query:{type:'string'}};
-    if (!process.env.LEGACY_SCREEN_FIXTURE) properties.include_screenshot = {type:'boolean'};
+    if (!process.env.LEGACY_SCREEN_FIXTURE) {
+      properties.include_screenshot = {type:'boolean'};
+      properties.max_image_dimension = {type:'integer'};
+      properties.max_dimension = {type:'integer'};
+      properties.session = {type:'string'};
+    }
     const result = method === 'tools/list'
       ? {tools:[{name:'get_window_state', inputSchema:{properties}}]}
       : method === 'tools/call' ? {arguments:params.arguments} : {};
@@ -30,28 +35,40 @@ async function connect(t, legacy = false) {
   return d;
 }
 
+const capped = (args) => ({ ...args, max_image_dimension: 1280 });
+
 test('a targeted control read omits pixels by default after discovery; IDs and Unicode survive', async (t) => {
   const d = await connect(t);
   const a = { pid: 123, window_id: 456, query: '保存 🎨', since: 'latest', session: 'fixture' };
   assert.deepEqual((await d.call('get_window_state', a)).arguments, a, 'no assumptions before discovery');
   const list = await d._request('tools/list', {});
   assert.match(list.tools[0].description, /include_screenshot:true/);
-  assert.deepEqual((await d.call('get_window_state', a)).arguments, { ...a, include_screenshot: false });
+  assert.deepEqual((await d.call('get_window_state', a)).arguments, { ...a, include_screenshot: false, max_image_dimension: 1280 });
   assert.deepEqual((await d.call('get_browser_state', a)).arguments, a, 'browser semantics are independent');
 });
 
-test('visual requests, unfiltered windows and unrelated calls retain the driver defaults', async (t) => {
+test('screenshot calls get a default long-edge cap; explicit limits keep the driver defaults', async (t) => {
   const d = await connect(t);
   await d._request('tools/list', {});
   for (const args of [
-    {}, { query: ' ' }, { query: '保存', include_screenshot: true }, { query: '保存', include_screenshot: false },
-    { query: 'Preview', max_dimension: 600 }, { query: 'Preview', max_image_dimension: 0 },
-    { query: 'Preview', include_accessibility_tree: false }, { query: 'Preview', screenshot_out_file: 'fixture.png' },
-    { query: 'Preview', capture_mode: 'vision' }, { query: 'Preview', full_output: true },
-    { query: 'Preview', display_only: true }
-  ]) assert.deepEqual((await d.call('get_window_state', args)).arguments, args);
+    { session: 'fixture' },
+    { session: 'fixture', query: ' ' },
+    { session: 'fixture', query: '保存', include_screenshot: true },
+    { session: 'fixture', query: '保存', include_screenshot: false },
+    { session: 'fixture', query: 'Preview', include_accessibility_tree: false },
+    { session: 'fixture', query: 'Preview', screenshot_out_file: 'fixture.png' },
+    { session: 'fixture', query: 'Preview', capture_mode: 'vision' },
+    { session: 'fixture', query: 'Preview', full_output: true },
+    { session: 'fixture', query: 'Preview', display_only: true }
+  ]) assert.deepEqual((await d.call('get_window_state', args)).arguments, capped(args));
+  for (const args of [
+    { session: 'fixture', query: 'Preview', max_dimension: 600 },
+    { session: 'fixture', query: 'Preview', max_image_dimension: 0 },
+    { session: 'fixture', max_dimension: 0 },
+    { session: 'fixture', max_image_dimension: 2000 }
+  ]) assert.deepEqual((await d.call('get_window_state', args)).arguments, args, 'an explicit limit wins');
   const batch = { steps: [{ tool: 'click', args: { name: '完成' } }], observe: {} };
-  assert.deepEqual((await d.call('run_steps', batch)).arguments, batch);
+  assert.deepEqual((await d.call('run_steps', batch)).arguments, batch, 'unrelated calls are untouched');
 });
 
 test('a legacy driver that does not advertise screenshot control receives no unknown parameter', async (t) => {

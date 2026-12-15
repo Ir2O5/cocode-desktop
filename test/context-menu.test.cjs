@@ -55,13 +55,33 @@ const flags = { canUndo: true, canRedo: false, canCut: true, canCopy: true, canP
   assert.ok(injected.some((code) => code.includes('window.Quotes.add') && code.includes('一段AI回复')), 'the captured text reaches the composer');
   console.log('ok: a selection in an AI reply can be quoted from the native menu');
 
+  // The user's own bubble is quotable too: quoting an earlier message is how
+  // one follows up on something said before the reply in progress.
+  popup = null;
+  template = null;
+  injected.length = 0;
+  let probedUserBubble = false;
+  window.webContents.executeJavaScript = async (code) => {
+    if (String(code).includes('.user-msg')) probedUserBubble = true;
+    injected.push(String(code));
+    return true;
+  };
+  window.webContents.emit('context-menu', {}, { selectionText: '一段用户消息', editFlags: flags, x: 7, y: 8 });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(probedUserBubble, 'the selection probe must look at user bubbles');
+  const userQuote = template.find((it) => it.label === '引用');
+  assert.ok(userQuote, 'a selection in a user message must offer Quote');
+  userQuote.click();
+  assert.ok(injected.some((code) => code.includes('window.Quotes.add') && code.includes('一段用户消息')), 'the user message text reaches the composer');
+  console.log('ok: a selection in a user message can be quoted from the native menu');
+
   popup = null;
   template = null;
   window.webContents.executeJavaScript = async () => false;
   window.webContents.emit('context-menu', {}, { selectionText: '一段普通文本', editFlags: flags });
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepStrictEqual(template.filter((it) => it.label === '引用'), [], 'only replies may be quoted');
-  console.log('ok: selections outside AI replies keep the plain copy menu');
+  assert.deepStrictEqual(template.filter((it) => it.label === '引用'), [], 'only message bubbles may be quoted');
+  console.log('ok: selections outside message bubbles keep the plain copy menu');
 
   popup = null;
   template = null;

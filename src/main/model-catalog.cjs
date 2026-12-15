@@ -50,7 +50,7 @@ function jsonEnd(text, start) {
   return -1;
 }
 
-function extractTemplate(binary) {
+function extractBuiltinModels(binary) {
   const buf = fs.readFileSync(binary);
   // The Windows build embeds the catalog with CRLF line endings; matching only
   // the LF form made every Windows catalog build fail, which in turn made the
@@ -58,24 +58,39 @@ function extractTemplate(binary) {
   let at = buf.indexOf(Buffer.from('{\n  "models": ['));
   if (at === -1) at = buf.indexOf(Buffer.from('{\r\n  "models": ['));
   if (at === -1) throw new Error('bundled model catalog not found in codex binary');
-  const text = buf.subarray(at, at + 8 * 1024 * 1024).toString('utf-8');
+  const text = buf.subarray(at, at + 16 * 1024 * 1024).toString('utf-8');
   const end = jsonEnd(text, 0);
   if (end === -1) throw new Error('bundled model catalog is truncated');
-  const { models } = JSON.parse(text.slice(0, end));
-  return models.find((m) => m.slug === PREFERRED_TEMPLATE) || models[models.length - 1];
+  return JSON.parse(text.slice(0, end)).models;
 }
 
-/** Template entry, cached per codex binary (size + mtime) to avoid re-reading it. */
+/** Persistent-mode prompts and the 24h budget live in the bundled GPT-6.3 entry. */
+function persistentMessagesFrom(models) {
+  const out = {};
+  for (const model of models) {
+    const messages = model && model.model_messages;
+    if (!messages || (!messages.persistent_instructions && !messages.persistent_turn_budget)) continue;
+    out[model.slug] = {
+      ...(messages.persistent_instructions ? { persistent_instructions: messages.persistent_instructions } : {}),
+      ...(messages.persistent_turn_budget ? { persistent_turn_budget: messages.persistent_turn_budget } : {})
+    };
+  }
+  return out;
+}
+
+/** Template entry and persistent-mode messages, cached per codex binary (size + mtime). */
 function loadTemplate(binary) {
   const st = fs.statSync(binary);
   const signature = `${st.size}:${st.mtimeMs}`;
   try {
     const cached = JSON.parse(fs.readFileSync(TEMPLATE_CACHE, 'utf-8'));
-    if (cached.signature === signature && cached.entry) return cached.entry;
+    if (cached.signature === signature && cached.entry && cached.persistent) return cached;
   } catch (_) {}
-  const entry = extractTemplate(binary);
-  writeFileAtomic(TEMPLATE_CACHE, JSON.stringify({ signature, entry }));
-  return entry;
+  const models = extractBuiltinModels(binary);
+  const entry = models.find((m) => m.slug === PREFERRED_TEMPLATE) || models[models.length - 1];
+  const persistent = persistentMessagesFrom(models);
+  writeFileAtomic(TEMPLATE_CACHE, JSON.stringify({ signature, entry, persistent }));
+  return { entry, persistent };
 }
 
 function readCatalogSlugs() {
@@ -203,7 +218,10 @@ function promptSignature(settings, models = null) {
   // Per-family catalog overrides (including the effort levels) are baked into the
   // same file, so editing model-profiles.cjs has to invalidate it as well.
   hash.update('\0families\0');
-  hash.update(JSON.stringify(FAMILIES.map((f) => [f.id, f.prompt, f.base || null, String(f.match), String(f.reasoningMatch || ''), f.catalog || null, f.levels || null, Boolean(f.searchTool), f.reasoningLanguage !== false])));
+  hash.update(JSON.stringify(FAMILIES.map((f) => [
+    f.id, f.prompt, f.promptVariants, f.channelAdapter, f.persistentPrompt, f.base || null, String(f.match),
+    String(f.reasoningMatch || ''), f.catalog || null, f.levels || null, Boolean(f.searchTool), f.reasoningLanguage !== false
+  ])));
   hash.update('\0model-efforts\0');
   hash.update(JSON.stringify(MODEL_EFFORT_LEVELS));
   // Defaults are baked into the catalog too: a model whose official default
@@ -238,7 +256,12 @@ function writeCatalog(binary, slugs, settings) {
   if (!unique.length) return null;
   const { contextWindow, multiAgent } = settings || {};
   try {
-    const template = loadTemplate(binary);
+    const builtin = loadTemplate(binary);
+    const template = builtin.entry;
+    const persistentBySlug = builtin.persistent || {};
+    const templateMessages = { ...template.model_messages };
+    delete templateMessages.persistent_instructions;
+    delete templateMessages.persistent_turn_budget;
     // The delegation policy lives next to the shared rules; it is empty when the
     // user switched sub-agents off, so a disabled feature costs no tokens.
     const instructions = [promptStore.systemPrompt(settings), promptStore.subagentPrompt(settings, readOfferedSlugs())]
@@ -249,13 +272,28 @@ function writeCatalog(binary, slugs, settings) {
     const signature = promptSignature(settings);
     const models = unique.map((slug, i) => {
       const family = familyOf(slug);
+      const fields = catalogFor(slug);
+      const messages = { ...templateMessages, instructions_template: instructionsFor(instructions, slug, settings) };
+      if (family.promptVariants && fields.supported_reasoning_levels?.some((l) => l.effort === 'persistent')) {
+        const key = promptStore.promptModelId(family, slug).toLowerCase();
+        const persistent = persistentBySlug[key];
+        if (persistent) {
+          Object.assign(messages, persistent);
+          if (family.persistentPrompt && settings?.promptMounts?.models?.[family.id] !== false) {
+            const supplement = fs.readFileSync(path.join(__dirname, 'prompts', 'models', family.persistentPrompt), 'utf8');
+            messages.persistent_instructions = [persistent.persistent_instructions, supplement.trim()].filter(Boolean).join('\n\n');
+          }
+        }
+      }
       return {
         ...template,
         // Per-family overrides win over the GPT-shaped template (see model-profiles.cjs).
         // catalogFor() includes model-specific reasoning levels as well.
-        ...catalogFor(slug),
-        // Family-specific prompt notes.
-        model_messages: { ...(template.model_messages || {}), instructions_template: instructionsFor(instructions, slug, settings) },
+        ...fields,
+        // Family-specific prompt notes. Persistent-mode instructions and the 24h
+        // turn budget come from the bundled entry for this model, not from the
+        // GPT-5.5 template; without them a persistent turn has no deadline.
+        model_messages: messages,
         supports_search_tool: Boolean(family.searchTool),
         slug,
         display_name: slug,

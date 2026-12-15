@@ -22,6 +22,12 @@ const { strip: stripMemory } = require('./memory-transport.cjs');
 const NOTES_RE = /<(previous_conversation|auto_continue|plugin_context|skill_context)>[\s\S]*?<\/\1>\s*/g;
 const WORKDIR_RE = /(?:^|\n\n?)(?:工作区文件夹|附件)（本机路径[^\n]*）：\n(?:[ \t]*- [^\n]+(?:\n|$))+/g;
 const MAX_HITS = 80;
+const MAX_QUERIES = 8;
+const MAX_CANDIDATES = 1024;
+// Retain a bounded working set of original + folded text. Entries that don't
+// fit still participate in every search; their small match summaries are reusable.
+const TEXT_BUDGET = 32 * 1024 * 1024;
+const CANDIDATE_RESERVE = 2 * 1024 * 1024;
 
 const cache = new Map();
 
@@ -108,7 +114,11 @@ function sources(home) {
   ];
 }
 
-function load(file, reader) {
+function textSize(message) {
+  return message.text.length + (message.lower === message.text ? 0 : message.lower.length);
+}
+
+function load(file, reader, needle, budget) {
   let st;
   try {
     st = fs.statSync(file);
@@ -117,13 +127,21 @@ function load(file, reader) {
     return null;
   }
   const hit = cache.get(file);
-  if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) return hit;
+  const unchanged = hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs &&
+    hit.ctimeMs === st.ctimeMs && hit.ino === st.ino;
+  if (unchanged && (hit.messages || hit.matches.has(needle) ||
+      (hit.candidates && needle.startsWith(hit.candidates.needle)))) return hit;
+  if (hit) budget.remaining += hit.chars;
   try {
-    const entry = { size: st.size, mtimeMs: st.mtimeMs, ...reader(file) };
+    const entry = { size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino,
+      matches: unchanged ? hit.matches : new Map(), chars: 0, ...reader(file) };
     for (const message of entry.messages) {
       const lower = message.text.toLowerCase();
       message.lower = lower === message.text ? message.text : lower;
+      entry.chars += textSize(message);
     }
+    if (entry.chars <= budget.remaining - CANDIDATE_RESERVE) budget.remaining -= entry.chars;
+    else entry.transient = true;
     cache.set(file, entry);
     return entry;
   } catch (_) {
@@ -135,7 +153,39 @@ function load(file, reader) {
 function snippet(text, at, len) {
   const start = Math.max(0, at - 24);
   const end = Math.min(text.length, at + len + 56);
-  return `${start > 0 ? '…' : ''}${text.slice(start, end).replace(/\s+/g, ' ').trim()}${end < text.length ? '…' : ''}`;
+  // A sliced V8 string can retain the entire reply after its index was evicted.
+  const slice = text.slice(start, end);
+  const excerpt = text.length > 4096 ? Buffer.from(slice, 'utf16le').toString('utf16le') : slice;
+  return `${start > 0 ? '…' : ''}${excerpt.replace(/\s+/g, ' ').trim()}${end < text.length ? '…' : ''}`;
+}
+
+function match(entry, needle) {
+  const { matches, messages } = entry;
+  if (matches.has(needle)) return matches.get(needle);
+  // As the user types, a longer needle can only match a subset of the
+  // messages that matched its prefix. Recount occurrences within that subset.
+  const previous = entry.candidates;
+  const scan = previous && needle.startsWith(previous.needle) ? previous.messages : messages;
+  let count = 0, first = null, candidates = [];
+  for (const message of scan) {
+    const low = message.lower;
+    let at = low.indexOf(needle);
+    if (at < 0) continue;
+    if (candidates) {
+      if (candidates.length === MAX_CANDIDATES) candidates = null;
+      else candidates.push(message);
+    }
+    if (!first) first = { role: message.role, snippet: snippet(message.text, at, needle.length) };
+    while (at >= 0) {
+      count++;
+      at = low.indexOf(needle, at + needle.length);
+    }
+  }
+  entry.candidates = candidates && (!messages || candidates.length < messages.length) ? { needle, messages: candidates } : null;
+  const result = count ? { ...first, count } : null;
+  if (matches.size >= MAX_QUERIES) matches.delete(matches.keys().next().value);
+  matches.set(needle, result);
+  return result;
 }
 
 /**
@@ -149,26 +199,29 @@ function search(query, { home, limit = MAX_HITS } = {}) {
   const byThread = new Map();
   const files = sources(home);
   const live = new Set(files.map(([file]) => file));
-  for (const file of cache.keys()) if (!live.has(file)) cache.delete(file);
+  const budget = { remaining: TEXT_BUDGET };
+  for (const [file, entry] of cache) {
+    if (!live.has(file)) cache.delete(file);
+    else budget.remaining -= entry.chars;
+  }
   for (const [file, reader] of files) {
-    const entry = load(file, reader);
-    if (!entry || !entry.threadId) continue;
-    let count = 0;
-    let first = null;
-    for (const m of entry.messages) {
-      const low = m.lower;
-      let at = low.indexOf(needle);
-      if (at < 0) continue;
-      if (!first) first = { role: m.role, snippet: snippet(m.text, at, needle.length) };
-      while (at >= 0) {
-        count += 1;
-        at = low.indexOf(needle, at + needle.length);
-      }
+    const entry = load(file, reader, needle, budget);
+    if (!entry) continue;
+    const result = entry.threadId ? match(entry, needle) : null;
+    if (entry.transient) {
+      // Even when a whole file won't fit, a small subset often will. Keep
+      // that subset solely for extensions of this query, never for backspace.
+      entry.messages = null;
+      entry.transient = false;
+      const chars = entry.candidates?.messages.reduce((n, m) => n + textSize(m), 0) || 0;
+      if (chars > budget.remaining) entry.candidates = null;
+      entry.chars = entry.candidates ? chars : 0;
+      budget.remaining -= entry.chars;
     }
-    if (!count) continue;
+    if (!result) continue;
     const prev = byThread.get(entry.threadId);
-    if (prev) prev.count += count;
-    else byThread.set(entry.threadId, { threadId: entry.threadId, ...first, count });
+    if (prev) prev.count += result.count;
+    else byThread.set(entry.threadId, { threadId: entry.threadId, ...result });
   }
   return [...byThread.values()].sort((a, b) => b.count - a.count).slice(0, limit);
 }

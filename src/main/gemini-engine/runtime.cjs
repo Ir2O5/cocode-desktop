@@ -238,9 +238,7 @@ function prepareHome(appSettings, sessionModelRouting = false) {
       // The antigravity container returns no googleSearch grounding, so
       // google_web_search fails on every call. Hide it; the model uses the
       // shell's `websearch`, which tries Exa first and falls back to Bing RSS.
-      // read_many_files turns one folder reference into every file at once
-      // (gemini-cli#22446); the model must read files in small batches.
-      exclude: [...new Set([...((settings.tools || {}).exclude || []), 'google_web_search', 'update_topic', 'read_many_files'])]
+      exclude: [...new Set([...((settings.tools || {}).exclude || []), 'google_web_search', 'update_topic'])]
     }
   };
   if (Object.keys(agents).length) next.agents = agents;
@@ -335,7 +333,7 @@ function systemSettings() {
     general: { checkpointing: { enabled: false } },
     tools: {
       sandbox: false,
-      exclude: ['google_web_search', 'update_topic', 'read_many_files']
+      exclude: ['google_web_search', 'update_topic']
     }
   };
 }
@@ -542,10 +540,18 @@ function contextText(settings) {
   return `${parts.join('\n')}\n`;
 }
 
+// The CLI process and GEMINI.md are shared by multiple concurrent sessions.
+// Resolve only the channel-neutral notes here, against the turn's logical ID.
+function modelNotes(model, settings) {
+  const family = require('../model-profiles.cjs').familyOf(model);
+  if (family.id !== 'gemini') return '';
+  return promptStore.promptForModel(family, model, settings).trim();
+}
+
 function writeContext(settings, binary) {
   prepareHome(settings, Boolean(binary && bundlePatches(binary).sessionModelRouting));
   const text = contextText(settings);
   if (!fs.existsSync(PROMPT_FILE) || fs.readFileSync(PROMPT_FILE, 'utf-8') !== text) writeFileAtomic(PROMPT_FILE, text);
 }
 
-module.exports = { ENGINE_DIR, HOME_DIR, PROMPT_FILE, SKILLS_DIR, SYSTEM_SETTINGS_FILE, HELPER_MODELS, isGeminiModel, syncSkills, supports, bundlePatches, windowsSandbox, shellFor, writeContext, contextText, prepareHome, compressionThreshold, unsafeProjectSettings, blockingProjectSettings, inspectProjectSettings, hasExecutableHooks, systemSettings, writeSystemSettings, modelConfigsFor, windowsShellNotes };
+module.exports = { ENGINE_DIR, HOME_DIR, PROMPT_FILE, SKILLS_DIR, SYSTEM_SETTINGS_FILE, HELPER_MODELS, isGeminiModel, syncSkills, supports, bundlePatches, windowsSandbox, shellFor, writeContext, contextText, modelNotes, prepareHome, compressionThreshold, unsafeProjectSettings, blockingProjectSettings, inspectProjectSettings, hasExecutableHooks, systemSettings, writeSystemSettings, modelConfigsFor, windowsShellNotes };

@@ -25,6 +25,8 @@ The shell tool is `exec_command`; its command argument is `cmd`, not `command`. 
 
 ## Web search
 
+Reading pages: use `webfetch` (or `curl` for raw HTML and API data) to fetch, summarize, and extract content. CoCode's in-app browser is not the default for reading — open it only when the page must be actively operated (login, click, fill forms, playback, multi-step flows) or when JavaScript rendering means `webfetch` cannot get the content.
+
 `web_search` is an OpenAI-hosted tool: it appears in your tool list but has no backend on this channel, so calling it returns an error. Use the `websearch` command through `exec_command`:
 
 ```

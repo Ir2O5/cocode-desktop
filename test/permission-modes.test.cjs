@@ -50,6 +50,11 @@ test('codex config defines the 只读 profiles (online and offline) with only sc
   assert.ok(/\[permissions\.cocode_readonly_offline\]\n[^\[]*network = \{ enabled = false \}/.test(toml));
 });
 
+test('codex steering waits for the running reply instead of interrupting it', () => {
+  const toml = cfg.renderCodexConfig({}, {});
+  assert.ok(/\[features\]\n[^\[]*instant_interrupt = false/.test(toml));
+});
+
 test('Windows gets no profiles: its sandbox only takes sandboxPolicy', () => {
   const toml = cfg.renderCodexConfig({}, { platform: 'win32', readOnlyWritable: ['C:\\bg'] });
   assert.ok(!toml.includes('[permissions.'));

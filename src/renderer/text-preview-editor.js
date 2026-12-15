@@ -1,11 +1,30 @@
 'use strict';
 
 (function () {
+  let loading;
+  function loadEditor() {
+    if (window.TextEditorRuntime) return Promise.resolve(window.TextEditorRuntime);
+    if (loading) return loading;
+    // The bundled editor is a classic script, not an ES module. Share a cold
+    // load across panes and let a subsequent attempt retry a failed load.
+    loading = new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = 'vendor/text-editor/editor.js';
+      script.onload = script.onerror = () => {
+        script.remove();
+        loading = null;
+        if (window.TextEditorRuntime) resolve(window.TextEditorRuntime);
+        else reject(new Error(window.I18N.t('内置代码编辑器组件未加载')));
+      };
+      document.head.appendChild(script);
+    });
+    return loading;
+  }
+
   async function open(host, { file, api, draft, onChange, onSaved, onClose }) {
     const { h, toast, dialog } = window.UI;
     const tr = window.I18N.t;
-    if (!window.TextEditorRuntime) throw new Error(tr('内置代码编辑器组件未加载'));
-    const original = draft || await api.preview.text(file);
+    const [runtime, original] = await Promise.all([loadEditor(), draft || api.preview.text(file)]);
     if (!host.isConnected || host.querySelector('.text-preview-editor')) return null;
     let baseline = original.text;
     let revision = original.revision;
@@ -57,7 +76,7 @@
       panel.remove();
     }
     host.appendChild(panel);
-    editor = window.TextEditorRuntime.mount(source, { text: baseline, draft: value, file,
+    editor = runtime.mount(source, { text: baseline, draft: value, file,
       onChange: (text) => { value = text; sync(); onChange?.(snapshot()); }, save });
     window.PreviewActions.registerEditor(source, editor);
     sync();

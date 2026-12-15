@@ -14,13 +14,15 @@ function deferred() {
   return { promise, resolve };
 }
 
-function setup(rpc, { origins = {}, outputs = {} } = {}) {
+function setup(rpc, { origins = {}, outputs = {}, resume, resumeTimeoutMs = 20000 } = {}) {
   const view = { id: 'study', meta: {}, turns: [], approvals: new Map() };
   const S = { activeThreadId: view.id, views: new Map([[view.id, view]]), runningThreads: new Set() };
   const paints = [];
   const context = vm.createContext({
-    S, DOMException, api: { rpc, outputs: { load: async (id) => outputs[id] || [] } },
-    resumeThreadSession: async (id) => ({ thread: { id } }),
+    S, DOMException, setTimeout, clearTimeout, tr: (s) => s,
+    RESUME_TIMEOUT_MS: resumeTimeoutMs, HISTORY_TIMEOUT_MS: 10000,
+    api: { rpc, outputs: { load: async (id) => outputs[id] || [] } },
+    resumeThreadSession: resume || (async (id) => ({ thread: { id } })),
     handoffOriginOf: (id) => origins[id] || null,
     knownModelId: (m) => m, findThreadMeta: () => null, storedUsage: () => null, attachInherited: async () => {},
     pluginNotification() {}, scheduleTurnRender() {},
@@ -29,7 +31,7 @@ function setup(rpc, { origins = {}, outputs = {} } = {}) {
   });
   vm.runInContext(require('node:fs').readFileSync(require.resolve('../src/renderer/features/outputs.js'), 'utf8'), context);
   vm.runInContext('const { attachOutputs } = window.Features.outputs({ S });', context);
-  for (const name of ['newView', 'normalizeTurn', 'mergeHistoryTurns', 'loadThread', 'loadOlderTurns',
+  for (const name of ['withTimeout', 'newView', 'normalizeTurn', 'mergeHistoryTurns', 'loadThread', 'loadOlderTurns',
     'loadHandoffOutputs', 'onNotification', 'ensureTurn', 'upsertItem']) {
     const body = fnBody(source, name);
     if (body) vm.runInContext(`${source.includes(`async function ${name}(`) ? 'async ' : ''}${body}\n}`, context);
@@ -60,6 +62,24 @@ test('a delayed older page cannot paint a different conversation', async () => {
   reply({ data: [makeTurn('yesterday')], nextCursor: null });
   await pending;
   assert.deepEqual(paints, []);
+});
+
+test('a stuck engine resume shows the saved history instead of loading forever', async () => {
+  let release;
+  const never = new Promise((resolve) => { release = resolve; });
+  const { context, view } = setup(async () => ({ data: [makeTurn('saved')], nextCursor: null }), {
+    resume: () => never,
+    resumeTimeoutMs: 30
+  });
+  const outcome = await Promise.race([
+    context.loadThread(view.id).then(() => 'loaded'),
+    new Promise((resolve) => setTimeout(() => resolve('stuck'), 1000))
+  ]);
+  assert.equal(outcome, 'loaded', 'loadThread gives up waiting for the engine');
+  assert.equal(view.historyOnly, true);
+  assert.equal(view.resumed, false);
+  assert.deepEqual(ids(view), ['saved'], 'the saved turns are still shown');
+  release({ thread: { id: view.id } });
 });
 
 test('reopening a model handoff shows ancestor files without reassigning file ownership', async () => {

@@ -26,6 +26,7 @@ const { createTextPreview } = require('./main/text-preview.cjs');
 const { createFileApps } = require('./main/file-apps.cjs');
 const previewAnnotations = require('./main/preview-annotations.cjs');
 const filePaths = require('./shared/file-paths.js');
+const { windowHistory, windowNotification } = require('./renderer/tool-result.js');
 const { loadSettings, updateSettings, publicSettings, getApiKey, migrateSecretFormat: migrateApiKeyFormat } = require('./main/settings.cjs');
 const projects = require('./main/projects.cjs');
 const sidebarLayout = require('./main/sidebar-layout.cjs');
@@ -44,6 +45,7 @@ const { nativeLiveTurn } = require('./main/mobile-live.cjs');
 const { Engine } = require('./main/engine.cjs');
 const { codexTurnPermissions } = require('./main/codex-config.cjs');
 const { AuthService } = require('./main/auth.cjs');
+const { createModelRefresher } = require('./main/model-refresh.cjs');
 const { AccountManager } = require('./main/account/manager.cjs');
 const { GatewayProxy, COCODE_GEMINI_REQUEST_LIMIT } = require('./main/account/gateway-proxy.cjs');
 const { TurnCosts } = require('./main/account/turn-costs.cjs');
@@ -96,11 +98,13 @@ const { ClaudeEngine } = require('./main/claude-engine/index.cjs');
 const { GeminiEngine } = require('./main/gemini-engine/index.cjs');
 const { BackgroundShells } = require('./main/background-shells.cjs');
 const { Updater } = require('./main/updater.cjs');
+const { createPermissionHealth } = require('./main/permission-health.cjs');
 const { isUpdateIdle } = require('./main/update-activity.cjs');
 const { createRequestPower, createRemotePower, hasActiveWork } = require('./main/request-power.cjs');
 const claudeRuntime = require('./main/claude-engine/runtime.cjs');
 const geminiRuntime = require('./main/gemini-engine/runtime.cjs');
 const { FAMILIES, familyOf, allowsSilentCompaction } = require('./main/model-profiles.cjs');
+const { readCatalogSlugs } = require('./main/model-catalog.cjs');
 const promptStore = require('./main/prompt-store.cjs');
 const { forCodex } = require('./main/effort.cjs');
 const shortcuts = require('./shared/shortcuts.js');
@@ -136,6 +140,8 @@ let mainWindowHasLoaded = false;
 const windowDialogs = createWindowDialogs({ dialog, getWindow: () => mainWindow });
 let engine = null;
 let auth = null;
+let refreshModelsBeforeTurn = null;
+let refreshModelsTimer = null;
 let turnCosts = null;
 let pluginLlm = null;
 let threadTitles = null;
@@ -158,6 +164,7 @@ let gemini = null;
 let geminiWindowsNoticeShown = false;
 let backgroundShells = null;
 let updater = null;
+let permissionHealth = null;
 let updateRequests = 0;
 let lastActivityAt = Date.now();
 let capabilities = null;
@@ -534,6 +541,7 @@ const RPC_ALLOWLIST = new Set([
   'thread/start', 'thread/resume', 'thread/fork', 'thread/read', 'thread/list', 'thread/turns/list',
   'thread/archive', 'thread/unarchive', 'thread/delete', 'thread/name/set', 'thread/revert', 'thread/compact/start',
   'thread/unsubscribe', 'turn/start', 'turn/steer', 'turn/interrupt', 'review/start', 'thread/tokenUsage/refresh',
+  'thread/goal/set', 'thread/goal/get', 'thread/goal/clear',
   'skills/list', 'fuzzyFileSearch', 'mcpServerStatus/list', 'config/read', 'gitDiffToRemote'
 ]);
 
@@ -556,7 +564,7 @@ function send(channel, payload) {
   const wc = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : null;
   if (!wc || wc.isDestroyed() || wc.isCrashed()) return;
   const frame = wc.mainFrame;
-  if (frame && !frame.detached) wc.send(channel, payload);
+  if (frame && !frame.detached) wc.send(channel, channel === 'codex:notification' ? windowNotification(payload) : payload);
 }
 
 /** opencode for the Claude-native engine: a dev override, or the copy installed from the tools server. */
@@ -997,17 +1005,37 @@ function applyTheme(theme) {
   }, 160);
 }
 
+function throttleHiddenWindow(win) {
+  // An occluded window can still be used for annotation captures. Only
+  // throttle when explicitly hidden (including close-to-tray) or minimised.
+  let hidden = false;
+  const publish = () => {
+    send('window:hidden', hidden);
+    screenIndicator?.setPreviewHidden(hidden);
+  };
+  const sync = () => {
+    if (win.isDestroyed() || win.webContents.isDestroyed()) return;
+    const next = win.isMinimized() || !win.isVisible();
+    if (next === hidden) return;
+    hidden = next;
+    win.webContents.setBackgroundThrottling(hidden);
+    // Toggling throttling after hide doesn't always fire visibilitychange.
+    publish();
+  };
+  for (const event of ['hide', 'minimize', 'show', 'restore']) win.on(event, sync);
+  win.webContents.on('did-finish-load', publish);
+}
+
 function createWindow() {
   const settings = loadSettings();
   applyTheme(settings.theme);
   const isMac = process.platform === 'darwin';
-  const supportsCompactWindow = isMac || process.platform === 'win32';
 
   const win = mainWindow = new BrowserWindow({
     width: 1280,
     height: 860,
-    minWidth: supportsCompactWindow ? 520 : 880,
-    minHeight: supportsCompactWindow ? 480 : 560,
+    minWidth: 520,
+    minHeight: 480,
     title: 'CoCode',
     show: false,
     icon: appIcon() || undefined,
@@ -1032,6 +1060,7 @@ function createWindow() {
     }
   });
 
+  throttleHiddenWindow(win);
   keepFocusedWindowAboveFloating(win);
   attachEditingMenu(mainWindow, Menu, t);
   browserGuests = protectBrowserGuests(mainWindow.webContents, (guest) => {
@@ -1079,6 +1108,7 @@ function createWindow() {
   });
   win.on('focus', () => {
     try { win.flashFrame(false); } catch (_) {}
+    refreshModelsWhenIdle(800);
   });
   win.on('closed', () => {
     if (mainWindow !== win) return;
@@ -1268,6 +1298,8 @@ function registerIpc() {
     }
   });
   handle('browser:agent-ready', (payload) => browserAgent.onReady(payload), { mainFrameOnly: true });
+  handle('browser:agent-tabs', (payload) => browserAgent.onTabs(payload), { mainFrameOnly: true });
+  handle('browser:agent-viewport', (payload) => browserAgent.onViewport(payload), { mainFrameOnly: true });
   handle('browser:agent-state', (payload) => browserAgent.onState(payload), { mainFrameOnly: true });
   handle('browser:agent-closed', (payload) => browserAgent.onClosed(payload), { mainFrameOnly: true });
   handle('browser:active-thread', (threadId) => { browserAgent.setActiveThread(threadId); return true; }, { mainFrameOnly: true });
@@ -1300,7 +1332,7 @@ function registerIpc() {
   handle('prompts:read', (id) => promptStore.readPrompt(id, FAMILIES, loadSettings()));
   handle('prompts:saveCobot', (text) => promptStore.saveCobotPrompt(text));
   handle('prompts:reveal', async (id) => {
-    const file = promptStore.materialize(id, FAMILIES);
+    const file = promptStore.materialize(id, FAMILIES, readCatalogSlugs());
     const err = await shell.openPath(file);
     if (err) throw new Error(err);
     return file;
@@ -1308,17 +1340,23 @@ function registerIpc() {
   handle('prompts:openFolder', async () => {
     // Fill the folder first: a prompt the user never opened used to be missing
     // from Finder even though the settings page listed it.
-    const dir = promptStore.materializeAll(FAMILIES);
+    const dir = promptStore.materializeAll(FAMILIES, readCatalogSlugs());
     const err = await shell.openPath(dir);
     if (err) throw new Error(err);
     return dir;
   });
-  handle('prompts:showInFolder', (id) => {
-    const file = promptStore.materialize(id, FAMILIES);
-    shell.showItemInFolder(file);
+  handle('prompts:showInFolder', async (id) => {
+    const file = promptStore.materialize(id, FAMILIES, readCatalogSlugs());
+    if (FAMILIES.some((f) => f.id === id && f.promptVariants)) {
+      const err = await shell.openPath(file);
+      if (err) throw new Error(err);
+    } else shell.showItemInFolder(file);
     return file;
   });
   handle('prompts:reset', async (id) => {
+    if (id !== 'system' && id !== 'cobot' && !FAMILIES.some((f) => f.id === id && !f.promptVariants)) {
+      throw new Error('Expected a single editable prompt');
+    }
     promptStore.reset(id);
     if (id === 'cobot') return true;
     await engine.syncCatalog([]);
@@ -1333,13 +1371,31 @@ function registerIpc() {
   const requestUpdateQuit = () => {
     if (!updateQuitTimer) updateQuitTimer = setTimeout(() => app.quit(), 800);
   };
+  permissionHealth = createPermissionHealth({
+    app,
+    systemPreferences,
+    shell,
+    dialog,
+    t,
+    configDir: CONFIG_DIR,
+    expected: () => {
+      const enabled = Boolean(loadSettings().screenControl && loadSettings().screenControl.enabled);
+      return { screen: enabled, accessibility: enabled };
+    },
+    restart: () => {
+      app.relaunch();
+      app.exit(0);
+    }
+  });
   updater = new Updater({
     app,
-    getServer: () => loadSettings().account.serverUrl,
+    // A custom account service is not a software publisher.
+    getServer: () => 'https://cocode.one',
     isAuto: () => Boolean(loadSettings().autoUpdate),
     isIdle: () => isUpdateIdle({ powerMonitor, engine, claude, gemini, automations, backgroundShells,
       pluginLlm, pluginQuestions, nativeTools, renderQueue, pluginInstaller, requests: updateRequests,
       lastActivityAt, quitting }),
+    beforeReplace: () => permissionHealth?.snapshotForUpdate(),
     requestQuit: requestUpdateQuit,
     send,
     t
@@ -1361,7 +1417,7 @@ function registerIpc() {
   });
 
   handle('settings:update', (patch) => {    // Provider/auth fields are owned by the auth:* handlers.
-    const allowed = ['theme', 'powerSaving', 'profile', 'contextWindow', 'autoCompactPercent', 'multiAgent', 'subagentModel', 'subagentEffort', 'subagentConcurrency', 'subagentLimitEnabled', 'subagentAutoApprove', 'allowNetwork', 'allowPrivateRequests', 'fullDiskAccessRequested', 'claudeNative', 'claudeCacheTtl', 'promptMounts', 'followUpMode', 'thinkingDisplayMode', 'autoTitle', 'sendKey', 'shortcuts', 'threadSort', 'linkOpenMode', 'fileOpenMode', 'pipHidden', 'pipCorner', 'model', 'reasoningEffort', 'permissionMode', 'developerInstructions', 'lastProjectId', 'hooks', 'language', 'notifications', 'closeToTray', 'preventDisplaySleepDuringRequests', 'keepRemoteAwakeOnAC', 'retry', 'skillsTipSeen', 'skillsDir', 'autoUpdate', 'lastSeenUpdate', 'pluginCode', 'pluginTheme', 'pet'];
+    const allowed = ['theme', 'motionPreference', 'powerSaving', 'limitRefreshRate', 'powerSavingRefreshLimit', 'profile', 'contextWindow', 'autoCompactPercent', 'multiAgent', 'subagentModel', 'subagentEffort', 'subagentConcurrency', 'subagentLimitEnabled', 'subagentAutoApprove', 'allowNetwork', 'allowPrivateRequests', 'fullDiskAccessRequested', 'claudeNative', 'claudeCacheTtl', 'promptMounts', 'followUpMode', 'thinkingDisplayMode', 'autoTitle', 'sendKey', 'shortcuts', 'threadSort', 'linkOpenMode', 'fileOpenMode', 'pipHidden', 'pipCorner', 'model', 'reasoningEffort', 'permissionMode', 'developerInstructions', 'lastProjectId', 'hooks', 'language', 'notifications', 'closeToTray', 'preventDisplaySleepDuringRequests', 'keepRemoteAwakeOnAC', 'retry', 'skillsTipSeen', 'skillsDir', 'autoUpdate', 'lastSeenUpdate', 'pluginCode', 'pluginTheme', 'pet'];
     const clean = {};
     for (const k of allowed) if (k in patch) clean[k] = patch[k];
     const before = loadSettings();
@@ -1508,7 +1564,7 @@ function registerIpc() {
   handle('account:redeem', (code) => auth.redeem(code));
   handle('feedback:collect', (ctx) => require('./main/feedback.cjs').collect(ctx || {}, { appVersion: app.getVersion(), authMode: loadSettings().authMode || '' }));
   handle('feedback:send', (payload) => auth.feedback(payload));
-  handle('models:list', () => auth.listModels());
+  handle('models:list', (opts) => auth.listModels(opts || {}));
   // Sidebar search: messages inside conversations, not only titles.
   handle('threads:search', threadSearch.search);
   handle('threads:suggest-title', (input) => {
@@ -1564,6 +1620,12 @@ function registerIpc() {
     if (peerStart && (agentMessages.running.has(params.threadId) || startingTurns.get(params.threadId) > 1)) {
       throw new Error(t('上一轮还在运行'));
     }
+    // Sub-agent model choices come from a catalog built at engine start. Refresh
+    // it alongside the other turn preparation; a list prefetched during the
+    // previous reply is already fresh, so this normally adds no wait at all.
+    const refreshingModels = method === 'turn/start' && !peerStart && refreshModelsBeforeTurn
+      ? refreshModelsBeforeTurn.refresh()
+      : null;
     // A peer request isn't a new user instruction for plugins or skill activation.
     if (method === 'turn/start' && !peerStart) params = await pluginBridge.withTurnContext(params);
     if (method === 'turn/start') agentMessages.onTurnStart(params);
@@ -1578,6 +1640,7 @@ function registerIpc() {
           (await owner.request('thread/read', { threadId: id, includeTurns: false }).catch(() => null))?.thread?.cwd;
       }
     });
+    if (refreshingModels) await refreshingModels;
     const fullTurn = params;
     const delivery = method === 'turn/start' && personal && !peerStart && !pluginSessions.threads.has(params.threadId) ? memoryDelivery.plan(params) : null;
     if (delivery) params = delivery.params;
@@ -1585,6 +1648,9 @@ function registerIpc() {
     const sendTurn = async (owner, next) => {
       const result = await owner.request(method, next);
       delivery?.accepted?.();
+      // Model replies take time: refresh the provider list in parallel so the
+      // next turn's sub-agent picker already has current models.
+      if (method === 'turn/start' && !peerStart) refreshModelsBeforeTurn?.prefetch();
       return result;
     };
     const geminiStart = method === 'thread/start' && familyOf(params.model || loadSettings().model).id === 'gemini';
@@ -1713,7 +1779,10 @@ function registerIpc() {
       }
     }
   };
-  handle('codex:rpc', (method, params) => routeRpc(method, params, true), { mainFrameOnly: true });
+  handle('codex:rpc', async (method, params) => {
+    const result = await routeRpc(method, params, true);
+    return method === 'thread/turns/list' ? windowHistory(result) : result;
+  }, { mainFrameOnly: true });
   handle('codex:respond', (id, result) => {
     // A phone that already approved this request wins; a second answer would
     // hit a request the engine has already forgotten. Report it instead of
@@ -2029,7 +2098,7 @@ const previewRoots = () => [...projectRoots(), app.getPath('home'), require('os'
   handle('outputs:save', (threadId, list) => outputs.save(threadId, Array.isArray(list) ? list : []));
   handle('outputs:preview', (file) => {
     const home = app.getPath('home');
-    let target = filePaths.toPlatformPath(typeof file === 'string' ? file : '', '', home);
+    let target = filePaths.expandHome(filePaths.toPlatformPath(typeof file === 'string' ? file : '', '', home), home);
     const roots = [...projectRoots(), home];
     // Only recover a path that is supposed to be local. A missing `/root/...`
     // link from a remote server must not silently open a same-named local file.
@@ -2271,11 +2340,33 @@ const previewRoots = () => [...projectRoots(), app.getPath('home'), require('os'
   handle('clipboard:write', (text) => clipboard.writeText(String(text || '')));
 }
 
+/**
+ * Refresh the live model list while the app is idle. Firing it a moment after
+ * turn/completed or focus lets a queued next message claim the engine first
+ * (a running turn defers the Codex restart and Claude/Gemini skip busy procs).
+ */
+function refreshModelsWhenIdle(delayMs = 400) {
+  if (!refreshModelsBeforeTurn) return;
+  clearTimeout(refreshModelsTimer);
+  refreshModelsTimer = setTimeout(() => {
+    refreshModelsTimer = null;
+    refreshModelsBeforeTurn.refresh();
+  }, delayMs);
+  if (refreshModelsTimer.unref) refreshModelsTimer.unref();
+}
+
 function wireEngine() {
   const syncRequestPower = (method) => {
     if (method === 'turn/started' || method === 'turn/completed' || method === 'thread/deleted') requestPower.sync();
   };
-  for (const provider of [engine, claude, gemini]) provider.on('notification', syncRequestPower);
+  for (const provider of [engine, claude, gemini]) {
+    provider.on('notification', syncRequestPower);
+    provider.on('notification', (method) => {
+      // The reply is done and the engine is idle: apply the list fetched while
+      // it was answering, rebuilding/restarting before the user sends again.
+      if (method === 'turn/completed') refreshModelsWhenIdle();
+    });
+  }
   // Process-level turn trail for the engines that do not write their own.
   for (const [engineName, provider] of [['codex', engine], ['gemini', gemini]]) observeTurns(engineName, provider);
   engine.on('state', requestPower.sync);
@@ -2464,10 +2555,13 @@ process.on('unhandledRejection', (err) => {
 
 app.whenReady().then(async () => {
   ensureAppDirs();
-  // One release only: replace the old Gemini prompt copies (including edited
-  // ones, with a .bak-forced-1 backup) so the batch-read fix reaches everyone.
-  // Packaged builds only: a dev run must not consume the one-shot marker.
-  if (app.isPackaged) promptStore.forceRefreshGeminiCopies();
+  if (app.isPackaged) {
+    try {
+      promptStore.refreshBundledPrompts(FAMILIES, readCatalogSlugs());
+    } catch (err) {
+      console.error('[prompts] upgrade failed; will retry on next launch:', err.code || err.message);
+    }
+  }
   // Warm the skill catalog while the window is still settling: the discover
   // panel then opens on a list instead of a spinner. The 6-hour cache turns
   // this into a no-op on most launches.
@@ -2512,6 +2606,13 @@ app.whenReady().then(async () => {
   engine = new Engine({ app, accountManager, gatewayProxy, apiProxy, nativeTools, extraServers: pluginToolServers,
     isUpdating: (method) => updater?.blocksRpc(method) });
   auth = new AuthService({ engine, accountManager, gatewayProxy });
+  // A refreshed list can add or retire Claude/Gemini sub-agent models; drop
+  // their idle engine configs so the next turn rebuilds from the new list.
+  auth.on('modelsChanged', () => {
+    if (claude && typeof claude.invalidate === 'function') claude.invalidate();
+    if (gemini && typeof gemini.invalidate === 'function') gemini.invalidate();
+  });
+  refreshModelsBeforeTurn = createModelRefresher({ auth });
   // The same model endpoint for two small client-side callers: DSH plugins
   // (metered per plugin) and one-shot conversation titles.
   const modelEndpoint = async () => {
@@ -2771,6 +2872,12 @@ app.whenReady().then(async () => {
   configureBrowserPermissions(session.fromPartition(WEB_BROWSER_PARTITION), true);
   createWindow();
   windowInitialized = true;
+  // An ad-hoc update changes the cdhash, so macOS may drop Screen Recording /
+  // Accessibility without any visible error. permissionHealth was prepared
+  // before the updater so it can snapshot the pre-update grants; compare with
+  // that snapshot and walk the user back through System Settings instead of
+  // letting the feature fail silently.
+  setTimeout(() => { permissionHealth?.promptIfNeeded({ parent: mainWindow }).catch(() => {}); }, 2500).unref?.();
   configureCoBotQuickOpen(loadSettings().cobotQuickOpen);
   accountNoticeInbox.start();
   renderQueue.start();
@@ -2796,6 +2903,7 @@ app.whenReady().then(async () => {
   automations.start();
   powerMonitor.on('resume', () => automations.tick());
   powerMonitor.on('resume', () => accountNoticeInbox.refresh());
+  powerMonitor.on('resume', () => refreshModelsWhenIdle(800));
   powerMonitor.on('resume', requestPower.sync);
   if (supportsRemotePower) {
     for (const event of ['on-ac', 'on-battery', 'resume']) powerMonitor.on(event, remotePower.sync);

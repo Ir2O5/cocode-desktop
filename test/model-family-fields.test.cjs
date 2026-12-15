@@ -12,7 +12,7 @@ const { updateSettings } = require('../src/main/settings.cjs');
 const { AuthService } = require('../src/main/auth.cjs');
 
 const groups = [
-  ['openai', ['gpt-future', 'custom-GPT-model', 'ＧＰＴ-未来', 'chatgpt-next'], ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']],
+  ['openai', ['gpt-future', 'custom-GPT-model', 'ＧＰＴ-未来', 'chatgpt-next'], ['low', 'medium', 'high', 'xhigh', 'max']],
   ['claude', ['Claude-Opus-5.5', '克劳德-新版', 'anthropic-next'], ['low', 'medium', 'high', 'xhigh', 'max']],
   ['gemini', ['GEMINI-new', 'gemma-new', '双子-新版'], ['low', 'medium', 'high']],
   ['deepseek', ['DeepSeek-new', '深度求索-新版'], ['minimal', 'low', 'high', 'xhigh']],

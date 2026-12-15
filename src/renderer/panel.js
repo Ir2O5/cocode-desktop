@@ -64,7 +64,7 @@
   let tabDrag;
   let stripOwner;
   const parkedTextDrafts = new Map();
-  const reduceMotion = () => window.UI.motionReduced?.() || window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const reduceMotion = () => window.UI.motionReduced?.() ?? window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
   const state = {
     view: null,
@@ -122,6 +122,7 @@
       innerScroll: 0,
       live: null,
       pane: null,
+      annotMode: false,
       sleeping: false,
       lastActive: Date.now(),
       // An AI-controlled tab: it is never tombstoned, so the agent keeps
@@ -265,7 +266,7 @@
     }
   }
 
-  function activate(id) {
+  function activate(id, { focus = false } = {}) {
     const ts = threadState();
     const tab = ts.tabs.find((t) => t.id === id);
     if (!tab) return;
@@ -274,26 +275,25 @@
     ts.active = tab.id;
     tab.lastActive = Date.now();
     tab.sleeping = false;
-    renderTabStrip();
-    revealActiveTab();
     renderBody();
     if (window.FilePreview && tab.pane && window.FilePreview.refreshIn) window.FilePreview.refreshIn(tab.pane);
     if (tab.live && tab.live.refreshRecent && !tab.url) tab.live.refreshRecent();
     if (tab.pane && !tab.pane.classList.contains('fp-embedded-host')) tab.pane.scrollTop = tab.scroll || 0;
-    // A hidden tab stops waiting for a drag (the watcher leaves the loop when
-    // another tab is active); coming back must arm it again.
-    if (tab.kind === 'url' && tab.live && tab.live.webview && tab.pane) {
-      startWebWatch(tab, tab.pane, tab.live.webview);
-    }
+    // Budget enforcement already paints the final strip. Move focus before
+    // smooth scrolling so neither focus nor a second paint cancels the reveal.
     enforceBudget();
-    scheduleAgentSync();
+    if (focus) $('panel-tabstrip').querySelector('.panel-tab.active')?.focus({ preventScroll: true });
+    revealActiveTab();
   }
 
   function dropTab(ts, tab, opts = {}) {
     if (tab.agent && tab.threadId) {
       api.browserAgent?.closed?.({ threadId: tab.threadId, tabId: tab.id }).catch(() => {});
     }
+    // keepAlive protects a working guest from eviction, not explicit closure.
+    tab.keepAlive = false;
     sleepTab(tab);
+    removeAgentHost(tab);
     const i = ts.tabs.indexOf(tab);
     if (i < 0) return;
     ts.tabs.splice(i, 1);
@@ -329,7 +329,11 @@
     for (const ts of state.threads.values()) {
       for (const tab of ts.tabs) {
         if (!tab.live || tab === active || tab.keepAlive) continue;
-        if (tab.kind === 'url') pools.url.push(tab);
+        if (tab.kind === 'url') {
+          // An unused start page should not evict an actual browsing session.
+          if (!tab.url && !tab.agent && !tab.agentBound && !tab.live.navigating) sleepTab(tab);
+          else pools.url.push(tab);
+        }
         else if (tab.kind === 'file') pools.file.push(tab);
       }
     }
@@ -347,7 +351,9 @@
 
   function enforceTotal() {
     let total = 0;
-    for (const ts of state.threads.values()) total += ts.tabs.length;
+    // Every conversation has an automatic, non-closable Outputs tab. Merely
+    // visiting conversations must not evict the user's actual tabs.
+    for (const ts of state.threads.values()) total += ts.tabs.filter((tab) => !tab.pinned).length;
     if (total <= LIMITS.tabsTotal) return;
     const all = [];
     for (const ts of state.threads.values()) {
@@ -378,10 +384,33 @@
 
   /** Release the renderer but keep the tab: this is the tombstone. */
   function sleepTab(tab) {
-    if (!tab || !tab.live) return;
+    if (!tab) return;
+    if (tab.kind === 'outputs' || tab.kind === 'diff') {
+      // These lists rebuild on every activation anyway. Don't retain a hidden
+      // DOM tree (and its handlers) for each conversation visited.
+      tab.pane?.remove();
+      tab.pane = null;
+      return;
+    }
+    if (!tab.live) return;
     // AI tabs stay alive while the panel is folded: closing the panel must not
     // pull the page out from under a running agent.
     if (tab.keepAlive) return;
+    if (tab.live.webview) {
+      if (!tab.url && tab.pane) {
+        tab.startDraft = tab.pane.querySelector('.browser-start-input')?.value || '';
+        tab.addressDraft = tab.pane.querySelector('.browser-addr')?.value || '';
+      }
+      tab._watchSeq = (tab._watchSeq || 0) + 1;
+      clearTimeout(tab._agentStateTimer);
+      tab._agentStateTimer = null;
+      for (const [id, timer] of Object.entries(tab._annTimers || {})) {
+        clearTimeout(timer);
+        delete tab._annSigs[id];
+      }
+      tab._annTimers = {};
+      scheduleTabsReport();
+    }
     tab.live.editor?.destroy();
     if (window.FilePreview && tab.pane) window.FilePreview.closeIn(tab.pane);
     if (tab.pane && !tab.pane.classList.contains('fp-embedded-host')) tab.scroll = tab.pane.scrollTop;
@@ -451,8 +480,7 @@
       else if (e.key === 'End') next = ts.tabs.at(-1);
       if (!next) return;
       e.preventDefault();
-      activate(next.id);
-      $('panel-tabstrip').querySelector(`[data-id="${next.id}"]`)?.focus({ preventScroll: true });
+      activate(next.id, { focus: true });
     });
     return btn;
   }
@@ -478,10 +506,10 @@
       const sleeping = tab.sleeping && !tab.live;
       btn.classList.toggle('active', active);
       btn.classList.toggle('sleeping', sleeping);
-      btn.classList.toggle('agent', Boolean(tab.agent));
+      btn.classList.toggle('agent', Boolean(tab.agent || tab.agentBound));
       btn.tabIndex = active ? 0 : -1;
       btn.setAttribute('aria-selected', String(active));
-      btn.title = `${tab.title}${tab.agent ? tr('（AI 正在操作）') : ''}${sleeping ? tr('（已休眠，切换后重新加载）') : ''}`;
+      btn.title = `${tab.title}${(tab.agent || tab.agentBound) ? tr('（AI 正在操作）') : ''}${sleeping ? tr('（已休眠，切换后重新加载）') : ''}`;
       btn.querySelector('.panel-tab-title').textContent = `${tab.title || tr('未命名')}${tab.textDraft ? ' •' : ''}`;
       const close = btn.querySelector('.panel-tab-close');
       close.hidden = tab.kind === 'outputs' && ts.tabs.length === 1;
@@ -503,6 +531,7 @@
       }
     }
     updateTabEdges(strip);
+    scheduleTabsReport();
   }
 
   function updateTabEdges(strip) {
@@ -517,16 +546,20 @@
     const padding = 6;
     const left = tab.offsetLeft - padding;
     const right = tab.offsetLeft + tab.offsetWidth + padding;
-    const target = left < strip.scrollLeft ? left : right > strip.scrollLeft + strip.clientWidth ? right - strip.clientWidth : null;
+    const target = tab === strip.lastElementChild ? strip.scrollWidth - strip.clientWidth
+      : tab === strip.firstElementChild ? 0
+      : left < strip.scrollLeft ? left : right > strip.scrollLeft + strip.clientWidth ? right - strip.clientWidth : null;
     if (target !== null) strip.scrollTo({ left: target, behavior: reduceMotion() ? 'instant' : 'smooth' });
   }
 
   function slideTabDrag() {
     const drag = tabDrag;
     if (!drag?.started) return;
+    drag.frame = 0;
     const { strip, button, ts } = drag;
     const box = strip.getBoundingClientRect();
     const distance = drag.x - box.left;
+    const previousScroll = strip.scrollLeft;
     if (distance < 26) strip.scrollLeft -= Math.min(15, (26 - distance) / 2);
     else if (distance > box.width - 26) strip.scrollLeft += Math.min(15, (distance - box.width + 26) / 2);
     const center = distance + strip.scrollLeft - drag.grab + button.offsetWidth / 2;
@@ -540,14 +573,14 @@
     }
     const translate = distance + strip.scrollLeft - drag.grab - button.offsetLeft;
     button.style.transform = `translateX(${translate}px)`;
-    if (distance < 26 || distance > box.width - 26) drag.frame = requestAnimationFrame(slideTabDrag);
+    if (strip.scrollLeft !== previousScroll) drag.frame = window.UI.frames.requestAnimationFrame(slideTabDrag);
   }
 
   function endTabDrag(animate = true) {
     const drag = tabDrag;
     tabDrag = null;
     if (!drag?.started) return false;
-    cancelAnimationFrame(drag.frame);
+    window.UI.frames.cancelAnimationFrame(drag.frame);
     const { strip, button, pointerId } = drag;
     if (strip.hasPointerCapture(pointerId)) strip.releasePointerCapture(pointerId);
     const from = button.style.transform;
@@ -592,14 +625,13 @@
         strip.setPointerCapture(e.pointerId);
       }
       drag.x = e.clientX;
-      cancelAnimationFrame(drag.frame);
-      drag.frame = requestAnimationFrame(slideTabDrag);
+      if (!drag.frame) drag.frame = window.UI.frames.requestAnimationFrame(slideTabDrag);
     });
     strip.addEventListener('pointerup', (e) => {
       if (tabDrag?.pointerId !== e.pointerId) return;
       if (tabDrag.started) {
         tabDrag.x = e.clientX;
-        cancelAnimationFrame(tabDrag.frame);
+        window.UI.frames.cancelAnimationFrame(tabDrag.frame);
         slideTabDrag();
       }
       if (endTabDrag()) {
@@ -631,8 +663,12 @@
         if (!tab.pane) continue;
         // Agent panes live in the dock: their viewport is never collapsed, and
         // stage/off-stage is decided by syncAgentPanes().
-        if (tab.agent) continue;
+        if (tab.agent || tab.agentBound) continue;
         const hidden = !(other === ts && tab === active);
+        if (hidden && (tab.kind === 'outputs' || tab.kind === 'diff')) {
+          sleepTab(tab);
+          continue;
+        }
         if (hidden && !tab.pane.hidden) pauseMedia(tab.pane);
         tab.pane.hidden = hidden;
       }
@@ -645,7 +681,13 @@
     else if (active.kind === 'project') renderProjectPane(active, pane);
     else if (active.kind === 'diff') renderDiffPane(active, pane);
     else if (active.kind === 'file') renderFilePane(active, pane);
-    else if (active.kind === 'url') renderUrlPane(active, pane);
+    else if (active.kind === 'url') {
+      renderUrlPane(active, pane);
+      syncAnnotButton(active);
+      // A background navigation deliberately skips annotation injection.
+      // Re-arm it on every way back to the page, not only a tab click.
+      if (active.live?.ready) startWebWatch(active, active.live.webview);
+    }
   }
 
   function pauseMedia(pane) {
@@ -653,86 +695,183 @@
   }
 
   // ---- Agent dock -----------------------------------------------------------
-  // An agent tab keeps a real viewport while the panel is folded or another
-  // conversation is in front. A hidden <webview> lays out at 0×0, which makes
-  // both the snapshot (no element has a rect) and screenshots empty. Each AI
-  // tab lives in its own host: parked hosts stay inside the window shrunk to
-  // 1% (a webview outside the window is never composited, and one without a
-  // frame cannot be screenshotted), and the active one moves over the panel
-  // body so the user watches what the agent is doing.
-  // The <webview> itself never moves between parents, so the page is not
-  // reloaded when the panel opens.
-  const AGENT_VIEW = { width: 430, height: 860 };
+  // The agent gets a stable desktop viewport, not the panel's current width.
+  // A 380px panel would make every site serve its mobile layout, and resizing
+  // the panel mid-task would reflow refs under the agent. 1280×800 keeps the
+  // page looking like a normal desktop browser.
+  //
+  // The panel shows that viewport in a smaller frame by resizing the <webview>
+  // while the main process pins the guest's CSS viewport through device
+  // metrics. CSS "transform: scale()" is deliberately not used: a scaled
+  // <webview> keeps its unscaled hit region, so clicks land in the wrong place
+  // and the guest can swallow pointer events outside the frame it appears to
+  // fill.
+  //
+  // A parked host stays inside the window as a small, faded thumbnail: a
+  // webview outside the window (or fully covered) is never composited, and one
+  // without a frame cannot be screenshotted.
+  const AGENT_VIEW = { width: 1280, height: 800 };
+  const AGENT_PARK = { width: 32, height: 20 };
   let agentSyncFrame = 0;
   let agentSyncTimer = 0;
-  let agentResizeBound = false;
+  const agentHosts = new Set();
+  let agentResizeObserver = null;
+
+  function agentHostBox() {
+    const el = body();
+    const width = el && el.clientWidth;
+    const height = el && el.clientHeight;
+    if (!width || !height) return { width: AGENT_VIEW.width, height: AGENT_VIEW.height };
+    const scale = Math.min(width / AGENT_VIEW.width, height / AGENT_VIEW.height, 1);
+    return { width: Math.max(1, Math.round(AGENT_VIEW.width * scale)), height: Math.max(1, Math.round(AGENT_VIEW.height * scale)) };
+  }
+
+  // Keep the guest's CSS viewport at 1280×800 while the element is as large as
+  // the panel allows. The main process applies it as CDP device metrics: unlike
+  // webContents.setZoomFactor (a per-origin Chromium setting) this is per
+  // target, so opening another tab of the same site cannot reset it, and it
+  // leaves click coordinates in the same 1280×800 space the agent uses.
+  // Mobile mode is the exception; its phone viewport is the point of the mode.
+  function applyAgentViewport(tab) {
+    if (!tab || (!tab.agent && !tab.agentBound)) return;
+    const view = tab.live && tab.live.webview;
+    if (!view) return;
+    let guestId = 0;
+    try { guestId = view.getWebContentsId(); } catch (_) {}
+    if (!guestId) return;
+    const host = tab.pane && tab.pane.parentElement;
+    // clientWidth/Height are the layout box: a parked host's transform must
+    // not shrink the resolution of the page.
+    const width = Math.max(1, Math.round((host && host.clientWidth) || AGENT_VIEW.width));
+    const height = Math.max(1, Math.round((host && host.clientHeight) || AGENT_VIEW.height));
+    const dpr = window.devicePixelRatio || 1;
+    const key = `${width}x${height}@${dpr}:${tab.mobile ? 'm' : 'd'}`;
+    if (tab._agentViewportKey === key) return;
+    tab._agentViewportKey = key;
+    Promise.resolve(api.browserAgent?.viewport?.({
+      threadId: tab.threadId || '',
+      tabId: tab.id,
+      guestId,
+      width,
+      height,
+      dpr,
+      mobile: Boolean(tab.mobile)
+    })).then((ok) => {
+      // A guest that is not attached yet answers false; ask again next sync.
+      if (ok === false) tab._agentViewportKey = '';
+    }).catch(() => { tab._agentViewportKey = ''; });
+  }
 
   function agentHost(tab) {
     const id = `agent-host-${tab.id}`;
     let host = document.getElementById(id);
     if (host) return host;
     host = h('div.agent-browser-host', { id, 'data-tab': tab.id });
+    const box = agentHostBox();
+    host.style.width = `${box.width}px`;
+    host.style.height = `${box.height}px`;
     document.body.appendChild(host);
-    if (!agentResizeBound) {
-      agentResizeBound = true;
-      if (window.ResizeObserver) new ResizeObserver(() => scheduleAgentSync()).observe(body());
-      window.addEventListener('resize', scheduleAgentSync);
+    agentHosts.add(host);
+    if (agentHosts.size === 1) {
+      if (window.ResizeObserver) {
+        agentResizeObserver = new ResizeObserver(queueAgentSync);
+        agentResizeObserver.observe(body());
+      }
+      window.addEventListener('resize', queueAgentSync);
     }
     return host;
   }
 
-  function parkAgentHost(host) {
-    host.classList.remove('on-stage');
-    // Keep the host inside the window: Chromium stops producing frames for a
-    // webview outside it, and a tab without frames cannot be screenshotted.
-    // Scale it to 1% so it is invisible (a few pixels) while the layout and
-    // the compositor keep running at the full 430×860 viewport.
-    host.style.left = '0px';
-    host.style.top = '0px';
-    host.style.width = `${AGENT_VIEW.width}px`;
-    host.style.height = `${AGENT_VIEW.height}px`;
-    host.style.transform = 'scale(0.01)';
-    host.style.transformOrigin = '0 0';
-    host.style.clipPath = 'none';
+  function removeAgentHost(tab) {
+    const host = document.getElementById(`agent-host-${tab.id}`);
+    if (!host) return;
+    host.remove();
+    agentHosts.delete(host);
+    if (agentHosts.size) return;
+    agentResizeObserver?.disconnect();
+    agentResizeObserver = null;
+    window.removeEventListener('resize', queueAgentSync);
+    cancelAnimationFrame(agentSyncFrame);
+    agentSyncFrame = 0;
+    clearTimeout(agentSyncTimer);
   }
 
-  function stageAgentHost(host) {
+  function parkAgentHost(host) {
+    host.classList.remove('on-stage');
+    // Keep the page's own size and viewport; only move it out of the way. The
+    // thumbnail stays visible so Chromium keeps producing frames for
+    // screenshots while the user reads another tab.
+    const width = host.offsetWidth || AGENT_VIEW.width;
+    const height = host.offsetHeight || AGENT_VIEW.height;
+    const scale = Math.min(1, AGENT_PARK.width / width, AGENT_PARK.height / height);
+    const shownW = Math.min(AGENT_PARK.width, Math.round(width * scale));
+    const shownH = Math.min(AGENT_PARK.height, Math.round(height * scale));
+    host.style.left = `${Math.max(0, window.innerWidth - shownW - 2)}px`;
+    host.style.top = `${Math.max(0, window.innerHeight - shownH - 2)}px`;
+    host.style.transform = `scale(${scale})`;
+    host.style.transformOrigin = '0 0';
+    host.style.clipPath = 'none';
+    host.style.opacity = '0.06';
+    host.style.zIndex = '50';
+  }
+
+  function stageAgentHost(host, tab) {
     const box = body().getBoundingClientRect();
     if (!box.width || !box.height) { parkAgentHost(host); return; }
+    // The frame never grows past the panel body: a host that overhangs the
+    // panel would take clicks meant for the conversation. A very narrow panel
+    // just gets a small page; the viewport stays 1280×800 regardless.
+    const fit = Math.min(box.width / AGENT_VIEW.width, box.height / AGENT_VIEW.height, 1);
+    const width = Math.max(1, Math.round(AGENT_VIEW.width * fit));
+    const height = Math.max(1, Math.round(AGENT_VIEW.height * (width / AGENT_VIEW.width)));
     host.classList.add('on-stage');
-    host.style.left = `${Math.round(box.left)}px`;
-    host.style.top = `${Math.round(box.top)}px`;
-    host.style.width = `${Math.round(box.width)}px`;
-    host.style.height = `${Math.round(box.height)}px`;
+    host.style.left = `${Math.round(box.left + (box.width - width) / 2)}px`;
+    host.style.top = `${Math.round(box.top + (box.height - height) / 2)}px`;
+    host.style.width = `${width}px`;
+    host.style.height = `${height}px`;
     host.style.transform = 'none';
+    host.style.transformOrigin = '0 0';
     host.style.clipPath = 'none';
+    host.style.opacity = '1';
+    host.style.zIndex = '';
+    applyAgentViewport(tab);
+  }
+
+  function queueAgentSync() {
+    if (!agentHosts.size || agentSyncFrame) return;
+    agentSyncFrame = requestAnimationFrame(() => {
+      agentSyncFrame = 0;
+      syncAgentPanes();
+    });
   }
 
   function scheduleAgentSync() {
+    if (!agentHosts.size) return;
     // Run once now so a panel toggle never depends on a throttled timer, then
     // again after the open/close animation settles the body's box.
     syncAgentPanes();
-    cancelAnimationFrame(agentSyncFrame);
-    agentSyncFrame = requestAnimationFrame(syncAgentPanes);
+    queueAgentSync();
     clearTimeout(agentSyncTimer);
     agentSyncTimer = setTimeout(syncAgentPanes, 360);
   }
 
   function syncAgentPanes() {
     let stage = null;
-    if (isOpen()) {
+    // While the user types, the agent's page stays parked in the background:
+    // bringing it on stage would cover the conversation mid-keystroke.
+    if (isOpen() && !typingTarget()) {
       for (const ts of state.threads.values()) {
         const tab = ts.tabs.find((t) => t.id === ts.active);
-        if (tab && tab.agent && tab.pane && tab.threadId === state.threadId) { stage = tab; break; }
+        if (tab && (tab.agent || tab.agentBound) && tab.pane && tab.threadId === state.threadId) { stage = tab; break; }
       }
     }
     for (const ts of state.threads.values()) {
       for (const tab of ts.tabs) {
-        if (!tab.agent) continue;
+        if (!tab.agent && !tab.agentBound) continue;
         const host = document.getElementById(`agent-host-${tab.id}`);
         if (!host) continue;
-        if (!tab.pane) { host.remove(); continue; }
-        if (tab === stage) stageAgentHost(host); else parkAgentHost(host);
+        if (!tab.pane) { removeAgentHost(tab); continue; }
+        if (tab === stage) stageAgentHost(host, tab); else parkAgentHost(host);
       }
     }
   }
@@ -740,7 +879,20 @@
   function paneFor(tab) {
     if (!tab.pane) {
       tab.pane = h('div.panel-pane', { 'data-kind': tab.kind });
-      (tab.agent ? agentHost(tab) : body()).appendChild(tab.pane);
+      ((tab.agent || tab.agentBound) ? agentHost(tab) : body()).appendChild(tab.pane);
+    }
+    // A user tab that the agent takes over moves into the dock too: it needs
+    // the stable desktop viewport even when the panel shows a different tab.
+    if ((tab.agent || tab.agentBound) && tab.pane.parentElement !== agentHost(tab)) {
+      const host = agentHost(tab);
+      const box = agentHostBox();
+      host.style.width = `${box.width}px`;
+      host.style.height = `${box.height}px`;
+      host.appendChild(tab.pane);
+      applyAgentViewport(tab);
+    } else if (!tab.agent && !tab.agentBound && tab.pane.parentElement !== body()) {
+      // Released back to the user: the pane leaves the agent dock.
+      body().appendChild(tab.pane);
     }
     return tab.pane;
   }
@@ -996,7 +1148,7 @@
       case 'html': {
         const frame = h('iframe.preview-frame.page', { sandbox: '', title: data.name });
         frame.srcdoc = `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'"><style>
-          body{font-family:"PingFang SC","Microsoft YaHei",serif;font-size:14px;line-height:1.75;color:#1a1a1a;margin:0;padding:32px 36px;background:#fff}
+          body{font-family:"PingFang SC","Microsoft YaHei","Noto Sans SC","Noto Sans CJK SC","Segoe UI",sans-serif;font-size:14px;line-height:1.75;color:#1a1a1a;margin:0;padding:32px 36px;background:#fff}
           h1{font-size:22px;text-align:center}h2{font-size:18px}h3{font-size:16px}
           table{border-collapse:collapse;width:100%;margin:10px 0}td,th{border:1px solid #999;padding:4px 8px}
           img{max-width:100%}p{margin:0 0 8px}
@@ -1059,15 +1211,45 @@
   // ---- Web annotations inside a browser tab --------------------------------
 
   /*
-   * Command+drag on a page draws a box inside the page (features/web-annot.js).
-   * The box follows the element it was drawn on and keeps its note bubble
-   * visible after the note is added, so it can be moved, resized and edited
-   * while the composer card above the input mirrors it.
+   * The browser toolbar's annotation button turns on annotation mode inside
+   * the page (features/web-annot.js): clicking selects an element, dragging
+   * draws a region box. The box follows the element it was drawn on and keeps
+   * its note bubble visible after the note is added, so it can be moved,
+   * resized and edited while the composer card above the input mirrors it.
    */
-  const WEB_TIP_KEY = 'cocode:web-annot-tip-seen:v2';
+  const WEB_TIP_KEY = 'cocode:web-annot-tip-seen:v3';
 
   function installWebAnnot(view) {
     return window.WebAnnot ? window.WebAnnot.inject(view) : Promise.resolve(false);
+  }
+
+  function syncAnnotButton(tab) {
+    const btn = tab && tab.live && tab.live.annotBtn;
+    if (!btn) return;
+    const ready = Boolean(tab.url && tab.live.ready && !tab.loadFailed);
+    const active = Boolean(tab.annotMode) && ready;
+    btn.disabled = !ready;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    const title = active ? tr('退出批注模式') : tr('网页批注');
+    btn.title = title;
+    btn.setAttribute('aria-label', title);
+  }
+
+  // Re-arm annotation mode after a reload, a navigation or a tab switch. The
+  // panel keeps tab.annotMode while the page may be a fresh document.
+  async function applyAnnotMode(tab, view) {
+    if (!tab || !view || !tab.annotMode) return;
+    if (tab.live && tab.live.webview !== view) return;
+    tab._annotSyncing = (tab._annotSyncing || 0) + 1;
+    try {
+      const ok = await installWebAnnot(view);
+      if (!ok || !tab.annotMode || (tab.live && tab.live.webview !== view)) return;
+      await view.executeJavaScript('window.__cocodeAnnot.setMode(true)', true);
+    } catch (_) {
+    } finally {
+      tab._annotSyncing = Math.max(0, (tab._annotSyncing || 1) - 1);
+    }
   }
 
   function clearWebBox(tab) {
@@ -1094,39 +1276,61 @@
     } catch (_) {}
   }
 
-  function startWebWatch(tab, pane, view) {
+  function startWebWatch(tab, view) {
+    const live = tab.live;
+    if (!isOpen() || activeTab() !== tab || !tab.url || !live?.ready || live.watching) return;
+    live.watching = true;
     const seq = (tab._watchSeq = (tab._watchSeq || 0) + 1);
     (async () => {
       const ok = await installWebAnnot(view);
-      if (!ok) return;
+      if (!ok || tab._watchSeq !== seq || tab.live?.webview !== view) return;
       if (Array.isArray(tab.webAnns) && tab.webAnns.length) {
         try {
           await view.executeJavaScript(`window.__cocodeAnnot.restore(${JSON.stringify(tab.webAnns)})`, true);
         } catch (_) {}
       }
+      if (tab.annotMode) {
+        tab._annotSyncing = (tab._annotSyncing || 0) + 1;
+        try {
+          await view.executeJavaScript('window.__cocodeAnnot.setMode(true)', true);
+        } catch (_) {
+        } finally {
+          tab._annotSyncing = Math.max(0, (tab._annotSyncing || 1) - 1);
+        }
+      }
       let last = 0;
-      while (tab._watchSeq === seq && tab.live && tab.live.webview === view && activeTab() === tab) {
+      while (tab._watchSeq === seq && tab.live === live && isOpen() && activeTab() === tab) {
         let state;
         try {
           state = await view.executeJavaScript(`window.__cocodeAnnot.nextChange(${last})`, true);
         } catch (_) {
           break;
         }
-        if (!state || typeof state.version !== 'number') break;
+        if (tab._watchSeq !== seq || tab.live?.webview !== view || !state || typeof state.version !== 'number') break;
         last = state.version;
         syncWebAnnotations(tab, view, state);
       }
-    })();
+    })().catch(() => {}).finally(() => {
+      if (tab._watchSeq === seq) live.watching = false;
+    });
   }
 
   function syncWebAnnotations(tab, view, state) {
     const entries = Array.isArray(state && state.list) ? state.list : [];
     const epoch = state && state.epoch;
+    // Escape inside the page leaves annotation mode: mirror that on the button.
+    if (!tab._annotSyncing) {
+      const mode = Boolean(state && state.mode);
+      if (Boolean(tab.annotMode) !== mode) {
+        tab.annotMode = mode;
+        syncAnnotButton(tab);
+      }
+    }
     // A tombstoned or reloaded page starts empty; keep the composer entries
     // until restore has had its chance instead of reading that as a deletion.
     const stale = Boolean(epoch && tab._annEpoch && tab._annEpoch !== epoch &&
       Array.isArray(tab.webAnns) && tab.webAnns.length && !entries.length);
-    const key = entries.map((e) => `${e.id}:${e.rev || 1}:${e.note || ''}`).join('|');
+    const key = entries.map((e) => `${e.id}:${e.rev || 1}:${e.note || ''}:${e.kind || ''}`).join('|');
     if (!stale) {
       // A pure scroll only moves the viewport rectangle; the composer card and
       // its model-facing text are unchanged, so do not re-render them.
@@ -1137,7 +1341,8 @@
         }
       }
       tab.webAnns = entries.filter((e) => e && String(e.note || '').trim()).map((e) => ({
-        id: e.id, note: e.note, rev: e.rev || 1, rect: e.rect, page: e.page
+        id: e.id, note: e.note, rev: e.rev || 1, rect: e.rect, page: e.page,
+        kind: e.kind || 'region', element: e.element || null
       }));
     }
     if (epoch) tab._annEpoch = epoch;
@@ -1215,10 +1420,9 @@
     let seen = false;
     try { seen = localStorage.getItem(WEB_TIP_KEY) === '1'; } catch (_) {}
     if (seen || pane.querySelector('.web-annot-tip')) return;
-    const key = (window.agent && window.agent.platform === 'darwin') ? 'Command' : 'Ctrl';
     const tip = h('div.web-annot-tip', null,
       h('div.web-annot-tip-title', { text: tr('网页批注') }),
-      h('div.web-annot-tip-text', { text: tr('按住 {0} 左键拖动，框选网页里要改的区域；在框里写下要求，截图和网址会一起发给 AI。', [key]) }),
+      h('div.web-annot-tip-text', { text: tr('点击浏览器工具栏的批注图标进入批注模式，点击页面元素或拖动框选区域；在框里写下要求，截图和网址会一起发给 AI。') }),
       h('button.web-annot-tip-ok', {
         type: 'button',
         text: tr('知道了'),
@@ -1276,14 +1480,19 @@
     const fwd = h('button.mini-btn', { type: 'button', title: tr('前进'), html: icon('chevronRight') });
     const reload = h('button.mini-btn', { type: 'button', title: tr('刷新'), html: icon('refresh') });
     const addr = h('input.browser-addr', { type: 'text', value: tab.url, spellcheck: false, placeholder: tr('搜索或输入网址') });
+    const annotBtn = h('button.mini-btn.browser-annot', {
+      type: 'button', title: tr('网页批注'), 'aria-label': tr('网页批注'),
+      'aria-pressed': 'false', html: icon('edit'), disabled: true
+    });
     const mobile = h('button.mini-btn', { type: 'button', title: tr('请求移动端网页'), html: icon('phone') });
     const inspect = h('button.mini-btn.browser-inspect', { type: 'button', title: tr('网页开发者工具'), 'aria-label': tr('网页开发者工具'), html: icon('terminal'), disabled: true });
     const ext = h('button.mini-btn', { type: 'button', title: tr('用默认浏览器打开'), html: icon('globe') });
-    bar.append(back, fwd, reload, addr, mobile, inspect, ext);
+    bar.append(back, fwd, reload, addr, annotBtn, mobile, inspect, ext);
     const holder = h('div.panel-webview-holder');
 
     const view = document.createElement('webview');
     view.className = 'browser-view';
+    guardAgentFocus(view);
     // Electron otherwise blocks target=_blank and window.open before the
     // main-process handler can turn them into conversation-local tabs.
     view.setAttribute('allowpopups', '');
@@ -1302,12 +1511,21 @@
     phoneBody.appendChild(phoneScreen);
     phone.appendChild(phoneBody);
     holder.appendChild(phone);
+    // The agent's page is shown at exactly its 1280×800 viewport: an address
+    // bar would take height from the frame and skew the ratio. Navigation for
+    // an AI tab belongs to the agent (or to a page of the user's own).
+    if (tab.agent || tab.agentBound) bar.hidden = true;
     pane.append(bar, holder);
-    tab.live = { webview: view, history: [tab.url], index: 0, ready: false };
+    tab.live = { webview: view, history: [tab.url], index: 0, ready: false, annotBtn };
     tab.sleeping = false;
 
     const start = h('div.browser-start');
     const startInput = h('input.browser-start-input', { type: 'text', placeholder: tr('搜索 Bing'), 'aria-label': tr('搜索 Bing'), spellcheck: false });
+    if (!tab.url) {
+      startInput.value = tab.startDraft || '';
+      addr.value = tab.addressDraft || '';
+      tab.startDraft = tab.addressDraft = '';
+    }
     const recent = h('div.browser-recent');
     start.append(h('div.browser-start-mark', { text: 'CoCode' }),
       h('div.browser-start-title', { text: tr('新标签页') }), startInput,
@@ -1335,10 +1553,20 @@
       ext.disabled = empty;
       inspect.disabled = empty || !tab.live?.ready;
       if (empty) renderRecent();
+      syncAnnotButton(tab);
     };
+    // Once the guest is ready its own navigation history is authoritative:
+    // redirects and in-page jumps make a hand-maintained list loop on back.
     const syncNav = () => {
       const live = tab.live;
       if (!live) return;
+      if (live.ready && typeof live.webview?.canGoBack === 'function') {
+        try {
+          back.disabled = !live.webview.canGoBack();
+          fwd.disabled = !live.webview.canGoForward();
+          return;
+        } catch (_) {}
+      }
       back.disabled = live.index <= 0;
       fwd.disabled = live.index >= live.history.length - 1;
     };
@@ -1355,20 +1583,37 @@
       tab.url = url;
       tab.title = hostOf(url);
       addr.value = url;
+      const wasReady = tab.live.ready;
+      // The previous page (including about:blank) is still ready until the
+      // navigation commits. Don't enable annotation on the departing document.
+      tab.live.ready = false;
       showStart();
       if (tab.mobile) {
         try { view.setUserAgent(MOBILE_UA); } catch (_) {}
       }
-      view.setAttribute('src', url);
-      tab.live.history = tab.live.history.slice(0, tab.live.index + 1);
-      tab.live.history.push(url);
-      tab.live.index = tab.live.history.length - 1;
+      if (wasReady && typeof view.loadURL === 'function') {
+        try {
+          const pending = view.loadURL(url);
+          if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+        } catch (_) { view.setAttribute('src', url); }
+      } else {
+        view.setAttribute('src', url);
+        // Before the guest is ready, a local list is the only fallback.
+        tab.live.history = tab.live.history.slice(0, tab.live.index + 1);
+        tab.live.history.push(url);
+        tab.live.index = tab.live.history.length - 1;
+      }
       syncNav();
       renderTabStrip();
     };
     back.addEventListener('click', () => {
       const live = tab.live;
-      if (!live || live.index <= 0) return;
+      if (!live) return;
+      if (live.ready && typeof view.canGoBack === 'function') {
+        try { if (view.canGoBack()) view.goBack(); } catch (_) {}
+        return;
+      }
+      if (live.index <= 0) return;
       live.index -= 1;
       tab.url = live.history[live.index];
       addr.value = tab.url;
@@ -1380,7 +1625,12 @@
     });
     fwd.addEventListener('click', () => {
       const live = tab.live;
-      if (!live || live.index >= live.history.length - 1) return;
+      if (!live) return;
+      if (live.ready && typeof view.canGoForward === 'function') {
+        try { if (view.canGoForward()) view.goForward(); } catch (_) {}
+        return;
+      }
+      if (live.index >= live.history.length - 1) return;
       live.index += 1;
       tab.url = live.history[live.index];
       addr.value = tab.url;
@@ -1392,6 +1642,31 @@
     });
     reload.addEventListener('click', () => { if (tab.url) try { view.reload(); } catch (_) {} });
     ext.addEventListener('click', () => { if (tab.url && !isLocalPreviewUrl(tab.url)) api.openExternal(tab.url); });
+    annotBtn.addEventListener('click', async () => {
+      if (!tab.url || !tab.live || !tab.live.ready || tab.loadFailed) return;
+      const next = !tab.annotMode;
+      const seq = (tab._annotSeq = (tab._annotSeq || 0) + 1);
+      tab.annotMode = next;
+      syncAnnotButton(tab);
+      tab._annotSyncing = (tab._annotSyncing || 0) + 1;
+      try {
+        const ok = await installWebAnnot(view);
+        if (tab._annotSeq !== seq || tab.live?.webview !== view) return;
+        if (!ok) {
+          tab.annotMode = false;
+          syncAnnotButton(tab);
+          return;
+        }
+        await view.executeJavaScript(`window.__cocodeAnnot.setMode(${JSON.stringify(next)})`, true);
+      } catch (_) {
+        if (tab._annotSeq === seq && tab.annotMode === next) {
+          tab.annotMode = false;
+          syncAnnotButton(tab);
+        }
+      } finally {
+        tab._annotSyncing--;
+      }
+    });
     inspect.addEventListener('click', async () => {
       try { await api.inspectBrowser(view.getWebContentsId()); }
       catch (err) { toast(err.message, { kind: 'error' }); }
@@ -1404,6 +1679,7 @@
       mobile.classList.toggle('active', Boolean(tab.mobile));
       mobile.title = tab.mobile ? tr('请求桌面网页') : tr('请求移动端网页');
       mobile.setAttribute('aria-pressed', tab.mobile ? 'true' : 'false');
+      applyAgentViewport(tab);
     };
     mobile.addEventListener('click', async () => {
       const enabled = tab.mobile = !tab.mobile;
@@ -1423,8 +1699,13 @@
     });
     view.addEventListener('dom-ready', () => {
       if (tab.live?.webview !== view) return;
+      if (tab.url && view.getURL() === 'about:blank') return;
       tab.live.ready = true;
-      if (tab.agent && tab.threadId) {
+      tab.loadFailed = false;
+      syncNav();
+      syncAnnotButton(tab);
+      applyAnnotMode(tab, view);
+      if ((tab.agent || tab.agentBound) && tab.threadId) {
         let guestId = 0;
         try { guestId = view.getWebContentsId(); } catch (_) {}
         if (guestId) {
@@ -1439,6 +1720,7 @@
         }
       }
       reportAgentState(tab);
+      reportAgentTabsNow();
       try {
         const desktopUA = tab.desktopUA || navigator.userAgent;
         const ua = view.getUserAgent();
@@ -1449,6 +1731,9 @@
           if (tab.url) view.reload();
         }
       } catch (_) {}
+      // A navigation may rebuild the renderer; ask for the viewport again so
+      // the page cannot fall back to the frame's own 800×500 size.
+      tab._agentViewportKey = '';
       applyMode();
       showStart();
     });
@@ -1466,14 +1751,22 @@
         enterArmed = false;
         const value = input.value;
         input.blur();
-        setTimeout(() => go(value), 0);
+        const live = tab.live;
+        live.navigating = true;
+        setTimeout(() => {
+          live.navigating = false;
+          if (tab.live === live) go(value);
+        }, 0);
       });
     };
     bindAddress(addr);
     bindAddress(startInput);
 
     view.addEventListener('did-navigate', (e) => {
-      if (!tab.live) return;
+      if (tab.live?.webview !== view) return;
+      tab._watchSeq = (tab._watchSeq || 0) + 1;
+      tab.live.watching = false;
+      tab.live.ready = false;
       if (e.url === 'about:blank') return;
       const changedUrl = tab.url !== e.url;
       tab.url = e.url;
@@ -1486,40 +1779,55 @@
         tab._annKey = '';
       }
       tab.title = hostOf(e.url);
+      tab.loadFailed = false;
       addr.value = e.url;
-      if (tab.live.history[tab.live.index] !== e.url) {
-        tab.live.history = tab.live.history.slice(0, tab.live.index + 1);
-        tab.live.history.push(e.url);
-        tab.live.index = tab.live.history.length - 1;
-      }
       rememberSite(e.url);
       showStart();
       syncNav();
-      renderTabStrip();
+      if (isOpen() && state.threads.get(keyNow())?.tabs.includes(tab)) renderTabStrip();
+      else scheduleTabsReport();
       reportAgentState(tab);
     });
     view.addEventListener('did-navigate-in-page', (e) => {
-      if (!e.isMainFrame) return;
+      if (!e.isMainFrame || tab.live?.webview !== view) return;
       tab.url = e.url;
+      tab.live.ready = true;
       addr.value = e.url;
       rememberSite(e.url);
+      syncAnnotButton(tab);
+      syncNav();
       reportAgentState(tab);
+      scheduleTabsReport();
     });
     view.addEventListener('page-title-updated', (e) => {
-      if (!tab.live || !tab.url) return;
+      if (tab.live?.webview !== view || !tab.url) return;
       const title = String(e.title || '').trim();
       if (!title) return;
-      tab.title = title.length > 60 ? `${title.slice(0, 60)}…` : title;
-      renderTabStrip();
+      const next = title.length > 60 ? `${title.slice(0, 60)}…` : title;
+      if (next === tab.title) return;
+      tab.title = next;
+      if (isOpen() && state.threads.get(keyNow())?.tabs.includes(tab)) renderTabStrip();
+      else scheduleTabsReport();
       reportAgentState(tab);
     });
+    view.addEventListener('did-fail-load', (e) => {
+      if (!e.isMainFrame || e.errorCode === -3) return;
+      if (tab.live?.webview !== view) return;
+      tab.loadFailed = true;
+      tab.annotMode = false;
+      syncAnnotButton(tab);
+    });
     view.addEventListener('did-finish-load', () => {
-      if (!tab.live) return;
+      if (tab.live?.webview !== view) return;
       if (!tab.url) return;
+      tab.loadFailed = false;
+      syncNav();
+      syncAnnotButton(tab);
       if (tab.innerScroll) {
         view.executeJavaScript(`window.scrollTo(0, ${Number(tab.innerScroll) || 0})`).catch(() => {});
       }
-      startWebWatch(tab, pane, view);
+      applyAnnotMode(tab, view);
+      startWebWatch(tab, view);
       maybeWebTip(pane, tab);
     });
     showStart();
@@ -1655,27 +1963,194 @@
    * <webview> is built even while the panel is folded, which is what lets the
    * agent keep working and the user open the panel later to watch.
    */
-  function openAgentTab({ threadId, url, requestId }) {
+  function guestIdOf(tab) {
+    try { return Number(tab.live?.webview?.getWebContentsId()) || 0; } catch (_) { return 0; }
+  }
+
+  // Every URL tab (the user's and the agent's) is reported with its guest id.
+  // This is what lets the agent read or switch a tab the user opened by hand.
+  let tabsReportTimer = 0;
+  function reportAgentTabsNow() {
+    clearTimeout(tabsReportTimer);
+    tabsReportTimer = 0;
+    if (!api.browserAgent?.tabs) return;
+    for (const [key, ts] of state.threads) {
+      if (typeof key !== 'string' || !key) continue;
+      const prev = ts.lastTabsReport;
+      if (!prev && !ts.tabs.some((tab) => tab.kind === 'url')) continue;
+      const tabs = ts.tabs.filter((t) => t.kind === 'url').map((t) => ({
+        tabId: t.id, guestId: guestIdOf(t), url: t.url, title: t.title, agent: Boolean(t.agent)
+      }));
+      if (prev && prev.activeTabId === ts.active && prev.tabs.length === tabs.length && tabs.every((tab, i) => {
+        const old = prev.tabs[i];
+        return tab.tabId === old.tabId && tab.guestId === old.guestId && tab.url === old.url &&
+          tab.title === old.title && tab.agent === old.agent;
+      })) continue;
+      const report = { threadId: key, activeTabId: ts.active, tabs };
+      ts.lastTabsReport = report;
+      api.browserAgent.tabs(report).then((ok) => {
+        if (ts.lastTabsReport === report && (ok === false || !tabs.length)) ts.lastTabsReport = null;
+      }).catch(() => { if (ts.lastTabsReport === report) ts.lastTabsReport = null; });
+    }
+  }
+  function scheduleTabsReport() {
+    clearTimeout(tabsReportTimer);
+    tabsReportTimer = setTimeout(reportAgentTabsNow, 120);
+  }
+
+  // Keep only the tab the agent is using live: otherwise every user tab it
+  // ever touched would pin a renderer process.
+  function releaseAgentBounds(ts, keep) {
+    for (const t of ts.tabs) {
+      if (t !== keep && t.agentBound && !t.agent) t.keepAlive = false;
+    }
+  }
+
+  // The thread's agent work ended: a user tab it borrowed goes back to being a
+  // normal user tab, and its renderer is no longer pinned. AI tabs (tab.agent)
+  // are left untouched; the main process owns their lifecycle.
+  function releaseThreadBounds(threadId) {
+    const ts = state.threads.get(threadId);
+    if (!ts) return;
+    let changed = false;
+    for (const tab of ts.tabs) {
+      if (!tab.agentBound || tab.agent) continue;
+      tab.agentBound = false;
+      tab.keepAlive = false;
+      tab._agentViewportKey = '';
+      changed = true;
+      if (!isOpen()) {
+        sleepTab(tab);
+      } else if (tab.pane && tab.pane.parentElement !== body()) {
+        body().appendChild(tab.pane);
+        tab.pane.hidden = true;
+      }
+      removeAgentHost(tab);
+    }
+    if (!changed) return;
+    if (isOpen() && state.threadId === threadId) renderBody();
+    else renderTabStrip();
+    enforceBudget();
+  }
+
+  function typingTarget(el = document.activeElement) {
+    if (!el || !el.tagName || el.closest?.('.agent-browser-host')) return false;
+    if (el.tagName === 'TEXTAREA') return true;
+    if (el.tagName === 'INPUT') {
+      const type = String(el.type || 'text').toLowerCase();
+      return !['button', 'submit', 'checkbox', 'radio', 'file', 'range', 'color', 'date', 'time'].includes(type);
+    }
+    return Boolean(el.isContentEditable);
+  }
+
+  // ---- Agent focus guard ----------------------------------------------------
+  // A new <webview> may take the window's keyboard focus. When the agent is
+  // working while the user types, put the caret back where it was: the agent
+  // drives the page through JS/CDP and never needs the host's focus.
+  let agentBusy = 0;
+  let legacyAgentBusy = 0;
+  const agentBusyThreads = new Map(); // threadId -> busy (main sends the aggregate state)
+  let lastUserFocus = null;
+  function updateAgentBusy() {
+    let total = legacyAgentBusy;
+    for (const n of agentBusyThreads.values()) total += n;
+    agentBusy = total;
+  }
+  document.addEventListener('focusin', (e) => {
+    const el = e.target;
+    if (!el || el.closest?.('.agent-browser-host')) return;
+    lastUserFocus = { el, start: el.selectionStart, end: el.selectionEnd };
+  }, true);
+  document.addEventListener('pointerdown', (e) => {
+    if (e.target?.closest?.('.agent-browser-host')) lastUserFocus = null;
+  }, true);
+
+  function restoreUserFocus() {
+    const saved = lastUserFocus;
+    const el = saved && saved.el;
+    if (!el || !el.isConnected || !typingTarget(el)) return false;
+    el.focus({ preventScroll: true });
+    try {
+      if (typeof saved.start === 'number' && typeof el.setSelectionRange === 'function') {
+        el.setSelectionRange(saved.start, saved.end);
+      }
+    } catch (_) {}
+    return true;
+  }
+
+  function guardAgentFocus(view) {
+    view.addEventListener('focus', () => {
+      if (!agentBusy) return;
+      setTimeout(() => { if (agentBusy) restoreUserFocus(); }, 0);
+    });
+  }
+
+  /**
+   * The agent asked for an in-app tab. It is created (or reused) without
+   * bringing the panel forward, so the user does not lose their place; the
+   * <webview> is built even while the panel is folded, which is what lets the
+   * agent keep working and the user open the panel later to watch.
+   */
+  function openAgentTab({ threadId, url, requestId, newTab, tabId }) {
     if (!threadId) return;
     const clean = browserUrl(url);
     if (clean === null) return;
     const ts = threadState(threadId);
+    let tab = null;
+    if (tabId) {
+      tab = ts.tabs.find((t) => t.id === tabId && t.kind === 'url') || null;
+      if (tab) {
+        tab.agentBound = true;
+        tab.threadId = threadId;
+        tab.requestId = requestId;
+        tab.sleeping = false;
+        const pane = paneFor(tab);
+        pane.hidden = false;
+        if (clean && tab.url !== clean) {
+          tab.url = clean;
+          tab.title = hostOf(clean);
+          const live = tab.live && tab.live.webview;
+          if (live) {
+            try { live.setAttribute('src', clean); } catch (_) {}
+            if (tab.live) { tab.live.history = [clean]; tab.live.index = 0; }
+          } else {
+            const pane = paneFor(tab);
+            pane.hidden = false;
+            renderUrlPane(tab, pane);
+          }
+        } else if (!tab.live) {
+          const pane = paneFor(tab);
+          pane.hidden = false;
+          renderUrlPane(tab, pane);
+        }
+      }
+    }
     // Reuse only an AI tab: a page the user opened stays theirs, and closing
     // the agent's tab later must not close the user's.
-    let tab = ts.tabs.find((t) => t.kind === 'url' && t.url === clean && t.agent) || null;
+    if (!tab && !newTab) tab = ts.tabs.find((t) => t.kind === 'url' && t.url === clean && t.agent) || null;
     if (!tab) tab = openUrlTab(clean, true, ts, { agent: true, threadId });
     if (!tab) return;
-    tab.agent = true;
+    if (!tabId) tab.agent = true;
+    releaseAgentBounds(ts, tab);
     tab.keepAlive = true;
     tab.threadId = threadId;
     tab.requestId = requestId;
     tab.sleeping = false;
-    ts.active = tab.id;
     tab.lastActive = Date.now();
     if (!tab.live) {
       const pane = paneFor(tab);
       pane.hidden = false;
       renderUrlPane(tab, pane);
+    }
+    // Do not move the user's view: the agent's tab runs in the background. A
+    // folded panel still remembers it, so opening the panel shows the work.
+    if (!isOpen() || ts.active === tab.id) ts.active = tab.id;
+    if (!typingTarget()) {
+      if (state.threadId === threadId) {
+        renderTabStrip();
+        revealActiveTab();
+        if (isOpen()) renderBody();
+      }
     }
     // A reused tab may already be loaded; dom-ready will not fire again.
     try {
@@ -1687,16 +2162,12 @@
         }).catch(() => {});
       }
     } catch (_) {}
-    if (state.threadId === threadId) {
-      renderTabStrip();
-      revealActiveTab();
-      if (isOpen()) renderBody();
-    }
     scheduleAgentSync();
+    reportAgentTabsNow();
   }
 
   function reportAgentState(tab) {
-    if (!tab || !tab.agent || !tab.threadId) return;
+    if (!tab || (!tab.agent && !tab.agentBound) || !tab.threadId) return;
     if (tab._agentStateTimer) return;
     tab._agentStateTimer = setTimeout(() => {
       tab._agentStateTimer = null;
@@ -1722,9 +2193,15 @@
   }
 
   function follow(view, { threadId = view?.id || null, freshDraft = false, claimDraft = false } = {}) {
-    const previous = state.threads.get(keyNow());
+    const previousKey = keyNow();
+    const previous = state.threads.get(previousKey);
     if (previous && (state.threadId !== threadId || freshDraft)) {
       captureScroll(previous.tabs.find((tab) => tab.id === previous.active));
+      const [only] = previous.tabs;
+      if (previous.tabs.length === 1 && only.kind === 'outputs' && !only.scroll && !previous.lastTabsReport) {
+        sleepTab(only);
+        state.threads.delete(previousKey);
+      }
     }
     if (claimDraft && threadId && state.threads.has(draftKey) && !state.threads.has(threadId)) {
       state.threads.set(threadId, state.threads.get(draftKey));
@@ -1747,6 +2224,8 @@
     renderTabStrip();
     revealActiveTab();
     renderBody();
+    const tab = activeTab();
+    if (tab?.pane && (tab.kind === 'outputs' || tab.kind === 'diff')) tab.pane.scrollTop = tab.scroll || 0;
     enforceBudget();
   }
 
@@ -1802,6 +2281,43 @@
   });
 
   api.on.browserAgentOpen?.((payload) => openAgentTab(payload || {}));
+  api.on.browserAgentActivate?.(({ threadId, tabId } = {}) => {
+    const ts = state.threads.get(threadId);
+    const tab = ts && ts.tabs.find((t) => t.id === tabId && t.kind === 'url');
+    if (!tab) return;
+    tab.agentBound = true;
+    releaseAgentBounds(ts, tab);
+    tab.keepAlive = true;
+    tab.threadId = threadId;
+    tab.sleeping = false;
+    const pane = paneFor(tab);
+    pane.hidden = false;
+    if (!tab.live) renderUrlPane(tab, pane);
+    if (!isOpen() || ts.active === tab.id) ts.active = tab.id;
+    if (!typingTarget()) {
+      if (state.threadId === threadId) { renderTabStrip(); revealActiveTab(); renderBody(); }
+    }
+    scheduleAgentSync();
+    reportAgentTabsNow();
+  });
+  api.on.browserAgentBusy?.(({ threadId, busy } = {}) => {
+    if (threadId) {
+      // Main sends the thread's aggregate busy state, so one busy unit per thread.
+      if (busy) agentBusyThreads.set(threadId, 1);
+      else {
+        agentBusyThreads.delete(threadId);
+        releaseThreadBounds(threadId);
+      }
+    } else {
+      // Legacy calls without a thread keep the old counter behavior.
+      legacyAgentBusy = Math.max(0, legacyAgentBusy + (busy ? 1 : -1));
+    }
+    updateAgentBusy();
+    if (!agentBusy) setTimeout(restoreUserFocus, 0);
+  });
+  api.on.browserAgentRefocus?.(() => {
+    if (agentBusy) setTimeout(restoreUserFocus, 0);
+  });
   api.on.browserAgentClose?.(({ threadId, tabId } = {}) => {
     const ts = state.threads.get(threadId);
     const tab = ts && ts.tabs.find((t) => t.id === tabId && t.agent);

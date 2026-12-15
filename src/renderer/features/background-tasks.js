@@ -48,17 +48,19 @@
       const label = btn.querySelector('#bg-chip-text');
       if (label) label.textContent = live ? tr('{0} 个进程运行中', [live]) : tr('后台进程');
       btn.title = live ? tr('{0} 个后台进程正在运行', [live]) : tr('查看后台进程');
-      if (live && !tick) {
-        tick = setInterval(refreshTimes, 1000);
-      } else if (!live && tick) {
-        clearInterval(tick);
-        tick = null;
-      }
     }
 
     function refreshTimes() {
+      // The chip shows only a count. Elapsed time exists in the popover only.
+      const panel = !document.hidden && !window.UI.frames.hidden && document.querySelector('.bg-popover:not(.leaving)');
+      if (!panel || !tasks.some((task) => task.status === 'running')) {
+        clearInterval(tick);
+        tick = null;
+        return;
+      }
+      tick ??= setInterval(refreshTimes, 1000);
       const now = Date.now();
-      for (const el of document.querySelectorAll('.bg-task[data-start]')) {
+      for (const el of panel.querySelectorAll('.bg-task[data-start]')) {
         const start = Number(el.dataset.start) || now;
         const time = el.querySelector('.bg-task-time');
         if (time) time.textContent = elapsed(now - start);
@@ -174,6 +176,8 @@
 
     const btn = chip();
     if (btn) btn.addEventListener('click', (e) => { e.stopPropagation(); openPanel(); });
+    document.addEventListener('visibilitychange', refreshTimes);
+    document.addEventListener('cocode:window-visibility', refreshTimes);
     if (api.on && api.on.bgChanged) api.on.bgChanged(() => refresh(true));
     setTimeout(() => refresh(true), 800);
 

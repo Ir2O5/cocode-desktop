@@ -7,9 +7,9 @@
   replacement for identity, safety, file protection, skills, or delivery rules.
 - Family notes follow the shared layer. Memory, user instructions, and the
   reasoning-language directive retain their existing order.
-- Claude's active engine is the modified OpenCode runtime. Its tool contract is
-  `../claude-engine/compat/prompt.md`; its user override remains
-  `prompts/models/claude.md`. The Codex catalog must not load this contract.
+- Claude's active engine is the modified OpenCode runtime. The thread's actual
+  model selects the notes appended to `../claude-engine/compat/prompt.md`.
+  The Codex catalog must not load this contract.
 - Legacy `claudeNative: false` cannot send Claude to the general engine.
   Unsupported native permissions are reported, not silently downgraded.
 - The live tool list and schemas take precedence over examples in prompt text.
@@ -23,9 +23,23 @@
 ## Families
 
 `model-profiles.cjs` matches a model id to a family (first match wins) and
-loads its notes from `models/`. Grok has its own `grok.md`; the Meta family
+loads its notes from `models/`. With `promptVariants`, each ID has an independent
+editable file under `prompts/models/<family>/`. GPT defaults combine `gpt.md`
+and one supplement from `gpt/`. Provider prefixes, case and known date/effort
+suffixes resolve to the same canonical ID. Other offered GPT IDs start with
+the common notes. Opening the family folder writes editable Markdown copies;
+editing one replaces only its model notes, and deleting it restores the default.
+Persistent-only guidance belongs in `persistent_instructions`, never the normal
+template. Grok has its own `grok.md`; the Meta family
 (Muse Spark / Wonder / Wonder Full / Glimmer, Llama) uses `default.md` until
 its habits are measured.
+
+GPT, Claude and Gemini use the same per-ID folder UI. Gemini's shared
+`GEMINI.md` stays independent of the selected model. Native ACP sends changed
+model notes through each session's developer context; only the Codex adapter
+loads `gemini.md`. Unmapped Gemini IDs have no additional notes by default.
+DeepSeek uses a single editable `prompts/models/deepseek.md`. All V4.1 Flash
+routes, including saved 1017 aliases, share the 1214 guidance and overrides.
 
 ## Context compaction
 
@@ -88,6 +102,23 @@ check uses the runner directly, so `.cmd`/PowerShell launching still needs a
 Windows integration run. These are deterministic checks, not a model latency or
 tool-selection benchmark.
 
+## Model-specific prompt research (2026-12-15)
+
+- [Gemini CLI prompt selection](https://github.com/google-gemini/gemini-cli/pull/17614)
+  distinguishes model capabilities. CoCode chooses the supplement by logical ID,
+  independently of transport effort, and never rewrites a shared file on a switch.
+- Claude's [system prompt API](https://code.claude.com/docs/en/agent-sdk/modifying-system-prompts)
+  supports customization. The [Opus](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-opus-5-5),
+  [Sonnet](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-sonnet-5-5)
+  and [Haiku](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-haiku-5-5)
+  notes here are CoCode adaptations, not claims about Claude Code's internal prompts.
+- [DeepSeek Flash 1214 release](https://api-docs.deepseek.com/zh-cn/news/news261214/)
+  and [computer use](https://api-docs.deepseek.com/zh-cn/guides/computer_use/):
+  parallelize independent reads and verify UI state between dependent actions.
+  [Tinker integration review](https://github.com/thinking-machines-lab/tinker-cookbook/pull/1070)
+  distinguishes encoding from ordinary tool calls. Leave protocol tokens to the runtime.
+  A third-party rolling alias alone cannot prove the deployed checkpoint.
+
 ## Prompt research (2026-11-17)
 
 The following public primary sources were inspected at pinned revisions. Stars
@@ -101,7 +132,10 @@ copied wholesale.
 | [Cline ACT prompt](https://github.com/cline/cline/blob/146894b6a42a7a554c6ff37f7bb33fe5122cc33d/sdk/packages/shared/src/prompt/system/act.ts) | `146894b6a42a7a554c6ff37f7bb33fe5122cc33d` / 71,681 | Group independent tool work and verify results. Do not import its always-plan/long-planning wording or Cline-only tools. |
 | [Aider base prompts](https://github.com/Aider-AI/aider/blob/5dc9490bb35f9729ef2c95d00a19ccd30c26339c/aider/coders/base_prompts.py) and [edit-block prompt](https://github.com/Aider-AI/aider/blob/5dc9490bb35f9729ef2c95d00a19ccd30c26339c/aider/coders/editblock_prompts.py) | `5dc9490bb35f9729ef2c95d00a19ccd30c26339c` / 50,143 | Stay within the request and keep edits small and exact. Do not import its ask-to-add-files workflow or SEARCH/REPLACE transport. |
 
-Bundled defaults do not replace a user's `prompts/system.md` or model override.
-Existing overrides need an explicit merge or the user's restore-default action.
+The first packaged launch with the model-file migration archives managed overrides
+(including system, CoBot and optional base layers) under `prompt-backup-*` in the
+profile, then refreshes bundled defaults. `prompt-model-files-v1.json` marks
+completion independently of the generated-copy cache. Later updates preserve
+user edits. The migration does not touch settings, personal instructions or skills.
 Prompt changes ship in a client build; this change does not update an installed
 client or restart any running service.

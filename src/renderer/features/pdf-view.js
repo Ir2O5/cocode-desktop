@@ -18,7 +18,8 @@
 
   const MAX_PAGES = 300;
   const MAX_CANVASES = 14;
-  const DPR = Math.min(window.devicePixelRatio || 1, 2);
+  const MAX_PIXELS = 16 * 1024 * 1024; // 64 MiB of RGBA; keep visible pages even if they alone exceed it.
+  const pixelRatio = () => Math.min(window.devicePixelRatio || 1, 2);
 
   // This file is a classic script, so import.meta is unavailable; the script's
   // own URL gives the vendor path regardless of where the preview page lives.
@@ -67,7 +68,7 @@
     }
 
     const pageCount = Math.min(doc.numPages, MAX_PAGES);
-    const pages = []; // { no, page, base, el, canvas, task, drawn, seen }
+    const pages = [];
 
     const root = h('div.fp-pdf');
     const bar = h('div.fp-pdf-bar');
@@ -93,74 +94,117 @@
       const no = h('div.fp-pdf-no', { text: String(i) });
       el.appendChild(no);
       pagesBox.appendChild(el);
-      pages.push({ no: i, page, base, el, canvas: null, task: null, drawn: false, seen: 0 });
+      pages.push({ no: i, page, base, el, canvas: null, task: null, seen: 0 });
     }
     loading.remove();
 
     let zoom = 1; // 1 = fit width
     let fitWidth = 0;
+    let pageWidth = 0;
+    let dpr = pixelRatio();
+    let resizeFrame = 0;
     let current = 1;
     let destroyed = false;
+    const visible = new Set();
+    let access = 0;
 
     function widthFor() {
       const avail = Math.max(240, scroll.clientWidth - 48);
       return Math.min(avail, Math.round(pages[0] && pages[0].base.width ? pages[0].base.width : 900));
     }
 
-    function layout() {
-      fitWidth = widthFor();
-      for (const p of pages) {
-        const w = Math.round(fitWidth * zoom);
-        p.el.style.width = `${w}px`;
-        p.el.style.height = `${Math.round(w * (p.base.height / p.base.width))}px`;
-        if (p.drawn) draw(p); // resized: redraw at the new pixel size
-      }
-      zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
+    function drawVisible() {
+      resizeFrame = 0;
+      for (const no of visible) draw(pages[no - 1]);
+      trimCache();
     }
 
-    function lru() {
-      const alive = pages.filter((p) => p.canvas);
-      if (alive.length <= MAX_CANVASES) return;
-      // Never evict a page the user is looking at: its observer event has
-      // already fired, so it would stay blank until scrolled away and back.
-      const idle = alive.filter((p) => !visible.has(p.no));
-      const pool = idle.length ? idle : alive;
-      pool.sort((a, b) => a.seen - b.seen);
-      for (const p of pool.slice(0, Math.max(0, alive.length - MAX_CANVASES))) {
-        if (p.task) { try { p.task.cancel(); } catch (_) {} p.task = null; }
-        if (p.canvas) { p.canvas.width = 0; p.canvas.height = 0; p.canvas.remove(); }
+    function layout(resizing = false) {
+      fitWidth = widthFor();
+      const w = Math.round(fitWidth * zoom);
+      dpr = pixelRatio();
+      for (const p of pages) {
+        if (pageWidth !== w) {
+          p.el.style.width = `${w}px`;
+          p.el.style.height = `${Math.round(w * (p.base.height / p.base.width))}px`;
+        }
+        if (p.canvas && (p.width !== w || p.dpr !== dpr) && !visible.has(p.no)) release(p);
+      }
+      pageWidth = w;
+      if (resizeFrame) cancelAnimationFrame(resizeFrame);
+      // Keep the last bitmap scaled to its page while a splitter or window is
+      // moving. One quiet layout frame separates a resize burst from a redraw.
+      if (resizing) {
+        resizeFrame = requestAnimationFrame(() => { resizeFrame = requestAnimationFrame(drawVisible); });
+      } else {
+        drawVisible();
+        zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
+      }
+    }
+
+    function release(p) {
+      if (!p.task && !p.canvas) return;
+      if (p.task) { p.task.cancel(); p.task = null; }
+      if (p.canvas) {
+        p.canvas.width = p.canvas.height = 0;
+        p.canvas.remove();
         p.canvas = null;
-        p.drawn = false;
+      }
+      p.el.classList.remove('drawn');
+      p.page.cleanup();
+    }
+
+    function trimCache() {
+      const alive = pages.filter((p) => p.canvas);
+      let count = alive.length;
+      let pixels = alive.reduce((sum, p) => sum + p.canvas.width * p.canvas.height, 0);
+      if (count <= MAX_CANVASES && pixels <= MAX_PIXELS) return;
+      // The observer won't fire again for a page that stays in view.
+      const idle = alive.filter((p) => !visible.has(p.no)).sort((a, b) => a.seen - b.seen);
+      for (const p of idle) {
+        if (count <= MAX_CANVASES && pixels <= MAX_PIXELS) break;
+        pixels -= p.canvas.width * p.canvas.height;
+        count--;
+        release(p);
       }
     }
 
     async function draw(p) {
       if (destroyed) return;
-      const my = (p.token = (p.token || 0) + 1);
-      p.seen = Date.now();
-      const w = Math.round(fitWidth * zoom);
-      if (!w) return;
-      const scale = w / p.base.width;
-      const viewport = p.page.getViewport({ scale: scale * DPR });
-      if (!p.canvas) {
-        p.canvas = h('canvas.fp-pdf-canvas');
-        p.el.appendChild(p.canvas);
-      }
-      p.canvas.width = Math.max(1, Math.round(viewport.width));
-      p.canvas.height = Math.max(1, Math.round(viewport.height));
-      p.canvas.style.width = `${w}px`;
-      p.canvas.style.height = `${Math.round(w * (p.base.height / p.base.width))}px`;
-      if (p.task) { try { p.task.cancel(); } catch (_) {} }
-      const task = p.page.render({ canvasContext: p.canvas.getContext('2d'), viewport });
+      p.seen = ++access;
+      const w = pageWidth, ratio = dpr;
+      if (!w || (resizeFrame && p.canvas)) return;
+      if (p.task && p.pendingWidth === w && p.pendingDpr === ratio) return;
+      if (p.task) { p.task.cancel(); p.task = null; }
+      if (p.canvas && p.width === w && p.dpr === ratio) return;
+      const viewport = p.page.getViewport({ scale: w / p.base.width * ratio });
+      // Width/height assignments clear a canvas. Swap only after the new
+      // surface is complete so the page never flashes white during a redraw.
+      const canvas = h('canvas.fp-pdf-canvas');
+      canvas.width = Math.max(1, Math.round(viewport.width));
+      canvas.height = Math.max(1, Math.round(viewport.height));
+      const task = p.page.render({ canvasContext: canvas.getContext('2d'), viewport });
+      p.pendingWidth = w;
+      p.pendingDpr = ratio;
       p.task = task;
       try {
         await task.promise;
-        if (destroyed || my !== p.token) return;
-        p.drawn = true;
+        if (destroyed || p.task !== task) return;
+        if (p.canvas) {
+          p.canvas.replaceWith(canvas);
+          p.canvas.width = p.canvas.height = 0;
+        } else p.el.appendChild(canvas);
+        p.canvas = canvas;
+        p.width = w;
+        p.dpr = ratio;
+        p.el.classList.remove('failed');
         p.el.classList.add('drawn');
-        lru();
+        trimCache();
       } catch (err) {
-        if (!(err && err.name === 'RenderingCancelledException')) p.el.classList.add('failed');
+        if (p.task === task && err?.name !== 'RenderingCancelledException') p.el.classList.add('failed');
+      } finally {
+        if (p.canvas !== canvas) canvas.width = canvas.height = 0;
+        if (p.task === task) p.task = null;
       }
     }
 
@@ -168,8 +212,8 @@
     // the viewport at once, which would start rendering the whole document.
     layout();
 
-    const visible = new Set();
     const io = new IntersectionObserver((entries) => {
+      if (destroyed) return;
       for (const entry of entries) {
         const no = Number(entry.target.dataset.page);
         const p = pages[no - 1];
@@ -179,8 +223,10 @@
           draw(p);
         } else {
           visible.delete(no);
+          if (p.task) release(p);
         }
       }
+      trimCache();
     }, { root: scroll, rootMargin: '320px 0px' });
     for (const p of pages) io.observe(p.el);
 
@@ -204,10 +250,11 @@
       raf = requestAnimationFrame(() => {
         raf = 0;
         const top = scroll.scrollTop + 80;
-        let hit = 1;
-        for (const p of pages) {
-          if (p.el.offsetTop <= top) hit = p.no;
-          else break;
+        let hit = 1, last = pages.length;
+        while (hit < last) {
+          const mid = Math.ceil((hit + last) / 2);
+          if (pages[mid - 1].el.offsetTop <= top) hit = mid;
+          else last = mid - 1;
         }
         if (hit !== current) setCurrent(hit);
       });
@@ -228,19 +275,28 @@
       const nextZoom = clamp(Math.round(v * 100) / 100, 0.4, 3);
       if (nextZoom === zoom) return;
       zoom = nextZoom;
-      for (const p of pages) { p.drawn = false; p.el.classList.remove('drawn'); }
       layout();
-      for (const no of visible) draw(pages[no - 1]);
     };
     zoomOut.addEventListener('click', () => setZoom(zoom - 0.15));
     zoomIn.addEventListener('click', () => setZoom(zoom + 0.15));
     zoomLabel.addEventListener('click', () => setZoom(1));
 
-    const ro = window.ResizeObserver ? new ResizeObserver(() => {
-      const w = widthFor();
-      if (Math.abs(w - fitWidth) > 2) layout();
-    }) : null;
+    function resize() {
+      if (destroyed || !scroll.clientWidth) return;
+      if (widthFor() !== fitWidth || dpr !== pixelRatio()) layout(true);
+    }
+    const ro = window.ResizeObserver ? new ResizeObserver(resize) : null;
     if (ro) ro.observe(scroll);
+    // A monitor change can keep exactly the same CSS width.
+    let resolution;
+    function watchResolution() {
+      resolution?.removeEventListener('change', watchResolution);
+      if (destroyed) return;
+      resolution = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+      resolution.addEventListener('change', watchResolution);
+      resize();
+    }
+    watchResolution();
 
     setCurrent(1);
 
@@ -270,12 +326,12 @@
 
     function destroy() {
       destroyed = true;
+      if (raf) cancelAnimationFrame(raf);
+      if (resizeFrame) cancelAnimationFrame(resizeFrame);
+      resolution?.removeEventListener('change', watchResolution);
       io.disconnect();
       if (ro) ro.disconnect();
-      for (const p of pages) {
-        if (p.task) { try { p.task.cancel(); } catch (_) {} }
-        if (p.canvas) { p.canvas.width = 0; p.canvas.height = 0; }
-      }
+      for (const p of pages) release(p);
       try { task.destroy(); } catch (_) {}
     }
 

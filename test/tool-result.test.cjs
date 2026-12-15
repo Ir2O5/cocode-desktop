@@ -70,6 +70,57 @@ test('plain text results keep their text and gain no image', () => {
   assert.strictEqual(r.text, 'no window here');
 });
 
+test('command previews match the last three lines without splitting a full log', () => {
+  for (const text of ['', '  ', 'a', '\nb', 'a\r\nb\nc\n\n', 'a\nb\nc\nd   \n', 'a\n\nb\n\nc', '行\n  二\n    三']) {
+    assert.strictEqual(T.commandPreview(text), text.trimEnd().split('\n').slice(-3).join('\n'));
+  }
+  assert.equal(T.commandPreview('x'.repeat(100000)).length, T.COMMAND_CHARS);
+});
+
+test('window IPC trims only long command data and never changes the engine snapshot', () => {
+  const text = '日志'.repeat(20000) + 'last line\n';
+  const command = Object.freeze({ id: 'cmd', type: 'commandExecution', aggregatedOutput: text, command: 'build' });
+  const short = { ...command, aggregatedOutput: 'short' };
+  const other = { type: 'agentMessage', text, aggregatedOutput: text };
+  const turn = Object.freeze({ id: 't', items: Object.freeze([other, short, command]) });
+  const page = Object.freeze({ data: Object.freeze([turn]), nextCursor: 'older' });
+  const tail = '…\n' + text.slice(-T.COMMAND_CHARS);
+  const projected = T.windowHistory(page);
+  assert.equal(projected.nextCursor, 'older');
+  assert.strictEqual(projected.data[0].items[0], other);
+  assert.strictEqual(projected.data[0].items[1], short);
+  assert.equal(projected.data[0].items[2].aggregatedOutput, tail);
+  const small = { data: [{ items: [short, other] }] };
+  assert.strictEqual(T.windowHistory(small), small);
+  const notify = (method, params) => T.windowNotification({ method, params }).params;
+  assert.equal(notify('turn/completed', { turn }).turn.items[2].aggregatedOutput, tail);
+  assert.equal(notify('item/completed', { item: command }).item.aggregatedOutput, tail);
+  assert.equal(notify('item/commandExecution/outputDelta', { delta: text }).delta, tail);
+  assert.equal(notify('item/agentMessage/delta', { delta: text }).delta, text);
+  assert.strictEqual(page.data[0].items[2].aggregatedOutput, text);
+});
+
+test('command history and rolling deltas retain the full expanded tail, including after a same-size replacement', () => {
+  let original = 'a'.repeat(100000) + '\n第一行\n第二行\n第三行';
+  const item = { aggregatedOutput: original, _bodySig: 'cached' };
+  T.limitCommandOutput(item);
+  assert.strictEqual(item.aggregatedOutput, '…\n' + original.slice(-20000));
+  assert.equal(item._bodySig, undefined);
+  for (let i = 0; i < 100; i++) {
+    const delta = `line ${i}\n`.repeat(130);
+    original += delta;
+    item.aggregatedOutput += delta;
+    T.limitCommandOutput(item, true);
+    assert.ok(item.aggregatedOutput.length <= 40000);
+    assert.strictEqual(item.aggregatedOutput.slice(-20000), original.slice(-20000));
+  }
+  item.aggregatedOutput = 'b'.repeat(100000);
+  item._bodySig = 'cached';
+  T.limitCommandOutput(item);
+  assert.equal(item._bodySig, undefined);
+  assert.strictEqual(item.aggregatedOutput, '…\n' + 'b'.repeat(20000));
+});
+
 test('the renderer uses the parser and the viewer selector', () => {
   const thread = read('src/renderer/thread.js');
   assert.ok(/window\.ToolResult\.fromResult\(item\.result\)/.test(thread));

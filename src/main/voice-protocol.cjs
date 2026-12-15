@@ -2,19 +2,19 @@
 
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
-const { modelRoot, modelFiles } = require('./voice-model.cjs');
+const { runtimeRoot, runtimeFiles } = require('./voice-model.cjs');
 
 const SCHEME = 'cocode-voice';
 const ROOT = path.join(__dirname, '../renderer');
+const contentType = (name) => name.endsWith('.wasm') ? 'application/wasm'
+  : name.endsWith('.js') ? 'text/javascript'
+  : name.endsWith('.json') ? 'application/json' : 'application/octet-stream';
 const FILES = new Map([
   ['/', ['voice/voice-frame.html', 'text/html; charset=utf-8']],
   ['/voice/voice-frame.js', ['voice/voice-frame.js', 'text/javascript']],
-  ['/voice/voice-worker.mjs', ['voice/voice-worker.mjs', 'text/javascript']],
-  ...['transformers.min.js', 'ort-wasm-simd-threaded.jsep.mjs', 'ort-wasm-simd-threaded.jsep.wasm'].map((name) => [
-    `/vendor/voice-runtime/${name}`, [`vendor/voice-runtime/${name}`, name.endsWith('.wasm') ? 'application/wasm' : 'text/javascript']
-  ]),
-  ...Object.keys(modelFiles).filter((name) => name.endsWith('.json') || name.endsWith('.onnx')).map((name) => [
-    `/${modelRoot}/${name}`, [`${modelRoot}/${name}`, name.endsWith('.json') ? 'application/json' : 'application/octet-stream']
+  ['/voice/voice-worker.js', ['voice/voice-worker.js', 'text/javascript']],
+  ...Object.keys(runtimeFiles).map((name) => [
+    `/voice/runtime/${name}`, [`${runtimeRoot}/${name}`, contentType(name)]
   ]),
 ]);
 const CSP = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; " +

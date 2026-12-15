@@ -37,6 +37,48 @@ function build() {
 const tests = [];
 const test = (name, fn) => tests.push({ name, fn });
 
+test('only active prompts share a child-approval timer; the next turn restarts it', async () => {
+  const { engine, entry } = build();
+  const e = entry('default');
+  e.conn.request = async () => ({});
+  const realSet = global.setInterval, realClear = global.clearInterval;
+  const timers = new Set();
+  let polls = 0;
+  try {
+    global.setInterval = (fn, ms) => {
+      const timer = { fn, ms };
+      timers.add(timer);
+      return timer;
+    };
+    global.clearInterval = (timer) => timers.delete(timer);
+    engine._pollChildApprovals = async () => { polls++; };
+    await engine._initialize(e);
+    assert.equal(timers.size, 0);
+    engine._beginPrompt(e);
+    engine._beginPrompt(e);
+    assert.deepStrictEqual([...timers].map((timer) => timer.ms), [750]);
+    const [first] = timers;
+    first.fn();
+    first.fn();
+    assert.equal(polls, 1, 'an in-flight poll is not duplicated');
+    await new Promise(setImmediate);
+    engine._endPrompt(e);
+    assert.ok(timers.has(first));
+    first.fn();
+    assert.equal(polls, 2);
+    engine._endPrompt(e);
+    assert.equal(timers.size, 0);
+    engine._beginPrompt(e);
+    assert.equal(timers.size, 1);
+    assert.ok(!timers.has(first));
+    engine._endPrompt(e);
+    assert.equal(timers.size, 0);
+  } finally {
+    global.setInterval = realSet;
+    global.clearInterval = realClear;
+  }
+});
+
 test('an idle engine process is stopped, and its sessions are forgotten so the next message re-attaches', async () => {
   const { engine, entry, kills } = build();
   const e = entry('default');
@@ -100,6 +142,27 @@ test('use that starts while the process list is being read cancels the recycle',
   assert.deepStrictEqual(kills, []);
   assert.strictEqual(engine.conns.size, 1);
 });
+
+test('activity during a slow process check keeps its full new idle interval', async () => {
+  const { engine, entry, kills } = build();
+  const e = entry('default');
+  const activeAt = Date.now();
+  engine._hasUserProcesses = async () => { e.touched = activeAt; return true; };
+  await engine._sweepRecycle();
+  assert.equal(e.touched, activeAt);
+  assert.deepStrictEqual(kills, []);
+});
+
+if (process.platform === 'win32') {
+  test('Windows: a pending ACP request or approval poll prevents idle recycling', async () => {
+    const { engine, entry, kills } = build();
+    const e = entry('default');
+    e.conn.pending = new Map([[1, {}]]);
+    entry('readOnly', { permissionPolling: true });
+    await engine._sweepRecycle();
+    assert.deepStrictEqual(kills, []);
+  });
+}
 
 test('only the idle process goes; another mode that is busy stays', async () => {
   const { engine, entry, kills } = build();

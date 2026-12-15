@@ -5,6 +5,7 @@ const os = require('os');
 const path = require('path');
 const { execFile } = require('child_process');
 const { CONFIG_DIR } = require('./paths.cjs');
+const { resetTccService } = require('./permission-health.cjs');
 
 /*
  * Optional screen control through Cua Driver (MIT, https://github.com/trycua/cua),
@@ -28,16 +29,32 @@ const HOST_BUNDLE_ID = 'com.cocode.desktop';
 
 // Tools offered to the model. Left out on purpose: kill_app, clipboard_read
 // (may expose passwords), browser_set_input_files / browser_download (move local
-// files), run_script, recording/replay, config, extension and update tools.
+// files), recording/replay, config, extension and update tools. run_script is
+// safe only with the driver policy in place: QuickJS has no filesystem/network/
+// process/env API, and every nested call goes through the same registry policy.
 const ENABLED_TOOLS = [
   'get_guide', 'check_permissions', 'get_screen_size', 'get_cursor_position',
   'list_apps', 'list_windows', 'launch_app', 'bring_to_front', 'set_window_frame',
   'get_accessibility_tree', 'get_window_state', 'verify_state', 'get_desktop_state', 'invoke_menu',
   'click', 'double_click', 'right_click', 'drag', 'scroll', 'move_cursor',
-  'type_text', 'set_value', 'press_key', 'hotkey', 'run_steps', 'clipboard_write',
+  'type_text', 'set_value', 'select_text', 'paste', 'press_key', 'hotkey', 'run_steps', 'run_script', 'clipboard_write',
   'browser_prepare', 'get_browser_state', 'browser_navigate', 'browser_click', 'browser_type',
-  'browser_pointer', 'browser_select', 'browser_dialog'
+  'browser_pointer', 'browser_select', 'browser_dialog',
+  'zoom', 'agent_display', 'parse_visual_regions'
 ];
+
+// Driver tools used by the relay itself (session cursor) or by CoBot cleanup.
+// They stay out of the model-facing whitelist but must pass the driver policy.
+const INTERNAL_TOOLS = [
+  'set_agent_cursor_enabled', 'set_agent_cursor_theme', 'set_agent_cursor_motion',
+  'set_agent_cursor_badge', 'get_agent_cursor_state', 'end_session'
+];
+const DENIED_TOOLS = [
+  'kill_app', 'clipboard_read', 'browser_download', 'browser_set_input_files',
+  ...(ENABLED_TOOLS.includes('run_script') ? [] : ['run_script'])
+];
+
+const SESSION_LABEL = 'cocode';
 
 const toolsDir = () => path.join(CONFIG_DIR, 'tools', TOOL_ID);
 
@@ -60,7 +77,25 @@ function legacyPath() {
   return candidates.find((p) => fs.existsSync(p)) || null;
 }
 
+/**
+ * CoCode's patched cua-driver (macOS arm64) that hosts the AppKit agent-cursor
+ * overlay inside the embedded direct MCP runtime. Packaged builds ship it at
+ * resources/engines/cua-mod/cua-driver; CUA_DRIVER_MOD_PATH selects a locally
+ * built copy during development and tests.
+ */
+function modPath() {
+  if (process.platform !== 'darwin' || process.arch !== 'arm64') return null;
+  const candidates = [];
+  if (process.env.CUA_DRIVER_MOD_PATH) candidates.push(process.env.CUA_DRIVER_MOD_PATH);
+  if (process.resourcesPath) candidates.push(path.join(process.resourcesPath, 'engines', 'cua-mod', 'cua-driver'));
+  return candidates.find((p) => {
+    try { return fs.statSync(p).isFile(); } catch (_) { return false; }
+  }) || null;
+}
+
 function driverPath() {
+  const mod = modPath();
+  if (mod) return mod;
   const c = component();
   return c ? c.path : legacyPath();
 }
@@ -96,15 +131,17 @@ let accessibilityAtStart = null;
 /** Install state, version and permissions. */
 async function status(nativeTools) {
   const c = component();
-  const legacy = c ? null : legacyPath();
-  const base = { platform: process.platform, linux: linuxSession(), bundled: Boolean(nativeTools?.bundled(TOOL_ID)) };
-  if (!c && !legacy) return { ...base, installed: false, permissions: hostPermissions() };
+  const mod = modPath();
+  const legacy = !c && !mod ? legacyPath() : null;
+  const base = { platform: process.platform, linux: linuxSession(), bundled: Boolean(nativeTools?.bundled(TOOL_ID)), modded: Boolean(mod) };
+  if (!c && !mod && !legacy) return { ...base, installed: false, permissions: hostPermissions() };
   let version = c ? c.version : '';
-  if (!version) version = ((await run(legacy, ['--version'], 10000)).out.match(/\d+\.\d+\.\d+/) || [''])[0];
+  const driver = mod || legacy;
+  if (!version && driver) version = ((await run(driver, ['--version'], 10000)).out.match(/\d+\.\d+\.\d+/) || [''])[0];
   const permissions = hostPermissions();
   if (permissions && accessibilityAtStart === null) accessibilityAtStart = permissions.accessibility;
   const needsRelaunch = Boolean(permissions && permissions.accessibility && accessibilityAtStart === false);
-  return { ...base, installed: true, embedded: Boolean(c), legacy: !c, path: c ? c.path : legacy, version, permissions, needsRelaunch };
+  return { ...base, installed: true, embedded: Boolean(c || mod), legacy: !c && !mod, path: mod || (c ? c.path : legacy), version, permissions, needsRelaunch };
 }
 
 /**
@@ -139,8 +176,17 @@ async function requestPermissions() {
   // Both at the first request. Screen Recording used to wait for a second
   // click after Accessibility, and without it neither the driver's screenshots
   // nor the live preview (screen-pip.js) can see anything.
-  if (!before.accessibility) systemPreferences.isTrustedAccessibilityClient(true);
+  //
+  // Reset the TCC record first when the grant is missing: after an ad-hoc
+  // update the old build's entry can stay enabled in System Settings while its
+  // code requirement no longer matches this binary, so toggling the switch
+  // grants nothing. Removing it lets the request below register the new build.
+  if (!before.accessibility) {
+    await resetTccService('accessibility');
+    systemPreferences.isTrustedAccessibilityClient(true);
+  }
   if (!before.screenRecording) {
+    await resetTccService('screen');
     // The first capture attempt registers CoCode in the Screen Recording list and shows the system prompt.
     await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 1, height: 1 } }).catch(() => {});
   }
@@ -149,8 +195,57 @@ async function requestPermissions() {
   return hostPermissions();
 }
 
+/** The driver's own deny-by-default policy, matching the relay whitelist. */
+function policyYaml() {
+  const lines = [
+    '# Managed by CoCode. Deny by default; only reviewed tools are allowed.',
+    'allow:',
+    '  tools:',
+    ...[...ENABLED_TOOLS, ...INTERNAL_TOOLS].map((tool) => `    - ${tool}`),
+    'deny:',
+    '  tools:',
+    ...DENIED_TOOLS.map((tool) => `    - ${tool}`),
+    ''
+  ];
+  return lines.join('\n');
+}
+
+let policyCache = { path: '', content: '' };
+/** Write the policy atomically once; empty string when it cannot be written. */
+function ensurePolicyFile() {
+  const file = path.join(toolsDir(), 'cocode-policy.yaml');
+  const content = policyYaml();
+  try {
+    if (policyCache.path === file && policyCache.content === content) {
+      try { if (fs.readFileSync(file, 'utf-8') === content) return file; } catch (_) {}
+    }
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    let existing = '';
+    try { existing = fs.readFileSync(file, 'utf-8'); } catch (_) {}
+    if (existing !== content) {
+      const tmp = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, content, { mode: 0o600 });
+      fs.renameSync(tmp, file);
+    }
+    policyCache = { path: file, content };
+    return file;
+  } catch (err) {
+    console.error('[screen-control] policy file:', err.message);
+    return '';
+  }
+}
+
+/** Driver launch argv including the cursor-off switch for the patched macOS driver. */
+function mcpArgs(bin, embedded, cursor) {
+  const args = launchArgs(bin, embedded, process.env);
+  if (process.platform === 'darwin' && cursor === false && !args.includes('--no-overlay')) args.push('--no-overlay');
+  return args;
+}
+
 /** How codex starts the driver on this platform. */
-function launchArgs(bin, embedded) {
+function launchArgs(bin, embedded, env = process.env) {
+  const socket = env && typeof env.COCODE_CUA_DAEMON_SOCKET === 'string' ? env.COCODE_CUA_DAEMON_SOCKET.trim() : '';
+  if (socket) return [bin, 'mcp', '--embedded', '--socket', socket];
   if (process.platform === 'darwin' && embedded) return [bin, 'mcp', '--embedded', '--direct', '--host-bundle-id', HOST_BUNDLE_ID];
   return [bin, 'mcp'];
 }
@@ -160,10 +255,25 @@ function mcpServer(settings) {
   const sc = settings.screenControl || {};
   if (!sc.enabled) return null;
   const c = component();
-  const bin = c ? c.path : legacyPath();
+  const mod = modPath();
+  const bin = mod || (c ? c.path : legacyPath());
   if (!bin) return null;
-  const env = { ELECTRON_RUN_AS_NODE: '1', COCODE_PIP_DIR: require('./screen-indicator.cjs').PIP_DIR };
-  if (c && process.platform === 'darwin') {
+  const embedded = Boolean(c || mod);
+  const cursor = sc.cursor !== false;
+  const env = {
+    ELECTRON_RUN_AS_NODE: '1',
+    COCODE_PIP_DIR: require('./screen-indicator.cjs').PIP_DIR,
+    // Enforced again in mcp-image-relay.cjs for every engine (ACP/SDK included).
+    COCODE_MCP_ALLOWED_TOOLS: JSON.stringify(ENABLED_TOOLS),
+    COCODE_SCREEN_CURSOR: cursor ? '1' : '0',
+    COCODE_SCREEN_CURSOR_THEME: 'cua.default',
+    COCODE_SCREEN_SESSION: SESSION_LABEL
+  };
+  const policy = ensurePolicyFile();
+  if (policy) env.CUA_DRIVER_POLICY_FILE = policy;
+  // Only offer run_script when the driver-level policy enforcing it is in place.
+  if (!policy || !ENABLED_TOOLS.includes('run_script')) env.CUA_DRIVER_DISABLE_RUN_SCRIPT = '1';
+  if (embedded && process.platform === 'darwin') {
     env.CUA_DRIVER_EMBEDDED = '1';
     env.CUA_DRIVER_HOST_BUNDLE_ID = HOST_BUNDLE_ID;
   }
@@ -176,7 +286,7 @@ function mcpServer(settings) {
     transport: 'stdio',
     // Through mcp-image-relay.cjs so screenshots reach the model (see that file).
     command: process.execPath,
-    args: [path.join(__dirname, 'mcp-image-relay.cjs'), ...launchArgs(bin, Boolean(c))],
+    args: [path.join(__dirname, 'mcp-image-relay.cjs'), ...mcpArgs(bin, embedded, cursor)],
     // COCODE_PIP_DIR: where the relay leaves the latest screenshot for the
     // picture-in-picture preview (only while the app has switched that on).
     env,
@@ -195,16 +305,24 @@ function mcpServer(settings) {
 function driverLaunch(settings) {
   if (!(settings.screenControl || {}).enabled) return null;
   const c = component();
-  const bin = c ? c.path : legacyPath();
+  const mod = modPath();
+  const bin = mod || (c ? c.path : legacyPath());
   if (!bin) return null;
-  const [command, ...args] = launchArgs(bin, Boolean(c));
+  const embedded = Boolean(c || mod);
+  const [command, ...args] = mcpArgs(bin, embedded, settings.screenControl.cursor !== false);
   const env = Object.fromEntries(['PATH', 'HOME', 'TMPDIR', 'USER', 'LANG', 'LC_ALL']
     .filter((key) => process.env[key]).map((key) => [key, process.env[key]]));
-  if (c && process.platform === 'darwin') {
+  env.COCODE_SCREEN_CURSOR = settings.screenControl.cursor === false ? '0' : '1';
+  env.COCODE_SCREEN_SESSION = SESSION_LABEL;
+  const policy = ensurePolicyFile();
+  if (policy) env.CUA_DRIVER_POLICY_FILE = policy;
+  // Only offer run_script when the driver-level policy enforcing it is in place.
+  if (!policy || !ENABLED_TOOLS.includes('run_script')) env.CUA_DRIVER_DISABLE_RUN_SCRIPT = '1';
+  if (embedded && process.platform === 'darwin') {
     env.CUA_DRIVER_EMBEDDED = '1';
     env.CUA_DRIVER_HOST_BUNDLE_ID = HOST_BUNDLE_ID;
   }
   return { command, args, env };
 }
 
-module.exports = { status, install, requestPermissions, mcpServer, driverLaunch, driverPath, launchArgs, SERVER_NAME, TOOL_ID, HOST_BUNDLE_ID };
+module.exports = { status, install, requestPermissions, mcpServer, driverLaunch, driverPath, modPath, launchArgs, ENABLED_TOOLS, SERVER_NAME, TOOL_ID, HOST_BUNDLE_ID };

@@ -1,16 +1,20 @@
 'use strict';
 
-const modelRoot = 'vendor/voice-runtime/models/Xenova/whisper-tiny';
-const modelRevision = '5332fcc35e32a33b86612b9a57a89be7906102b1';
-const modelFiles = {
-  'README.md': 'cdd395427d195f122aee69c00e34183f2fadd8bc217aef35ca7c43395b96d29d',
-  'config.json': '2b2e4e519084e0ea028b19b153f95202735a971870d6844aa26e559edd292e94',
-  'generation_config.json': '68ac791fcb4999461a313472125042934656240ba1cba7d1c2627fcbb19ac24c',
-  'preprocessor_config.json': 'a6a76d28c93edb273669eb9e0b0636a2bddbb1272c3261e47b7ca6dfdbac1b8d',
-  'tokenizer.json': '27fc476bfe7f17299480be2273fc0608e4d5a99aba2ab5dec5374b4482d1a566',
-  'tokenizer_config.json': '2a4c4281cf9f51ac6ccc406fdc711a087afe6530f671fa7b80953edc498275ce',
-  'onnx/decoder_model_merged_quantized.onnx': '6c0c125986b007d2e3734bec84c18bda0152071b90b87fadac6d7764499927a0',
-  'onnx/encoder_model_quantized.onnx': 'fd9d995b9dcb0520f0dbf6cf68651af639fc385f594d9d876e69ca2802dc438e'
+// Offline SenseVoice-Small (zh/en/ja/ko/yue) int8 model with the sherpa-onnx
+// WebAssembly runtime. prepare-voice.cjs downloads the official v2.0.4 archive,
+// verifies these SHA-256 values and copies only the four files below.
+const runtimeRoot = 'vendor/voice-runtime';
+const release = '2.0.4';
+const archive = {
+  name: 'sherpa-onnx-wasm-2.0.4-vad-asr-sense-voice-int8-silero-vad',
+  url: 'https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-wasm-2.0.4-vad-asr-sense-voice-int8-silero-vad.tar.bz2',
+  sha256: '839728551f3f3abbe05fba8e8e47e17756648298c9ac5fb59cf0f1e740ebd37b'
+};
+const runtimeFiles = {
+  'sherpa-onnx-asr.js': 'b95d619a9f857e412c964c1c3184d341f926a6d2afa1879f0bd627dcbd6f62bc',
+  'sherpa-onnx-wasm-main-vad-asr.js': '05f9786551eadcb5437f483c2e1b23f1de0a34a2522b04024eb10d639608643a',
+  'sherpa-onnx-wasm-main-vad-asr.wasm': 'bcdb4f39353785f1848cd8cf4a5cd6ada6cb017ed6a142b442f34d16fe0b32ad',
+  'sherpa-onnx-wasm-main-vad-asr.data': '4c063aa4af215b02b6c127f3b7be8ae8405ff1285a18117e746f4abe53e5b3be'
 };
 
-module.exports = { modelRoot, modelRevision, modelFiles };
+module.exports = { runtimeRoot, release, archive, runtimeFiles };

@@ -24,6 +24,7 @@ const THEMES = ['system', 'light', 'dark'];
 const DEFAULT_SETTINGS = Object.freeze({
   version: SETTINGS_VERSION,
   theme: 'system',
+  motionPreference: 'system',
   // One-time sidebar hint pointing at Skills. Set when the user opens that page,
   // never reset — the hint exists to be dismissed exactly once.
   skillsTipSeen: false,
@@ -37,6 +38,8 @@ const DEFAULT_SETTINGS = Object.freeze({
   developerInstructions: '',
   // Power saving: disables decorative animations and slows UI timers.
   powerSaving: false,
+  limitRefreshRate: false,
+  powerSavingRefreshLimit: true,
   // Context management. contextWindow (tokens) overrides the model window for
   // API-key / account providers; autoCompactPercent (10-95) of the window triggers
   // codex's own auto-compaction.
@@ -179,8 +182,9 @@ const DEFAULT_SETTINGS = Object.freeze({
   mcpServers: [],
   // Optional screen control (Cua Driver over MCP). approval: full (default, no
   // per-step confirmation) | auto | step;
-  // indicator: glow | pip | both | off (what shows the agent is working).
-  screenControl: { enabled: false, approval: 'full', indicator: 'glow', glowStyle: 'rainbow' },
+  // indicator: glow | pip | both | off (what shows the agent is working);
+  // cursor: show the native coloured agent cursor owned by this session.
+  screenControl: { enabled: false, approval: 'full', indicator: 'glow', glowStyle: 'rainbow', cursor: true },
   // The agent's in-app browser (main/browser-agent.cjs). On by default: a web
   // task should open in the right panel, not in the system browser. `ask` keeps
   // the first visit to each site behind a confirmation card.
@@ -232,7 +236,11 @@ function normalize(raw) {
   if (!AUTH_MODES.includes(s.authMode)) s.authMode = null;
   if (!PERMISSION_MODES.includes(s.permissionMode)) s.permissionMode = 'default';
   if (!THEMES.includes(s.theme)) s.theme = 'system';
+  if (!['system', 'full', 'reduced'].includes(s.motionPreference)) s.motionPreference = 'system';
   s.powerSaving = Boolean(s.powerSaving);
+  s.limitRefreshRate = raw.limitRefreshRate === true;
+  // A manual override lasts for this power-saving session, not the next one.
+  s.powerSavingRefreshLimit = !s.powerSaving || raw.powerSavingRefreshLimit !== false;
   // The default flipped to "on" in this build. Older configs carry `false`
   // only because that used to be the default, so migrate once; after the
   // marker is saved, an explicit "off" from the user is respected.
@@ -361,7 +369,9 @@ function normalize(raw) {
     // How CoCode shows that the agent is driving the screen (screen-indicator.cjs).
     indicator: ['glow', 'pip', 'both', 'off'].includes(sc.indicator) ? sc.indicator : 'glow',
     // Look of the glow: rainbow (flowing colours) or orange (a calm single hue).
-    glowStyle: ['rainbow', 'orange'].includes(sc.glowStyle) ? sc.glowStyle : 'rainbow'
+    glowStyle: ['rainbow', 'orange'].includes(sc.glowStyle) ? sc.glowStyle : 'rainbow',
+    // Native coloured cursor in the driver; on unless the user turns it off.
+    cursor: sc.cursor !== false
   };
   const ba = raw.browserAgent && typeof raw.browserAgent === 'object' ? raw.browserAgent : {};
   s.browserAgent = {

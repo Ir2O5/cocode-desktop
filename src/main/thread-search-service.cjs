@@ -48,17 +48,20 @@ function createThreadSearch({
     query = String(query || '').slice(0, 200).trim();
     if (query.toLowerCase().length < 2) return [];
     clearTimeout(idleTimer);
+    for (const request of pending.values()) {
+      if (request.query === query) return request.promise;
+    }
     const current = child || start();
     const id = ++nextId;
-    return new Promise((resolve, reject) => {
-      pending.set(id, { resolve, reject });
-      try {
-        current.postMessage({ id, query });
-      } catch (err) {
-        release(err);
-        current.kill();
-      }
-    });
+    const request = Promise.withResolvers();
+    pending.set(id, { ...request, query });
+    try {
+      current.postMessage({ id, query });
+    } catch (err) {
+      release(err);
+      current.kill();
+    }
+    return request.promise;
   }
 
   return { search, stop };

@@ -202,7 +202,7 @@
     return l.split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, '|'));
   }
 
-  function renderBlocks(lines) {
+  function renderBlocks(lines, checkpoint) {
     const out = [];
     let i = 0;
     while (i < lines.length) {
@@ -211,6 +211,14 @@
       if (!line.trim()) {
         i++;
         continue;
+      }
+
+      // A table separator or indented list continuation can change the
+      // preceding block. Only seal it once both lookahead lines are complete.
+      // Always leave the last visible block in the tail for the typing effect.
+      if (checkpoint && out.length && i + 2 < lines.length) {
+        checkpoint.line = i;
+        checkpoint.blocks = out.length;
       }
 
       const fence = line.match(FENCE);
@@ -427,8 +435,23 @@
     }).join('');
   }
 
-  function render(markdown) {
-    return toHtml(renderBlocks(String(markdown || '').replace(/\r\n?/g, '\n').split('\n')));
+  function render(markdown, progress) {
+    const source = String(markdown || '').replace(/\r\n?/g, '\n');
+    if (!progress) return toHtml(renderBlocks(source.split('\n')));
+    const base = progress.reuse;
+    const offset = base?.offset || 0;
+    const lines = source.slice(offset).split('\n');
+    const checkpoint = {};
+    const blocks = renderBlocks(lines, checkpoint);
+    progress.prefix = base;
+    if (checkpoint.line) {
+      progress.prefix = {
+        offset: offset + lines.slice(0, checkpoint.line).join('\n').length + 1,
+        count: (base?.count || 0) + checkpoint.blocks,
+        html: (base?.html || '') + toHtml(blocks.slice(0, checkpoint.blocks))
+      };
+    }
+    return (progress.prefix?.html || '') + toHtml(checkpoint.blocks ? blocks.slice(checkpoint.blocks) : blocks);
   }
 
   // Charge both source and HTML in UTF-16 units (at most 8 MiB of string
@@ -444,16 +467,22 @@
       units = 0;
       frame = oversized = null;
     }
-    function get(src, streaming = false, itemId) {
+    function get(src, streaming = false, itemId, progress) {
       const last = frame;
       if (!streaming && last?.itemId === itemId) frame = null;
-      if (streaming && last?.src === src) return last.html;
+      if (streaming && last?.src === src) {
+        if (progress) progress.prefix = progress.reuse = last.prefix;
+        return last.html;
+      }
       if (oversized?.src === src) return oversized.html;
       const hit = history.get(src);
       if (hit !== undefined) return hit;
-      const html = last?.src === src ? last.html : parse(src);
+      if (progress && last?.prefix && last.itemId === itemId && src.startsWith(last.src)) {
+        progress.reuse = last.prefix;
+      }
+      const html = last?.src === src ? last.html : parse(src, progress);
       const size = src.length + html.length;
-      if (streaming) frame = { src, html, itemId };
+      if (streaming) frame = { src, html, itemId, prefix: progress?.prefix };
       else {
         // Keep one oversized finished reply so unchanged inline images do not
         // reparse each frame. Like the live frame, it is scoped to this thread.

@@ -72,6 +72,5 @@ assert.strictEqual(cfg.model_auto_compact_token_limit, Math.round(950000 * 0.95 
 assert.ok(!('DEEPSEEK_COMPACT_CAP' in cw), 'no hidden DeepSeek cap');
 const ring = require('fs').readFileSync(require('path').join(__dirname, '../src/renderer/features/context-ring.js'), 'utf-8');
 assert.ok(!/Math\.min\(base, 60\)|300000\)/.test(ring), 'the renderer has no hidden cap either');
-assert.ok(/function longContextHint/.test(ring) && /CoCode 不会自动压缩/.test(ring), 'DeepSeek long-context risk is shown, not acted on');
 console.log('  ok  compaction follows the setting');
 console.log('\n3 passed, 0 failed');

@@ -116,6 +116,80 @@ test('cached searches preserve case in snippets, non-overlapping counts and rank
   assert.deepStrictEqual(S.search('aa').map((h) => h.threadId), ['second']);
 });
 
+test('a narrower search skips unrelated messages and a replacement invalidates both misses and hits', () => {
+  const file = path.join(turns, 'narrow.json');
+  const content = (text) => JSON.stringify([{ items: [
+    { type: 'agentMessage', text: 'nothing here' },
+    { type: 'agentMessage', text: `${text} ${text} backup` }
+  ] }]);
+  fs.writeFileSync(file, content('NEEDLE'));
+  const mtime = new Date('2025-01-01T00:00:00Z');
+  fs.utimesSync(file, mtime, mtime);
+  assert.equal(S.search('need')[0].count, 2);
+  const entry = S._cache.get(file);
+  assert.equal(entry.candidates.messages.length, 1);
+  const first = S.search('needle');
+  assert.equal(first[0].count, 2);
+  first[0].count = 0;
+  assert.equal(S.search('NEEDLE')[0].count, 2, 'caller changes must not alter the cached summary');
+  assert.deepEqual(S.search('unique'), []);
+  fs.writeFileSync(file + '.tmp', content('UNIQUE'));
+  fs.utimesSync(file + '.tmp', mtime, mtime);
+  fs.renameSync(file + '.tmp', file);
+  assert.deepEqual(S.search('needle'), []);
+  assert.equal(S.search('unique')[0].count, 2);
+  for (let i = 0; i < 30; i++) S.search(`absent${i}`);
+  assert.ok(S._cache.get(file).matches.size <= 8);
+  fs.unlinkSync(file);
+  assert.deepEqual(S.search('unique'), []);
+});
+
+test('a partially written rollout is reindexed on completion, including changes from legacy to typed messages', () => {
+  const file = path.join(day, 'growing.jsonl');
+  fs.writeFileSync(file, line({ type: 'session_meta', payload: { id: 'growing' } }) +
+    line({ payload: { type: 'user_message', message: 'legacy result' } }));
+  const typed = line({ payload: { type: 'item_completed', item: {
+    type: 'AgentMessage', content: [{ text: 'typed result' }]
+  } } });
+  fs.appendFileSync(file, typed.slice(0, -5));
+  assert.deepEqual(S.search('typed result'), []);
+  assert.equal(S.search('legacy result')[0].threadId, 'growing');
+  fs.appendFileSync(file, typed.slice(-5));
+  assert.equal(S.search('typed result')[0].threadId, 'growing');
+  assert.deepEqual(S.search('legacy result'), []);
+  fs.unlinkSync(file);
+});
+
+test('a file over the text budget remains searchable and only keeps a bounded prefix subset', () => {
+  const file = path.join(turns, 'oversize.json');
+  const source = read('src/main/thread-search.cjs');
+  const limited = { exports: {} };
+  // Exercise eviction with a small fixture rather than allocating tens of MiB
+  // in every test run. Use the same module and its normal file readers.
+  const localRequire = require('module').createRequire(require.resolve('../src/main/thread-search.cjs'));
+  new Function('require', 'module', source.replace(/const TEXT_BUDGET = [^;]+;/, 'const TEXT_BUDGET = 1024;')
+    .replace(/const CANDIDATE_RESERVE = [^;]+;/, 'const CANDIDATE_RESERVE = 256;'))(localRequire, limited);
+  const index = limited.exports;
+  const home = path.join(HOME, 'small-budget');
+  const large = path.join(home, 'engines', 'gemini', 'turns', path.basename(file));
+  fs.mkdirSync(path.dirname(large), { recursive: true });
+  fs.writeFileSync(large, JSON.stringify([{ items: [
+    { type: 'agentMessage', text: 'ALL TEXT '.repeat(4096) },
+    { type: 'userMessage', content: [{ text: 'Tiny Match' }] }
+  ] }]));
+  const search = (q) => index.search(q, { home });
+  assert.equal(search('tiny')[0].count, 1);
+  const cached = index._cache.get(large);
+  assert.equal(cached.messages, null);
+  assert.equal(cached.candidates.messages.length, 1);
+  assert.equal(search('tiny ma')[0].count, 1);
+  assert.equal(index._cache.get(large), cached);
+  assert.equal(search('ALL')[0].count, 4096);
+  assert.equal(index._cache.get(large).chars, 0);
+  assert.equal(search('all')[0].count, 4096);
+  assert.equal(search('match')[0].role, 'user');
+});
+
 process.stdout.write('\nthread search: sidebar\n');
 
 const APP = require('./renderer-source.cjs').appSource();

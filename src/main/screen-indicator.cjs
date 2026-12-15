@@ -351,6 +351,7 @@ class ScreenIndicator {
     this.mode = { glow: false, pip: false };
     this.target = null; // { windowId, pid, app } the agent last acted on
     this.sourceId = null; // the capture source the preview plays
+    this.previewHidden = false;
     this.esc = (createEscWatcher || ((onEsc) => new EscWatcher({ onEsc })))(() => this._onEsc());
     this.createFullscreenWatcher = createFullscreenWatcher || ((opts) => new FullscreenWatcher(opts));
     this.fullscreenWatcher = null;
@@ -409,6 +410,7 @@ class ScreenIndicator {
   }
 
   async _resolveSource() {
+    if (this.previewHidden) return;
     const dc = this.e.desktopCapturer;
     if (!dc || typeof dc.getSources !== 'function') return;
     if (!this._captureAllowed()) return;
@@ -439,6 +441,16 @@ class ScreenIndicator {
     if (this.sourceId === null || this.sourceId === undefined) return;
     this.sourceId = null;
     this.send('screen:source', { id: null, name: '' });
+  }
+
+  // Only the optional desktop preview sleeps. Keep tracking the active
+  // target and leave the agent, the display-edge indicator and Esc alone.
+  setPreviewHidden(hidden) {
+    if (this.previewHidden === hidden) return;
+    this.previewHidden = hidden;
+    if (!this.tracker.active || !this.mode.pip) return;
+    if (hidden) this._stopFrames({ keepTarget: true });
+    else this._startFrames();
   }
 
   reset() {
@@ -898,6 +910,7 @@ class ScreenIndicator {
   // a preview is actually on screen. Everything is deleted when the work ends.
 
   _startFrames() {
+    if (this.previewHidden) return;
     this._resolveSource();
     try {
       fs.mkdirSync(PIP_DIR, { recursive: true, mode: 0o700 });
@@ -915,9 +928,9 @@ class ScreenIndicator {
     }
   }
 
-  _stopFrames() {
+  _stopFrames({ keepTarget = false } = {}) {
     this._dropSource();
-    this.target = null;
+    if (!keepTarget) this.target = null;
     if (this.watcher) {
       try { this.watcher.close(); } catch (_) {}
       this.watcher = null;
@@ -927,6 +940,7 @@ class ScreenIndicator {
   }
 
   _readFrame() {
+    if (this.previewHidden || !this.watcher) return;
     clearTimeout(this._frameTimer);
     this._frameTimer = setTimeout(() => {
       try {

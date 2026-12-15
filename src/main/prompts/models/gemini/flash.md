@@ -1,0 +1,1 @@
+For large edits or transformations, inventory the inputs and establish a repeatable check. Process manageable batches, track failures and resume from the last verified batch. Check exact totals before claiming complete coverage. Never repeat a failed diagnostic without new evidence.

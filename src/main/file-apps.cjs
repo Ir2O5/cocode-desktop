@@ -7,6 +7,8 @@ const { execFile, spawn } = require('node:child_process');
 const { promisify } = require('node:util');
 const { createHash } = require('node:crypto');
 const { t } = require('./i18n.cjs');
+const filePaths = require('../shared/file-paths.js');
+const looseFiles = require('./loose-files.cjs');
 const exec = promisify(execFile);
 const run = (file, args, env) => exec(file, args, { timeout: 5000, maxBuffer: 128 * 1024, windowsHide: true, env }).then(({ stdout }) => stdout);
 
@@ -79,18 +81,38 @@ async function linuxApps(file) {
   }))).filter(Boolean);
 }
 
+const within = (p, root) => {
+  if (!root) return false;
+  const rel = path.relative(root, p);
+  return rel && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+};
+
 function createFileApps({ app, shell, dialog, roots }) {
   const choices = new Map();
   async function target(file) {
-    if (typeof file !== 'string' || !path.isAbsolute(file)) throw new Error(t('无效的预览文件'));
-    const real = await fs.realpath(file);
-    const st = await fs.stat(real);
-    const allowed = await Promise.all(roots().map((r) => fs.realpath(r).catch(() => '')));
-    if (!st.isFile() || !allowed.some((root) => {
-      if (!root) return false;
-      const rel = path.relative(root, real);
-      return rel && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
-    })) throw new Error(t('无效的预览文件'));
+    const home = app.getPath('home');
+    // Accept the same forms as the previewer: `~/…`, absolute paths, and —
+    // when the written path is gone — the one file under our roots with that
+    // name (outputs:preview falls back the same way). Before this, a link the
+    // panel could preview still failed here with 无效的预览文件, so the system
+    // app menu could not open the very file on screen.
+    const written = filePaths.expandHome(
+      filePaths.toPlatformPath(typeof file === 'string' ? file : '', '', home),
+      home,
+    );
+    if (!written || !path.isAbsolute(written)) throw new Error(t('无效的预览文件'));
+    const allowed = roots().filter(Boolean);
+    let real = await fs.realpath(written).catch(() => '');
+    // Only recover a path that claims to be inside our roots: an out-of-range
+    // link must not silently open a same-named file from the home folder.
+    if (!real && allowed.some((root) => within(written, root))) {
+      real = await fs.realpath(looseFiles.findOne(written, allowed)).catch(() => '');
+    }
+    const st = real ? await fs.stat(real).catch(() => null) : null;
+    const rootsReal = await Promise.all(allowed.map((r) => fs.realpath(r).catch(() => '')));
+    if (!st || !st.isFile() || !rootsReal.some((root) => within(real, root))) {
+      throw new Error(t('无效的预览文件'));
+    }
     return { file: real, risky: SCRIPT.test(real) || (process.platform !== 'win32' && Boolean(st.mode & 0o111)) };
   }
 

@@ -35,12 +35,12 @@ CoCode 基于 Codex 开源项目构建，随应用分发其 `codex` 可执行程
 
 ## 本地语音输入
 
-语音输入通过 Transformers.js 与 ONNX Runtime Web 在本机运行。识别模型 `Xenova/whisper-tiny` 随安装包分发（构建时由 `scripts/release/prepare-voice.cjs` 下载并校验 SHA-256），转录过程完全离线。
+语音输入通过 sherpa-onnx 的 WebAssembly 运行时与 SenseVoice-Small 模型在本机运行。识别模型随安装包分发（构建时由 `scripts/release/prepare-voice.cjs` 下载官方 v2.0.4 WASM 归档并校验 SHA-256），转录过程完全离线，录音不会上传。
 
-- Transformers.js 3.8.1：Apache-2.0（生成的 `src/renderer/vendor/voice-runtime/LICENSE`）；bundle 还含 [Hugging Face Jinja 0.5.3，MIT](frontend/huggingface-jinja-LICENSE.txt)。
-- ONNX Runtime：MIT（全文见 `onnxruntime-LICENSE.txt`）
-- OpenCC 繁简字表：Apache-2.0，用于将本地转写中的繁体字形归一为简体（`src/shared/voice-simplify.js`，字表取自 OpenCC `TSCharacters.txt`；全文见 `opencc-LICENSE.txt`）
-- `Xenova/whisper-tiny` 的[转换模型卡](https://huggingface.co/Xenova/whisper-tiny)标注 Apache-2.0；原始 OpenAI Whisper 代码与权重另有 [MIT 声明](frontend/whisper-upstream-LICENSE.txt)。源码树不含模型权重；不可将上述材料统称为一项许可。
+- sherpa-onnx 2.0.4：Apache-2.0（全文见 `frontend/sherpa-onnx-LICENSE.txt`），其 WASM 运行时内含 ONNX Runtime（MIT，全文见 `onnxruntime-LICENSE.txt`）。
+- SenseVoice-Small int8 模型权重：FunASR 模型开源协议 v1.1（全文见 `frontend/sensevoice-MODEL_LICENSE.txt`），模型由 FunAudioLLM（阿里 FunASR）发布，模型名 SenseVoiceSmall。模型卡：https://huggingface.co/FunAudioLLM/SenseVoiceSmall 。CoCode 分发的是 k2-fsa/sherpa-onnx 发布的 `sherpa-onnx-wasm-2.0.4-vad-asr-sense-voice-int8-silero-vad` 官方 WASM 构建。
+- Silero VAD v4：MIT（全文见 `frontend/silero-vad-LICENSE.txt`），随上述官方 WASM 归档打包；CoCode 当前只使用其中的语音识别能力，不启用 VAD。
+- OpenCC 繁简字表：Apache-2.0，用于将本地转写中的繁体字形归一为简体（`src/shared/voice-simplify.js`，字表取自 OpenCC `TSCharacters.txt`；全文见 `opencc-LICENSE.txt`）。
 
 ## 企业微信 CLI（企业微信连接器）
 
@@ -84,6 +84,7 @@ CoCode 账号服务的 AI 调用经由部署在 CoCode 服务器上的 new-api �
 | qrcode-generator 1.4.4 | 本地二维码生成 | [MIT](frontend/qrcode-generator-LICENSE.txt) |
 | PDF.js 4.10.38、core-js、OpenJPEG | 前端内置 PDF 阅读器与图像解码器 | PDF.js 为 Apache-2.0；core-js 为 MIT；OpenJPEG 及 Mozilla 包装器各自为 BSD-2-Clause，[分项原文与出处](frontend/SOURCES.md) |
 | Adobe CMap、Foxit/PDFium、Liberation Sans | 阅读器字符映射与替代字体 | 分别保留 `src/renderer/vendor/pdfjs/cmaps/LICENSE`、`standard_fonts/LICENSE_FOXIT`、`standard_fonts/LICENSE_LIBERATION`（Liberation 为 OFL-1.1） |
+| Noto Sans SC（SIL OFL 1.1） | Windows / Linux 内置界面字体；macOS 保留系统原生苹方 | SIL OFL 1.1，[全文](frontend/noto-sans-sc-OFL.txt) |
 
 锁定版本、传递依赖、来源、完整条款与仍缺证明的项目见 [Node / Office 许可台账](node-office/NODE-OFFICE-INVENTORY.md)。不要用包名及许可证标识替代版权行和上游原文。[引擎来源与校验值](engines/SOURCES.tsv)和[前端来源与校验值](frontend/SOURCES.md)分别记录非 npm 材料。
 

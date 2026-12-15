@@ -119,7 +119,7 @@ test('features pins v1 off regardless of the switch', () => {
   for (const multiAgent of [true, false]) {
     const toml = renderCodexConfig({ authMode: 'apiKey', api: { baseUrl: 'http://x' }, model: 'global:deepseek-v4.1-flash', multiAgent, retry: {} }, {});
     assert.ok(/multi_agent = false/.test(toml), 'v1 flag must stay off');
-    assert.ok(/goals = false/.test(toml));
+    assert.ok(/goals = true/.test(toml), 'goals stay on for the CoCode goal bar');
   }
 });
 

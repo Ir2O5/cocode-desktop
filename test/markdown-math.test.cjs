@@ -13,6 +13,32 @@ const render = context.window.Markdown.render;
 const tests = [];
 const test = (name, fn) => tests.push({ name, fn });
 
+test('stream checkpoints match a full parse across block boundaries, edits and thread changes', () => {
+  const cache = context.window.Markdown.transcript;
+  const reply = [
+    '# 标题', '', 'A **paragraph**', '', '- a', '', '  - nested', '- b', '',
+    'A | B', '---|---', '1 | 2', '', '> quote', '> more', '',
+    '$$x^2$$ suffix', '', '```js', 'a < b', '```', '', 'tail'
+  ].join('\r\n');
+  let reused = false;
+  for (let i = 1; i <= reply.length; i++) {
+    const frame = {};
+    const text = reply.slice(0, i);
+    assert.strictEqual(cache.get(text, true, 'item', frame), render(text), `prefix ${i}`);
+    if (frame.reuse) reused = true;
+  }
+  assert.ok(reused, 'completed blocks are reused');
+  for (const [text, id] of [[reply.replace('标题', '改动'), 'item'], [reply, 'other']]) {
+    const frame = {};
+    assert.strictEqual(cache.get(text, true, id, frame), render(text));
+    assert.ok(!frame.reuse);
+  }
+  cache.select('next');
+  const fresh = {};
+  assert.strictEqual(cache.get(reply + '!', true, 'other', fresh), render(reply + '!'));
+  assert.ok(!fresh.reuse);
+});
+
 test('the reported price equation renders as offline MathML', () => {
   const out = render('4. 买 3 个日抛号要花：$13 \\times 3 \\approx \\mathbf{¥39 ~ ¥42 \\text{ 元}}$；');
   assert.ok(out.includes('<math'));

@@ -4,6 +4,7 @@ const { t } = require('./i18n.cjs');
 const { EventEmitter } = require('events');
 const { loadSettings, updateSettings, setApiKey, getApiKey } = require('./settings.cjs');
 const { nativeLevelsFor, nativeDefaultFor } = require('./model-profiles.cjs');
+const { readOfferedSlugs } = require('./model-catalog.cjs');
 const geminiEffort = require('./gemini-effort.cjs');
 const { modelConfig: imageConfigFor } = require('../shared/image-options.js');
 
@@ -65,17 +66,22 @@ function normalizeBaseUrl(url) {
 }
 
 /** GET {baseUrl}/models on an OpenAI-style (`{data: [{id}]}`) endpoint. */
-async function fetchModelList(baseUrl, bearer, extraHeaders) {
+async function fetchModelList(baseUrl, bearer, extraHeaders, timeoutMs = 10000) {
+  const limit = Number(timeoutMs) > 0 ? Number(timeoutMs) : 10000;
   const res = await safeFetch(`${normalizeBaseUrl(baseUrl)}/models`, {
     headers: { ...(extraHeaders || {}), ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}) },
-    signal: AbortSignal.timeout(10000)
+    signal: AbortSignal.timeout(limit)
   });
   if (!res.ok) {
     const text = (await res.text()).slice(0, 300);
     throw new Error(`HTTP ${res.status}${text ? `：${text}` : ''}`);
   }
   const data = await res.json();
-  const models = (data.data || data.models || [])
+  // Third-party endpoints vary: OpenAI uses `{data:[…]}`, some servers return
+  // `{models:[…]}` or `{result:[…]}`, and a few return a bare array. Accept
+  // all of them so refreshing a third-party list does not depend on one shape.
+  const rows = Array.isArray(data) ? data : (data && (data.data || data.models || data.result)) || [];
+  const models = (Array.isArray(rows) ? rows : [])
     .map((m) => (typeof m === 'string' ? { id: m } : m))
     .filter((m) => m && typeof m.id === 'string' && m.id)
     .sort((a, b) => a.id.localeCompare(b.id));
@@ -85,6 +91,32 @@ async function fetchModelList(baseUrl, bearer, extraHeaders) {
     const efforts = effortsFor(id);
     return { id, displayName: m.displayName || id, efforts, effortLabels: effortLabelsFor(id), defaultEffort: defaultEffortFor(id, efforts, nativeDefaultFor(id) || 'medium'),
       imageOptions: imageConfigFor(m), imagePrices: m.imagePrices || null };
+  });
+}
+
+/** Shape account-server rows for the picker (efforts, sections, prices). */
+function formatAccountModels(models) {
+  geminiEffort.setRoutes(models);
+  return models.map((m) => {
+    const efforts = effortsFor(m.id, m.reasoningEfforts);
+    const preferred = efforts.includes(m.defaultReasoningEffort) ? m.defaultReasoningEffort : nativeDefaultFor(m.id);
+    return {
+      id: m.id,
+      displayName: m.displayName || m.id,
+      description: m.description,
+      efforts,
+      effortLabels: effortLabelsFor(m.id),
+      defaultEffort: defaultEffortFor(m.id, efforts, preferred),
+      isDefault: m.isDefault,
+      imageOptions: imageConfigFor(m),
+      imagePrices: m.imagePrices || null,
+      price: m.price && typeof m.price === 'object' ? m.price : null, // 元 / 百万 token
+      // 折扣倍率：模型行小字要显示它，服务端 /v1/models 已带上
+      multiplier: Number.isFinite(Number(m.multiplier)) ? Number(m.multiplier) : null,
+      // 模型选择器只显示客户端识别的分区。
+      section: MODEL_SECTIONS.includes(m.section) ? m.section : null,
+      sectionNote: m.section && typeof m.sectionNote === 'string' ? m.sectionNote.slice(0, 60) : null
+    };
   });
 }
 
@@ -101,6 +133,10 @@ class AuthService extends EventEmitter {
     this.engine = engine;
     this.accountManager = accountManager;
     this.gatewayProxy = gatewayProxy;
+    this._modelsInflight = null;
+    this._lastModels = null; // { at, models }: shared across conversations
+    this._modelsSync = null;
+    this._catalogSync = null;
 
     accountManager.on('changed', (status) => {
       // Device-code login finishes asynchronously; switch to account mode once it does.
@@ -279,42 +315,94 @@ class AuthService extends EventEmitter {
     return this.accountManager.sendFeedback(body);
   }
 
-  /** Provider models; also registers them in codex's model catalog (context window). */
-  async listModels() {
-    const models = await this._listModels();
-    this.engine.syncCatalog(models.map((m) => m.id)).catch((err) => console.error('[catalog]', err.message));
+  /**
+   * Provider models; also registers them in codex's model catalog (context window).
+   * `force` is for an explicit refresh (the picker's refresh button / a newly
+   * saved endpoint); background reloads reuse a recent list across windows.
+   */
+  async listModels({ force = false } = {}) {
+    const models = await this.fetchModels({ maxAgeMs: force ? 0 : 10_000 });
+    this._syncModels(models).catch((err) => console.error('[catalog]', err.message));
     return models;
+  }
+
+  /**
+   * Fetch the live list again and wait until the local catalog reflects it.
+   * Called before a turn starts so the sub-agent model picker (Codex's
+   * list_agent_models / spawn_agent choices, plus the Claude and Gemini agent
+   * configs) is rebuilt from the models the provider offers right now.
+   */
+  async refreshModels() {
+    const models = await this.fetchModels();
+    await this._syncModels(models);
+    return models;
+  }
+
+  /**
+   * Fetch the live provider list without touching the local catalog.
+   *
+   * With `maxAgeMs`, a recent answer is reused — including one fetched by
+   * another conversation or the model picker — so parallel conversations do
+   * not pile up /v1/models requests. Concurrent callers always share the one
+   * in-flight request, whatever their max age.
+   */
+  fetchModels({ maxAgeMs = 0 } = {}) {
+    if (maxAgeMs > 0 && this._lastModels && Date.now() - this._lastModels.at < maxAgeMs) {
+      return Promise.resolve(this._lastModels.models);
+    }
+    if (this._modelsInflight) return this._modelsInflight;
+    this._modelsInflight = Promise.resolve()
+      .then(() => this._listModels())
+      .then((models) => {
+        if (Array.isArray(models) && models.length) this._lastModels = { at: Date.now(), models };
+        return models;
+      })
+      .finally(() => { this._modelsInflight = null; });
+    return this._modelsInflight;
+  }
+
+  /** Rebuild the local catalog from an already fetched list. */
+  syncModels(models) {
+    return this._syncModels(models);
+  }
+
+  /** Rebuild the local catalog when needed and notify native engines on change. */
+  _syncModels(models) {
+    const ids = (Array.isArray(models) ? models : []).map((m) => m && m.id).filter(Boolean);
+    if (!ids.length) return Promise.resolve();
+    const key = ids.join('\0');
+    if (this._modelsSync && this._modelsSync.key === key) return this._modelsSync.promise;
+    const before = readOfferedSlugs().join('\0');
+    const promise = this._syncCatalog(ids).then(() => {
+      if (readOfferedSlugs().join('\0') === before) return;
+      this.emit('modelsChanged', { ids });
+    });
+    const entry = { key, promise };
+    this._modelsSync = entry;
+    promise.finally(() => { if (this._modelsSync === entry) this._modelsSync = null; }).catch(() => {});
+    return promise;
+  }
+
+  /** Serialize catalog rebuilds; concurrent callers asking for the same list share one. */
+  _syncCatalog(ids) {
+    const key = ids.join('\0');
+    if (this._catalogSync && this._catalogSync.key === key) return this._catalogSync.promise;
+    const prev = this._catalogSync ? this._catalogSync.promise.catch(() => {}) : Promise.resolve();
+    const promise = prev.then(() => this.engine.syncCatalog(ids));
+    const entry = { key, promise };
+    this._catalogSync = entry;
+    promise.finally(() => { if (this._catalogSync === entry) this._catalogSync = null; }).catch(() => {});
+    return promise;
   }
 
   async _listModels() {
     const settings = loadSettings();
-    if (settings.authMode === 'apiKey') return fetchModelList(settings.api.baseUrl, getApiKey());
+    if (settings.authMode === 'apiKey') {
+      return settings.api.baseUrl ? fetchModelList(settings.api.baseUrl, getApiKey()) : [];
+    }
     if (settings.authMode === 'account') {
       const models = await this.accountManager.listModels().catch(() => []);
-      if (models.length) {
-        geminiEffort.setRoutes(models);
-        return models.map((m) => {
-          const efforts = effortsFor(m.id, m.reasoningEfforts);
-          const preferred = efforts.includes(m.defaultReasoningEffort) ? m.defaultReasoningEffort : nativeDefaultFor(m.id);
-          return {
-            id: m.id,
-            displayName: m.displayName || m.id,
-            description: m.description,
-            efforts,
-            effortLabels: effortLabelsFor(m.id),
-            defaultEffort: defaultEffortFor(m.id, efforts, preferred),
-            isDefault: m.isDefault,
-            imageOptions: imageConfigFor(m),
-            imagePrices: m.imagePrices || null,
-            price: m.price && typeof m.price === 'object' ? m.price : null, // 元 / 百万 token
-            // 折扣倍率：模型行小字要显示它，服务端 /v1/models 已带上
-            multiplier: Number.isFinite(Number(m.multiplier)) ? Number(m.multiplier) : null,
-            // 模型选择器只显示客户端识别的分区。
-            section: MODEL_SECTIONS.includes(m.section) ? m.section : null,
-            sectionNote: m.section && typeof m.sectionNote === 'string' ? m.sectionNote.slice(0, 60) : null
-          };
-        });
-      }
+      if (models.length) return formatAccountModels(models);
       // Server has no model catalogue: ask the gateway directly.
       await this.gatewayProxy.start();
       return fetchModelList(this.gatewayProxy.baseUrl, this.gatewayProxy.localKey, { 'X-CoCode-Model-Names': 'public' });

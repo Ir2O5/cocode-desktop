@@ -8,6 +8,7 @@
   const features = (window.Features = window.Features || {});
 
   features.navigation = function ({ $, tr }) {
+    const { requestAnimationFrame, cancelAnimationFrame } = window.UI.frames;
     // ---- find in conversation ------------------------------------------------
 
     const find = { hits: [], idx: -1 };
@@ -22,6 +23,7 @@
 
     function findClose() {
       $('find-bar').hidden = true;
+      window.ThreadRender?.prepareFind?.(false);
       document.querySelectorAll('.turn.find-hit').forEach((el) => el.classList.remove('find-hit'));
       find.hits = [];
       find.idx = -1;
@@ -33,6 +35,7 @@
       find.hits = [];
       find.idx = -1;
       const needle = String(query || '').trim().toLowerCase();
+      window.ThreadRender?.prepareFind?.(Boolean(needle));
       if (!needle) {
         $('find-count').textContent = '';
         return;
@@ -65,6 +68,7 @@
     const scrub = { turns: [], tops: [], rows: [], active: -1, cachedAt: 0, scheduled: false, syncing: false };
 
     function scrubLabel(turn) {
+      if (turn.hasAttribute('data-turn-spacer')) return turn.dataset.turnSpacer || tr('（无内容）');
       const user = turn.querySelector('.user-bubble') || turn.querySelector('.user-msg');
       const text = (user?.textContent || '').replace(/\s+/g, ' ').trim();
       return text.slice(0, 90) || tr('（无内容）');
@@ -87,10 +91,18 @@
     function applyScrubWindow() {
       const rows = scrub.rows;
       const [from, to] = scrubWindow(scrub.active, rows.length);
-      rows.forEach((el, i) => {
+      const previous = scrub.from;
+      if (previous === from) return;
+      scrub.from = from;
+      // Outside the swept interval both the folded state and the stagger
+      // delay are unchanged, even when jumping many chapters at once.
+      const first = previous == null ? 0 : Math.min(previous, from);
+      const end = previous == null ? rows.length : Math.max(previous, from) + SCRUB_WINDOW;
+      for (let i = first; i < end; i++) {
+        const el = rows[i];
         el.classList.toggle('off', i < from || i > to);
-        el.style.setProperty('--i', String(Math.min(Math.max(i - from, 0), 12)));
-      });
+        el.style.setProperty('--i', String(Math.min(Math.max(i - from, 0), SCRUB_WINDOW)));
+      }
     }
 
     /** Cache each turn's content-top offset relative to #transcript once per layout pass. */
@@ -165,6 +177,7 @@
         rows.push(row);
       });
       scrub.rows = rows;
+      scrub.from = null;
       cacheScrubOffsets();
       scrub.active = -1;
       scrubSyncActive();
@@ -217,6 +230,7 @@
     function scrubGo(i) {
       const turn = scrub.turns[i];
       if (!turn) return;
+      window.ThreadRender?.materializeTurn?.(turn);
       scrollTurnTo(turn);
       scrubSetActive(i);
       scrubSyncActive();

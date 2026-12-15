@@ -7,10 +7,12 @@ const crypto = require('crypto');
 const { EventEmitter } = require('events');
 const { execFileSync, execFile } = require('child_process');
 const { ensureDir, writeFileAtomic } = require('../paths.cjs');
+const { historyIndex, pageOf, readTurnPage } = require('../turn-pages.cjs');
 const { AcpConnection, safeAcpDiagnostic } = require('./acp-connection.cjs');
 const mcpServers = require('../mcp/servers.cjs');
 const runtime = require('./runtime.cjs');
 const { languageDirective } = require('../thinking-language.cjs');
+const screenRules = require('../../shared/screen-rules.js');
 const { userInstructionBlock } = require('../user-instructions.cjs');
 const eventLog = require('../event-log.cjs');
 // Pure, DOM-free comparison shared with the renderer (public-text.js).
@@ -27,6 +29,7 @@ const { sameModelId } = require('../../renderer/public-text.js');
 
 const STORE = path.join(runtime.ENGINE_DIR, 'threads.json');
 const TURNS_DIR = path.join(runtime.ENGINE_DIR, 'turns');
+const turnsPath = (id) => path.join(TURNS_DIR, `${id.replace(/[^\w-]/g, '')}.json`);
 // opencode keeps its own sqlite here (XDG_DATA_HOME is redirected in runtime.cjs).
 const OPENCODE_DB = path.join(runtime.ENGINE_DIR, 'home', 'data', 'opencode', 'opencode.db');
 const { forOpencode } = require('../effort.cjs');
@@ -76,6 +79,15 @@ const RECYCLE_SWEEP_MS = Math.min(60000, Math.max(20, Math.round(RECYCLE_AFTER_M
 // What the engine starts for itself and takes down with it. Anything else under
 // it (a dev server left in the background, say) is the user's.
 const OWN_CHILD_RE = /mcp-image-relay|cua-driver|CuaDriver|opencode/;
+
+// Most Windows installations have no sqlite3 CLI. Repeatedly searching PATH
+// for a missing executable blocks the main thread even when the spawn fails.
+let sqliteRetryAt = 0;
+function missingSqlite(err) {
+  if (process.platform !== 'win32') return false;
+  if (err?.code === 'ENOENT') sqliteRetryAt = Date.now() + 5 * 60 * 1000;
+  return Date.now() < sqliteRetryAt;
+}
 
 function usageQuery(sessionId, db = OPENCODE_DB) {
   // A sub-agent runs in a child session (`session.parent_id`) and opencode
@@ -212,6 +224,7 @@ class ClaudeEngine extends EventEmitter {
   /** True while the process is doing, or waiting on someone to decide, anything. */
   _inUse(entry) {
     if (entry.initializing || entry.busy > 0) return true;
+    if (process.platform === 'win32' && (entry.conn.pending?.size || entry.permissionPolling)) return true;
     for (const st of this.state.values()) if (st.entry === entry) return true;
     for (const r of this.requests.values()) if (r.entry === entry) return true;
     return false;
@@ -219,10 +232,14 @@ class ClaudeEngine extends EventEmitter {
 
   /**
    * Is anything under the engine process that it did not start for itself? When
-   * that cannot be told (no `ps`, Windows) the answer is yes: keep the process.
+   * that cannot be told (no `ps` or unverifiable owner) keep the process.
    */
   _hasUserProcesses(entry) {
-    const pid = entry.conn && entry.conn.child && entry.conn.child.pid;
+    const child = entry.conn?.child;
+    if (process.platform === 'win32' && child?.spawnfile) {
+      return require('./windows-idle.cjs').hasWindowsWork(child, { app: this.deps.app });
+    }
+    const pid = child?.pid;
     if (!pid || process.platform === 'win32') return Promise.resolve(true);
     return new Promise((resolve) => {
       execFile('ps', ['-axo', 'pid=,ppid=,command='], { maxBuffer: 8 * 1024 * 1024, timeout: 5000 }, (err, stdout) => {
@@ -262,13 +279,16 @@ class ClaudeEngine extends EventEmitter {
         continue;
       }
       if (now - (entry.touched || 0) < RECYCLE_AFTER_MS) continue;
-      if (await this._hasUserProcesses(entry)) {
+      const touched = entry.touched;
+      const hasWork = await this._hasUserProcesses(entry);
+      // Do not reset a new turn's idle clock with a stale probe result.
+      if (this.conns.get(mode) !== entry || this._inUse(entry) || entry.touched !== touched) continue;
+      if (hasWork) {
         // Look again in half a period, not on every sweep: `ps` is not free.
         entry.touched = now - RECYCLE_AFTER_MS / 2;
         continue;
       }
-      // Used again while `ps` was running? Then it is not idle after all.
-      if (this._inUse(entry) || Date.now() - (entry.touched || 0) < RECYCLE_AFTER_MS || this.conns.get(mode) !== entry) continue;
+      if (Date.now() - (entry.touched || 0) < RECYCLE_AFTER_MS) continue;
       this.conns.delete(mode);
       for (const [threadId, e] of [...this.sessionConn.entries()]) if (e === entry) this.sessionConn.delete(threadId);
       entry.conn.kill();
@@ -292,7 +312,7 @@ class ClaudeEngine extends EventEmitter {
   _turns(id, { strict = false } = {}) {
     let turns = [];
     try {
-      turns = JSON.parse(fs.readFileSync(path.join(TURNS_DIR, `${id.replace(/[^\w-]/g, '')}.json`), 'utf-8'));
+      turns = JSON.parse(fs.readFileSync(turnsPath(id), 'utf-8'));
       if (!Array.isArray(turns)) throw new Error('Invalid Claude turn history');
     } catch (err) {
       if (strict && err.code !== 'ENOENT') throw err;
@@ -306,7 +326,7 @@ class ClaudeEngine extends EventEmitter {
 
   _saveTurns(id, turns) {
     ensureDir(TURNS_DIR);
-    writeFileAtomic(path.join(TURNS_DIR, `${id.replace(/[^\w-]/g, '')}.json`), JSON.stringify(turns));
+    writeFileAtomic(turnsPath(id), JSON.stringify(turns));
     this.unsavedTurns.delete(id);
   }
 
@@ -324,12 +344,13 @@ class ClaudeEngine extends EventEmitter {
     // During quit the sqlite3 spawn would only delay shutdown; the turn is being
     // closed anyway and the next launch recomputes the totals from scratch.
     if (this.quitting) return null;
-    if (!sessionId) return null;
+    if (!sessionId || missingSqlite()) return null;
     for (const db of opencodeDbFiles()) {
       let raw;
       try {
-        raw = execFileSync('sqlite3', usageQuery(sessionId, db), { encoding: 'utf-8', timeout: 4000, maxBuffer: 64 * 1024 * 1024 });
-      } catch (_) {
+        raw = execFileSync('sqlite3', usageQuery(sessionId, db), { encoding: 'utf-8', timeout: 4000, maxBuffer: 64 * 1024 * 1024, windowsHide: true });
+      } catch (err) {
+        if (missingSqlite(err)) return null;
         continue;
       }
       const usage = ClaudeEngine.parseUsageRows(raw);
@@ -344,12 +365,13 @@ class ClaudeEngine extends EventEmitter {
    * message table is megabytes, and a synchronous read there freezes the UI.
    */
   _usageForAsync(sessionId) {
-    if (this.quitting || !sessionId) return Promise.resolve(null);
+    if (this.quitting || !sessionId || missingSqlite()) return Promise.resolve(null);
     const files = opencodeDbFiles();
     return new Promise((resolve) => {
       const next = (i) => {
         if (i >= files.length) return resolve(null);
-        execFile('sqlite3', usageQuery(sessionId, files[i]), { encoding: 'utf-8', timeout: 4000, maxBuffer: 64 * 1024 * 1024 }, (err, out) => {
+        execFile('sqlite3', usageQuery(sessionId, files[i]), { encoding: 'utf-8', timeout: 4000, maxBuffer: 64 * 1024 * 1024, windowsHide: true }, (err, out) => {
+          if (err && missingSqlite(err)) return resolve(null);
           if (err) return next(i + 1);
           const usage = ClaudeEngine.parseUsageRows(out);
           if (usage) return resolve(usage);
@@ -362,7 +384,7 @@ class ClaudeEngine extends EventEmitter {
 
   /** ACP versions may collapse a provider's token-limit stop into end_turn. */
   _lastCompletionForAsync(sessionId, startedAt) {
-    if (this.quitting) return Promise.resolve(null);
+    if (this.quitting || missingSqlite()) return Promise.resolve(null);
     const id = String(sessionId).replace(/'/g, "''");
     const since = Math.floor(Number(startedAt) / 1000) * 1000;
     if (!Number.isFinite(since)) return Promise.resolve(null);
@@ -371,7 +393,8 @@ class ClaudeEngine extends EventEmitter {
     return new Promise((resolve) => {
       const next = (i) => {
         if (i >= files.length) return resolve(null);
-        execFile('sqlite3', ['-readonly', '-cmd', '.timeout 2000', files[i], query], { encoding: 'utf-8', timeout: 4000, maxBuffer: 4096 }, (err, out) => {
+        execFile('sqlite3', ['-readonly', '-cmd', '.timeout 2000', files[i], query], { encoding: 'utf-8', timeout: 4000, maxBuffer: 4096, windowsHide: true }, (err, out) => {
+          if (err && missingSqlite(err)) return resolve(null);
           if (err) return next(i + 1);
           try {
             const value = JSON.parse(out.trim());
@@ -488,13 +511,16 @@ class ClaudeEngine extends EventEmitter {
     // language last. Keeping the two engines in the same order means a persona
     // behaves identically whichever engine a conversation happens to run on.
     const shell = runtime.shellFor(this.deps.app, mode, this.deps.extraWritable());
+    const rawScreenRules = screenRules.rules();
+    const threadPrompt = this.prompt ? String(this.prompt).split(rawScreenRules).join('').replace(/\n{3,}/g, '\n\n').trim() : '';
     const prompt = [
-      runtime.basePrompt(s),
+      runtime.basePrompt(s, extraModel),
       require('../prompt-store.cjs').localSystemPrompt(s),
       OUTPUT_CHANNEL_RULES,
       runtime.windowsShellNote(shell),
-      this.prompt,
+      threadPrompt,
       userInstructionBlock(s.developerInstructions),
+      screenRules.text(s),
       languageDirective(s)
     ].filter(Boolean).join('\n\n');
     // One entry per model, even when a thread still carries the old routing id
@@ -600,6 +626,12 @@ class ClaudeEngine extends EventEmitter {
     // ACP advertises SSE separately; sending an sse entry to an agent that only
     // lists `http` fails the whole session/new instead of one connector.
     entry.mcpSse = Boolean(caps.sse);
+    return entry;
+  }
+
+  _beginPrompt(entry) {
+    entry.busy++;
+    if (entry.permissionPoll) return;
     // OpenCode ACP can omit permission events from task child sessions. Its
     // authenticated native API still lists them; bridge only verified children
     // of active CoCode turns, leaving the root ACP flow untouched.
@@ -611,7 +643,13 @@ class ClaudeEngine extends EventEmitter {
       }).finally(() => { entry.permissionPolling = false; });
     }, 750);
     entry.permissionPoll.unref?.();
-    return entry;
+  }
+
+  _endPrompt(entry) {
+    entry.busy = Math.max(0, entry.busy - 1);
+    if (entry.busy) return;
+    clearInterval(entry.permissionPoll);
+    entry.permissionPoll = null;
   }
 
   /** The user's connectors plus screen control, so Claude conversations see the same tools as codex ones. */
@@ -629,7 +667,8 @@ class ClaudeEngine extends EventEmitter {
   /** Make sure `threadId` is open in the process for `mode`. */
   async _attach(threadId, mode, developerInstructions) {
     const t = this.thread(threadId);
-    const entry = await this._connection(mode, developerInstructions, t && t.model);
+    const instructions = developerInstructions !== undefined ? developerInstructions : (t && t.developerInstructions) || '';
+    const entry = await this._connection(mode, instructions, t && t.model);
     if (!entry.sessions.has(threadId)) {
       this.loading = this.loading || new Set();
       this.loading.add(threadId);
@@ -791,18 +830,19 @@ class ClaudeEngine extends EventEmitter {
         // usage to the renderer — the ring then fell back to a transcript
         // estimate and showed a wrong number right after every restore. The
         // exact totals are one sqlite read away; push them on resume.
-        setImmediate(() => { try { this._emitUsage(params.threadId); } catch (_) {} });
+        if (process.platform === 'win32') this._refreshUsageSoon(params.threadId);
+        else setImmediate(() => { try { this._emitUsage(params.threadId); } catch (_) {} });
         return { thread: this._public(t), cwd: t.cwd };
       }
       case 'thread/read': return { thread: this._public(this.thread(params.threadId)) };
       case 'thread/tokenUsage/refresh': return this._refreshUsageNow(params.threadId);
       case 'thread/turns/list': {
-        const turns = this._turns(params.threadId);
-        const limit = params.limit || 30;
-        const desc = turns.slice().reverse();
-        const start = params.cursor ? Number(params.cursor) : 0;
-        const data = desc.slice(start, start + limit);
-        return { data, nextCursor: start + limit < desc.length ? String(start + limit) : null };
+        const id = params.threadId;
+        const file = turnsPath(id);
+        const page = !this.unsavedTurns.has(id) && await readTurnPage(file, historyIndex(file), params);
+        // A failed write can leave newer turns in memory, even during the read.
+        if (this.unsavedTurns.has(id)) return { ...pageOf(this._turns(id), params), unsaved: true };
+        return page || pageOf(this._turns(id), params);
       }
       case 'thread/list': {
         const list = this.threads.filter((t) => Boolean(t.archived) === Boolean(params.archived) && (!params.cwd || t.cwd === params.cwd));
@@ -838,7 +878,7 @@ class ClaudeEngine extends EventEmitter {
 
   _public(t) {
     if (!t) return null;
-    const { appliedModel, appliedEffort, ...rest } = t;
+    const { appliedModel, appliedEffort, developerInstructions, ...rest } = t;
     return { ...rest, modelProvider: 'cocode-claude', engine: 'claude', canRevert: true, status: { type: this.state.has(t.id) ? 'active' : 'idle' } };
   }
 
@@ -846,7 +886,7 @@ class ClaudeEngine extends EventEmitter {
     const mode = params.sandbox === 'read-only' ? 'readOnly' : params.sandbox === 'danger-full-access' ? 'fullAccess' : 'default';
     const entry = await this._connection(mode, params.developerInstructions || '', params.model || '');
     const res = await entry.conn.request('session/new', { cwd: params.cwd, mcpServers: this._mcpServers(entry) }, 60000);
-    const t = { id: res.sessionId, name: null, preview: '', cwd: params.cwd, model: params.model || '', createdAt: now(), updatedAt: now(), archived: false };
+    const t = { id: res.sessionId, name: null, preview: '', cwd: params.cwd, model: params.model || '', developerInstructions: typeof params.developerInstructions === 'string' ? params.developerInstructions : '', createdAt: now(), updatedAt: now(), archived: false };
     this.threads.push(t);
     this._saveStore();
     entry.sessions.add(t.id);
@@ -950,7 +990,7 @@ class ClaudeEngine extends EventEmitter {
     };
     this._rememberFinishedTurn(t.id, turn);
     this.emit('notification', 'item/completed', { threadId: t.id, turnId, item });
-    this.emit('notification', 'turn/completed', { threadId: t.id, turn });
+    this.emit('notification', 'turn/completed', { threadId: t.id, turn, historySaved: !this.unsavedTurns.has(t.id) });
     // The context just shrank; re-read it so the ring drops right away.
     this._refreshUsageNow(t.id).catch(() => {});
     if (error) throw new Error(error.message);
@@ -1075,7 +1115,7 @@ class ClaudeEngine extends EventEmitter {
     this._saveStore();
     this.state.set(t.id, st);
     this._armWatchdog(t.id, st);
-    entry.busy++;
+    this._beginPrompt(entry);
 
     this.emit('notification', 'turn/started', { threadId: t.id, turn: { id: turnId, model, status: 'inProgress', items: [], startedAt: now() } });
     this.emit('notification', 'thread/status/changed', { threadId: t.id, status: { type: 'active' } });
@@ -1193,7 +1233,12 @@ class ClaudeEngine extends EventEmitter {
           st.current = null;
           try {
             this._killThreadConn(t.id);
-            entry = await this._attach(t.id, mode);
+            const next = await this._attach(t.id, mode);
+            if (entry !== next) {
+              this._endPrompt(entry);
+              entry = next;
+              this._beginPrompt(entry);
+            }
             st.entry = entry;
             await this._setOptions(entry, t.id, model, effort, { fallbackModel: previousModel });
           } catch (err) {
@@ -1209,7 +1254,7 @@ class ClaudeEngine extends EventEmitter {
         this._finishTurn(t.id, st.cancelled ? 'interrupted' : 'failed', { message: err.message, ...(acp ? { acp } : {}) });
       });
     };
-    attempt(0).finally(() => { entry.busy = Math.max(0, entry.busy - 1); });
+    attempt(0).finally(() => this._endPrompt(entry));
     return { turn: { id: turnId, status: 'inProgress', items: [] } };
   }
 
@@ -1275,7 +1320,7 @@ class ClaudeEngine extends EventEmitter {
     if ([...this.requests.values()].some((r) => r.parentThreadId === threadId)) this._denyPending(threadId);
     for (const [pid, r] of this.requests) if (r.threadId === threadId) this.requests.delete(pid);
     if (usage) this._emitUsage(threadId, usage);
-    this.emit('notification', 'turn/completed', { threadId, turn });
+    this.emit('notification', 'turn/completed', { threadId, turn, historySaved: !this.unsavedTurns.has(threadId) });
     this.emit('notification', 'thread/status/changed', { threadId, status: { type: 'idle' } });
     // A message typed while this turn was running is delivered now, as a normal
     // follow-up turn. Only after a clean finish: an interrupted or failed turn

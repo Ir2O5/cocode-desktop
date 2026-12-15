@@ -55,6 +55,14 @@
     // A subtree built from identical source (rendered markdown, a command's
     // output) is already correct; walking it node by node every streaming frame
     // is what made a long turn feel stuck. The signature travels with the node.
+    // A streaming Markdown node may carry just the still-changing tail.
+    // Only reuse the exact parser checkpoint installed on this live node.
+    let skip = 0;
+    if (b.__prefix) {
+      if (a.__stable === b.__prefix && a.childNodes.length > b.__prefix.count) skip = b.__prefix.count;
+      else fillShells(b);
+    }
+    if (a.__stable || b.__stable) a.__stable = b.__stable;
     if (b.__sig !== undefined) {
       if (a.__sig === b.__sig) return a;
       // An empty shell (see activityRow) only makes sense against its twin;
@@ -68,8 +76,12 @@
     } else if (a.__sig !== undefined) {
       a.__sig = undefined;
     }
+    if (b.__fadeTokens) {
+      syncFadeTokens(a, b.__fadeTokens);
+      return a;
+    }
     // Children
-    const oldKids = [...a.childNodes];
+    const oldKids = skip ? Array.prototype.slice.call(a.childNodes, skip) : [...a.childNodes];
     const newKids = [...b.childNodes];
     const byKey = new Map();
     const unkeyed = [];
@@ -95,7 +107,7 @@
     for (const n of oldKids) if (!kept.has(n)) n.remove();
     newKids.forEach((nb, i) => {
       const match = pairs[i];
-      const ref = a.childNodes[i] || null;
+      const ref = a.childNodes[skip + i] || null;
       if (match) {
         if (match !== ref) a.insertBefore(match, ref);
         morph(match, nb);
@@ -104,13 +116,49 @@
         a.insertBefore(nb, ref);
       }
     });
-    while (a.childNodes.length > newKids.length) a.lastChild.remove();
+    while (a.childNodes.length > skip + newKids.length) a.lastChild.remove();
     return a;
+  }
+
+  // Reuse the actual spans, including their running animations and any text
+  // selection. A growing word updates the last text node without replaying it.
+  function syncFadeTokens(node, tokens) {
+    let child = node.firstChild;
+    let i = 0;
+    while (i < tokens.length && child?.className === 'tok' && child.firstChild?.nodeType === 3 && !child.firstChild.nextSibling) {
+      const text = child.firstChild;
+      if (text.nodeValue !== tokens[i]) text.nodeValue = tokens[i];
+      child = child.nextSibling;
+      i++;
+    }
+    while (child) {
+      const next = child.nextSibling;
+      child.remove();
+      child = next;
+    }
+    if (i === tokens.length) return;
+    const frag = document.createDocumentFragment();
+    for (; i < tokens.length; i++) {
+      const span = document.createElement('span');
+      span.className = 'tok';
+      span.textContent = tokens[i];
+      frag.appendChild(span);
+    }
+    node.appendChild(frag);
   }
 
   /** A shell that lands without a partner gets its real content after all. */
   function fillShells(node) {
     if (node.nodeType !== 1) return;
+    if (node.__fadeTokens) {
+      syncFadeTokens(node, node.__fadeTokens);
+      node.__fadeTokens = undefined;
+      return;
+    }
+    if (node.__prefix) {
+      node.insertAdjacentHTML('afterbegin', node.__prefix.html);
+      node.__prefix = undefined;
+    }
     if (node.__shell) {
       node.innerHTML = node.__sig;
       node.__shell = false;
@@ -228,8 +276,85 @@
     return true;
   }
 
+  // Resolve once for both CSS and scripted animations. Only an explicit
+  // full-motion choice overrides the OS; power saving is temporary.
+  const systemMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+  let motionPreference = 'system';
+
+  // A single, demand-driven clock for CoCode's visual updates. Keep native
+  // timestamps (not frame counts) so scrolling and easing take the same time
+  // at either rate. Never patch the browser's rAF or wake an idle window.
+  function createFrameClock(request, cancel) {
+    const waiting = new Map();
+    let fps = 120, hidden = false, next = -Infinity, scheduled = null, serial = 0;
+    function arm() {
+      if (!hidden && scheduled === null && waiting.size) scheduled = request(flush);
+    }
+    function flush(now) {
+      scheduled = null;
+      if (hidden) return;
+      if (now + 0.25 < next) return arm();
+      const interval = 1000 / fps;
+      // Carry fractional overshoot on 90/144/165 Hz panels; don't catch up
+      // missed frames after a slow task or a long idle period.
+      next = (now - next >= interval ? now : next) + interval;
+      for (const id of [...waiting.keys()]) {
+        const callback = waiting.get(id);
+        if (!callback) continue;
+        waiting.delete(id);
+        try { callback(now); } catch (err) { window.reportError(err); }
+      }
+    }
+    function disarm() {
+      if (scheduled !== null) cancel(scheduled);
+      scheduled = null;
+    }
+    return {
+      get fps() { return fps; },
+      get hidden() { return hidden; },
+      setLimited(limited) {
+        const target = limited ? 60 : 120;
+        if (fps !== target) { fps = target; next = -Infinity; }
+      },
+      setHidden(value) {
+        if (hidden === value) return;
+        hidden = value;
+        next = -Infinity;
+        if (hidden) disarm();
+        else arm();
+      },
+      requestAnimationFrame(callback) {
+        const id = ++serial;
+        waiting.set(id, callback);
+        arm();
+        return id;
+      },
+      cancelAnimationFrame(id) {
+        if (waiting.delete(id) && !waiting.size) disarm();
+      }
+    };
+  }
+  const frames = createFrameClock((fn) => window.requestAnimationFrame(fn), (id) => window.cancelAnimationFrame(id));
+  const refreshLimited = (settings) => settings.powerSaving ? settings.powerSavingRefreshLimit !== false : settings.limitRefreshRate === true;
+
+  function syncMotion() {
+    const reduced = motionPreference === 'reduced' || (motionPreference !== 'full' && systemMotion?.matches);
+    const mode = reduced ? 'reduced' : 'full';
+    const root = document.documentElement;
+    if (root.dataset.motion !== mode) root.dataset.motion = mode;
+  }
+
+  function applyMotion(settings) {
+    frames.setLimited(refreshLimited(settings));
+    motionPreference = settings.powerSaving ? 'reduced' : settings.motionPreference || 'system';
+    syncMotion();
+  }
+
+  systemMotion?.addEventListener?.('change', syncMotion);
+
   function motionReduced() {
-    return document.documentElement.dataset.motion === 'reduced' || window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const mode = document.documentElement.dataset.motion;
+    return mode ? mode === 'reduced' : Boolean(systemMotion?.matches);
   }
 
   /** Highest z-index among the anchor's positioned ancestors. */
@@ -776,7 +901,8 @@
   }
 
   window.UI = {
-    $, h, on, morph, fillShells, esc, icon, popover, closePopover, dialog, toast, motionReduced, hideAnimated, showView, flash,
+    frames, refreshLimited,
+    $, h, on, morph, fillShells, esc, icon, popover, closePopover, dialog, toast, applyMotion, motionReduced, hideAnimated, showView, flash,
     relativeTime, duration, formatTokens, spinnerHtml, spinnerEl, dotsHtml, basename, shortenPath, diffStats, renderDiff, splitDiffByFile,
     contextMenu, closeContextMenu
   };

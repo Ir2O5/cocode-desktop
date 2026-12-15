@@ -109,7 +109,7 @@
           // Word documents: an isolated, script-free page.
           const frame = h('iframe.fp-frame.page', { sandbox: '', title: data.name || 'document' });
           frame.srcdoc = `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'"><style>
-            body{font-family:"PingFang SC","Microsoft YaHei",serif;font-size:15px;line-height:1.8;color:#1a1a1a;margin:0;padding:40px 48px;background:#fff}
+            body{font-family:"PingFang SC","Microsoft YaHei","Noto Sans SC","Noto Sans CJK SC","Segoe UI",sans-serif;font-size:15px;line-height:1.8;color:#1a1a1a;margin:0;padding:40px 48px;background:#fff}
             h1{font-size:24px;text-align:center}h2{font-size:19px}h3{font-size:17px}
             table{border-collapse:collapse;width:100%;margin:10px 0}td,th{border:1px solid #999;padding:5px 9px}
             img{max-width:100%}p{margin:0 0 9px}

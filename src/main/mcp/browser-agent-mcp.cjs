@@ -19,9 +19,10 @@ const SOCKET = process.env.COCODE_BROWSER_AGENT || '';
 const TOKEN = process.env.COCODE_BROWSER_AGENT_TOKEN || '';
 const VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const INSTRUCTIONS = [
-  '这些工具操作 CoCode 右侧栏的内置浏览器。任何网页浏览、搜索、点击、填表、抓取页面内容的任务，都优先用它们，不要打开系统默认浏览器，也不要用 cua-driver 的屏幕操控或 Playwright 去驱动外部 Chrome。',
-  '页面在后台运行，不抢焦点；用户在右侧栏可以随时看到同一页面。第一次打开某个网站会请用户确认，用户拒绝后不要换其他浏览器绕过。',
-  '操作顺序：browser_open → browser_snapshot（拿 ref）→ browser_act；页面结构变化后重新 snapshot。'
+  '这些工具操作 CoCode 右侧栏的内置浏览器，用于 AI 需要主动操作网页的场景（点击、填表、登录、播放、多步流程）：页面在后台运行，不抢焦点，用户可以在右侧栏旁观。只读取、抓取、整理、总结网页内容时不要用它——先用 websearch 搜索，再用 webfetch 或 curl 取正文，更快也更省。只有当页面必须真实渲染（JS 站点、登录态）或必须操作时，才用这里打开。确实要用浏览器时优先用这些工具，不要改用系统默认浏览器、cua-driver 的屏幕操控或 Playwright，除非用户明确要求用外部浏览器。',
+  '标签页：browser_tabs 可以列出、切换、新建和关闭当前会话的标签页；标签页按对话隔离，AI 能看到本对话的全部标签页（包括用户手动打开的），但读取/操作未授权站点前必须先获得用户授权（用户打开的页面同样如此），跳到新站点也会再次请求授权。AI 只能关闭自己打开的标签页。',
+  '省 token：browser_snapshot 支持 query 只返回匹配元素、since:"latest" 只返回与上一次同 URL 快照相比的变化；browser_act 支持 actions 批量执行（点击→输入→回车等，每步可加 expect_text 等文本出现），动作后会返回页面变化摘要，通常不必再 snapshot；需要完整页面或 ref 失效时再调用 browser_snapshot。',
+  '如果用户拒绝内置浏览器授权：不要擅自改用系统浏览器或屏幕操控；先问用户是取消这个网页任务，还是改用能看到操作过程的系统浏览器/屏幕操作继续。只有用户明确选择后者时才可以用。'
 ].join('\n');
 
 const send = (msg) => process.stdout.write(`${JSON.stringify(msg)}\n`);

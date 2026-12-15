@@ -16,7 +16,7 @@
  */
 
 const assert = require('assert');
-const { FAMILIES, familyOf, catalogFor, nativeLevelsFor } = require('../src/main/model-profiles.cjs');
+const { FAMILIES, familyOf, catalogFor, nativeLevelsFor, nativeDefaultFor } = require('../src/main/model-profiles.cjs');
 const { CODEX_EFFORTS, OPENCODE_EFFORTS, forCodex, forOpencode } = require('../src/main/effort.cjs');
 
 let pass = 0;
@@ -102,6 +102,30 @@ check('GLM-5.3 / Kimi K3 三档 low/high/max，默认 max', () => {
   assert.deepStrictEqual(k27.map((l) => l.effort), ['high']);
   assert.strictEqual(k27[0].label, '思考（常开）');
   assert.strictEqual(catalogFor('oc/kimi-k2.7-code').default_reasoning_level, 'high');
+});
+
+check('未知 GPT 模型不再声明后端不接受的 none/minimal', () => {
+  const levels = nativeLevelsFor('custom-GPT-future').map((l) => l.effort);
+  assert.deepStrictEqual(levels, ['low', 'medium', 'high', 'xhigh', 'max']);
+});
+
+check('图像模型只声明 none，默认 none', () => {
+  for (const id of ['gpt-image-2', 'gpt-image-2.6-flare']) {
+    assert.deepStrictEqual(nativeLevelsFor(id).map((l) => l.effort), ['none'], id);
+    assert.strictEqual(nativeDefaultFor(id), 'none', id);
+  }
+});
+
+check('未上线 GPT 模型按官方文档声明 none，且不声明 minimal', () => {
+  for (const id of ['gpt-6-luna', 'gpt-5.6-luna', 'gpt-6', 'gpt-6-sol', 'gpt-6.1-terra']) {
+    assert.deepStrictEqual(
+      nativeLevelsFor(id).map((l) => l.effort),
+      ['none', 'low', 'medium', 'high', 'xhigh', 'max'], id
+    );
+  }
+  for (const id of ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.3-astra']) {
+    assert.ok(!nativeLevelsFor(id).some((l) => l.effort === 'none' || l.effort === 'minimal'), id);
+  }
 });
 
 check('未测过思考控制的家族保持默认（不瞎猜）', () => {

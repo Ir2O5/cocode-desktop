@@ -641,6 +641,39 @@ test('the preview plays the operated window live, and falls back to the whole sc
   ind.dispose();
 });
 
+test('hiding the main window suspends preview work but keeps the active target and activity tracker', async () => {
+  const { ind, sent } = rig({ quiet: true, settings: { indicator: 'pip' } });
+  ind.e.systemPreferences = { getMediaAccessStatus: () => 'granted' };
+  const pending = [];
+  ind.e.desktopCapturer = { getSources: () => new Promise((resolve) => pending.push(resolve)) };
+  const target = (id) => ({ threadId: 't1', item: { ...call(String(id)).item, arguments: { window_id: id } } });
+  const enabled = path.join(PIP_DIR, '.enabled');
+  try {
+    ind.onNotification('item/started', target(42));
+    assert.ok(fs.existsSync(enabled));
+    ind.setPreviewHidden(true);
+    assert.equal(ind.tracker.active, true);
+    assert.equal(ind.watcher, null);
+    assert.ok(!fs.existsSync(enabled));
+    for (const done of pending.splice(0)) done([{ id: 'window:42:0' }]);
+    await Promise.resolve();
+    assert.ok(!sent.some(([c]) => c === 'screen:source'), 'ignore a late source');
+    ind.onNotification('item/started', target(43));
+    assert.equal(pending.length, 0, 'no capture enumeration while hidden');
+    ind.setPreviewHidden(false);
+    ind.setPreviewHidden(false);
+    assert.ok(fs.existsSync(enabled));
+    assert.equal(pending.length, 1);
+    pending[0]([{ id: 'window:43:0' }]);
+    await Promise.resolve();
+    assert.equal(ind.sourceId, 'window:43:0');
+    ind.setPreviewHidden(true);
+    ind.reset();
+    ind.setPreviewHidden(false);
+    assert.ok(!fs.existsSync(enabled), 'a finished run cannot restart on restore');
+  } finally { ind.dispose(); }
+});
+
 test('without Screen Recording on macOS the preview keeps the screenshots', async () => {
   if (process.platform !== 'darwin') return;
   const { ind, sent } = rig({ quiet: true, settings: { indicator: 'pip' } });

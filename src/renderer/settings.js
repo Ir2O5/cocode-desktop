@@ -674,10 +674,52 @@
     // The reasoning language is not a user setting: it always follows the
     // interface language (see main/thinking-language.cjs).
     ui.appendChild(settingRow(tr('界面语言'), tr('切换后窗口会重新加载，正在运行的任务不受影响。'), langSeg));
-    ui.appendChild(settingRow(tr('节省电量'), tr('关闭界面动画并降低刷新频率，适合使用电池时开启。系统开启“减弱动态效果”时也会自动减少动画。'), toggle(settings.powerSaving, async (on) => {
-      const next = await api.updateSettings({ powerSaving: on });
-      window.App.applyTheme(next);
-    })));
+    const motionLabel = tr('界面动画');
+    const motion = h('select.text-input.compact-select', { 'aria-label': motionLabel },
+      h('option', { value: 'system', text: tr('跟随系统') }),
+      h('option', { value: 'full', text: tr('完整动画') }),
+      h('option', { value: 'reduced', text: tr('减少动画') }));
+    let preference = settings.motionPreference || 'system';
+    motion.value = preference;
+    motion.addEventListener('change', async () => {
+      motion.disabled = true;
+      try {
+        const next = await api.updateSettings({ motionPreference: motion.value });
+        preference = next.motionPreference;
+        window.App.applyTheme(next);
+      } catch (err) {
+        toast(err.message, { kind: 'error' });
+      } finally {
+        motion.value = preference;
+        motion.disabled = false;
+      }
+    });
+    ui.appendChild(settingRow(motionLabel, tr('选择“完整动画”后，即使系统关闭动画，CoCode 也会播放界面动画。'), motion));
+    let display = settings;
+    const limitLabel = tr('限制刷新率');
+    const savingLabel = tr('节省电量');
+    const limit = toggle(window.UI.refreshLimited(display), (on) =>
+      saveDisplay(display.powerSaving ? { powerSavingRefreshLimit: on } : { limitRefreshRate: on }));
+    const saving = toggle(display.powerSaving, (on) => saveDisplay({ powerSaving: on }));
+    const limitInput = limit.querySelector('input');
+    const savingInput = saving.querySelector('input');
+    limitInput.setAttribute('aria-label', limitLabel);
+    savingInput.setAttribute('aria-label', savingLabel);
+    async function saveDisplay(patch) {
+      limitInput.disabled = savingInput.disabled = true;
+      try {
+        display = await api.updateSettings(patch);
+        window.App.applyTheme(display);
+      } catch (err) {
+        toast(err.message, { kind: 'error' });
+      } finally {
+        limitInput.checked = window.UI.refreshLimited(display);
+        savingInput.checked = display.powerSaving;
+        limitInput.disabled = savingInput.disabled = false;
+      }
+    }
+    ui.appendChild(settingRow(limitLabel, tr('开启后界面刷新最高 60 帧/秒，关闭后最高 120 帧/秒。实际帧率取决于显示器和设备性能。'), limit));
+    ui.appendChild(settingRow(savingLabel, tr('暂时减少界面动画，默认开启刷新率限制。关闭后恢复原来的动画和刷新率设置。'), saving));
     root.appendChild(ui);
 
     // ---- Conversation: how sending and clicking behave ------------------------
@@ -1465,7 +1507,7 @@
             try {
               await api.auth.saveApi({ baseUrl: baseUrl.value.trim(), apiKey: key.value.trim() || null });
               toast(tr('已保存。正在运行的任务结束后生效。'));
-              window.App.reloadModels();
+              window.App.reloadModels({ force: true });
             } catch (err) {
               toast(err.message, { kind: 'error' });
             }
@@ -1490,6 +1532,10 @@
 
     // Which model the children run on. An empty value inherits the main model;
     // the rest is `[agents] default_subagent_model` in config.toml.
+    // Refresh first so the sub-agent pickers open with the live provider list.
+    if (window.App && typeof window.App.reloadModels === 'function') {
+      await window.App.reloadModels({ quiet: true });
+    }
     const models = (window.App && typeof window.App.models === 'function' && window.App.models()) || [];
     // Which channel the main model runs on. Codex can route the whole catalogue;
     // Claude and Gemini only ever see their own family, so the pickers below
@@ -1996,21 +2042,24 @@
         box.appendChild(settingRow(tr(item.label), tr(item.hint), actions));
         continue;
       }
-      actions.appendChild(iconAction('pencil', '编辑文件', async () => {
-        try { await api.prompts.reveal(item.id); }
-        catch (err) { toast(err.message, { kind: 'error' }); }
-      }));
-      const resetBtn = iconAction('refresh', '恢复默认', async () => {
-        try {
-          await api.prompts.reset(item.id);
-          item.exists = false;
-          item.customized = false;
-          resetBtn.disabled = true;
-          toast(tr('已恢复默认提示词'), { kind: 'info' });
-        } catch (err) { toast(err.message, { kind: 'error' }); }
-      }, !item.customized);
-      actions.appendChild(resetBtn);
-      actions.appendChild(iconAction('folderOpen', '在文件夹中显示', () => api.prompts.showInFolder(item.id).catch((err) => toast(err.message, { kind: 'error' }))));
+      if (!item.perModel) {
+        actions.appendChild(iconAction('pencil', '编辑文件', async () => {
+          try { await api.prompts.reveal(item.id); }
+          catch (err) { toast(err.message, { kind: 'error' }); }
+        }));
+        const resetBtn = iconAction('refresh', '恢复默认', async () => {
+          try {
+            await api.prompts.reset(item.id);
+            item.exists = false;
+            item.customized = false;
+            resetBtn.disabled = true;
+            toast(tr('已恢复默认提示词'), { kind: 'info' });
+          } catch (err) { toast(err.message, { kind: 'error' }); }
+        }, !item.customized);
+        actions.appendChild(resetBtn);
+      }
+      actions.appendChild(iconAction('folderOpen', item.perModel ? '打开文件夹' : '在文件夹中显示',
+        () => api.prompts.showInFolder(item.id).catch((err) => toast(err.message, { kind: 'error' }))));
       actions.appendChild(toggle(item.mounted, async (on) => {
         const next = { ...(settings.promptMounts || { system: true, models: {} }) };
         if (item.kind === 'system') next.system = on;
@@ -2018,7 +2067,7 @@
         settings.promptMounts = next;
         await save({ promptMounts: next });
       }));
-      const stateText = item.customized
+      const stateText = item.perModel ? item.path : item.customized
         ? tr('已自定义：{0}', [item.path])
         : item.exists
           ? tr('已复制，未修改（跟随内置更新）：{0}', [item.path])
@@ -3314,8 +3363,11 @@
     os.appendChild(settingRow(tr('Codex 开源项目'), 'Apache License 2.0', link('https://github.com/openai/codex')));
     os.appendChild(settingRow('opencode', tr('Claude 原生通道的内核：让 Claude 以接近原生的方式调用工具，命令仍经 Codex 沙箱执行 · MIT'), link('https://github.com/anomalyco/opencode')));
     os.appendChild(settingRow('Cua Driver', tr('屏幕操控组件：让智能体在后台识别并操作桌面应用，不占用鼠标和窗口焦点 · MIT'), link('https://github.com/trycua/cua')));
+    os.appendChild(settingRow('sherpa-onnx', tr('本地离线语音识别运行时（WebAssembly）· Apache-2.0'), link('https://github.com/k2-fsa/sherpa-onnx')));
+    os.appendChild(settingRow('SenseVoice-Small', tr('本地离线语音识别模型：支持中文、英文、日文、韩文、粤语 · FunASR 模型开源协议 v1.1'), link('https://github.com/FunAudioLLM/SenseVoice')));
     os.appendChild(settingRow(tr('企业微信 CLI'), tr('企业微信官方开源命令行：扫码连接，打通日程、会议、文档、表格和待办 · MIT'), link('https://github.com/WecomTeam/wecom-cli')));
     os.appendChild(settingRow('new-api', tr('CoCode 服务器的 AI 网关：负责模型路由、渠道管理与用量计费 · AGPL-3.0'), link('https://github.com/QuantumNous/new-api')));
+    os.appendChild(settingRow('Noto Sans SC', tr('Windows 与 Linux 的内置界面字体，可商用；macOS 保留系统原生苹方 · SIL OFL 1.1'), link('https://github.com/notofonts/noto-cjk')));
     os.appendChild(settingRow('Cherry Studio', tr('部分交互设计参考了它的思路'), link('https://github.com/CherryHQ/cherry-studio')));
     os.appendChild(settingRow(tr('开源许可与第三方组件'), tr('许可证全文与第三方组件清单'), h('button.btn', { type: 'button', text: tr('查看'), onclick: () => api.openPath(info.licensesDir).catch((e) => toast(e.message, { kind: 'error' })) })));
     root.appendChild(os);

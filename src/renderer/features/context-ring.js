@@ -154,8 +154,7 @@
     /**
      * Auto-compaction trigger, as a percentage of the window: the user's setting,
      * for every model. A model-specific lower trigger would compact behind the
-     * user's back; models that degrade early get a visible hint instead
-     * (longContextHint) and the user decides.
+     * user's back.
      */
     function compactPercentFor(threadId) {
       return threadPercent(threadId) || S.settings.autoCompactPercent || 80;
@@ -238,32 +237,8 @@
       return true;
     }
 
-    /**
-     * Measured quality cliffs, shown in the popover once a conversation passes
-     * them. DeepSeek V4.1 Flash: repeat loops from ~370K input tokens (2026-11-03,
-     * two sessions at 377K and 397K).
-     */
+    /** Per-thread threshold presets in the popover's 「本对话压缩阈值」. */
     const THREAD_PCTS = [30, 40, 50, 60, 70, 75, 80, 85, 90, 95];
-
-    const LONG_CONTEXT_HINTS = [
-      { re: /deepseek|深度求索/i, at: 350000, name: 'DeepSeek', from: '37' }
-    ];
-
-    /**
-     * Shown only for a model in LONG_CONTEXT_HINTS, and only while the point in
-     * force (`limit`) is past its cliff: once the conversation is there, say so;
-     * before that, warn that the chosen threshold lets it get there.
-     */
-    function longContextHint(modelId, used, limit) {
-      const hit = LONG_CONTEXT_HINTS.find((x) => x.re.test(String(modelId || '')));
-      if (!hit || !(limit > hit.at)) return '';
-      if (used >= hit.at) {
-        return tr('{0} 在上下文超过约 {1} 万 tokens 后容易复读、出现幻觉。现在没有到你设置的压缩点，CoCode 不会自动压缩；需要时可以点「立即压缩」，或调低上面的本对话压缩阈值。', [hit.name, hit.from]);
-      }
-      const safe = THREAD_PCTS.filter((p) => limitFor(modelId, p) <= hit.at).pop();
-      if (!safe) return '';
-      return tr('当前压缩点约 {0} tokens，偏高。{1} 的长上下文已多次引发死循环和复读（实测约 {2} 万 tokens 起），建议把本对话压缩阈值调到 {3}% 或更低（约 {4} tokens）。', [window.UI.formatTokens(limit), hit.name, hit.from, safe, window.UI.formatTokens(limitFor(modelId, safe))]);
-    }
 
     /** Per-thread codex config: window override + percentage-based auto-compaction. */
     function threadConfig(modelId, threadId) {
@@ -534,7 +509,7 @@
     }
 
     function fillContextPopover(pop) {
-      const { view, used, windowSize, pct, threshold, isEstimate, interrupted, spent, cache, model, eff } = contextStats();
+      const { view, used, windowSize, pct, threshold, isEstimate, interrupted, spent, cache, eff } = contextStats();
       const limit = eff.limit;
       pop.querySelector('.ctx-pct').textContent = `${Math.round(pct * 100)}%`;
       pop.querySelector('.ctx-mark').style.left = `${threshold * 100}%`;
@@ -594,11 +569,6 @@
             : tr('提高后的阈值在这个对话下次打开时生效，在那之前仍在约 {0} tokens 压缩。', [window.UI.formatTokens(eff.engine)]);
         hint.hidden = !hint.textContent;
       }
-      const warn = pop.querySelector('.ctx-warn');
-      if (warn) {
-        warn.textContent = used < limit ? longContextHint(model, used, limit) : '';
-        warn.hidden = !warn.textContent;
-      }
       const running = isRunning();
       const btn = pop.querySelector('.ctx-compact');
       btn.disabled = !view || !view.resumed || running;
@@ -622,8 +592,7 @@
         h('section.ctx-section', { 'aria-label': tr('会话缓存命中率') },
           h('div.ctx-cache-head', null, h('span.ctx-section-title', { text: tr('会话缓存命中率') }), h('b.ctx-cache-rate')),
           h('div.ctx-cache-detail')),
-        h('div.ctx-note'),
-        h('div.ctx-warn', { hidden: true }));
+        h('div.ctx-note'));
       const pick = h('select.ctx-thread-pct', {
         onchange: (e) => {
           const view = S.views.get(S.activeThreadId);
@@ -712,6 +681,6 @@
       renderContextRing();
     }
 
-    return { bindContextRing, forgetUsage, mergeUsage, startUsageTurn, finishUsageTurn, renderContextRing, storedUsage, threadConfig, afterTurn, threadPercent, setThreadPercent, longContextHint };
+    return { bindContextRing, forgetUsage, mergeUsage, startUsageTurn, finishUsageTurn, renderContextRing, storedUsage, threadConfig, afterTurn, threadPercent, setThreadPercent };
   };
 })();

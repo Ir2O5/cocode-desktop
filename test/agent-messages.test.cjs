@@ -173,6 +173,95 @@ function setup(overrides = {}) {
     for (const m of ['readOnly', 'default', 'fullAccess']) assert.strictEqual(policyFor({ permissionMode: m }).approvalPolicy, 'on-request');
   });
 
+  await test('the watcher ignores receipts, catches up across an async sweep and falls back on error', async () => {
+    const { am, dir } = setup();
+    const realWatch = fs.watch;
+    const realRead = fs.readdirSync;
+    const realInterval = global.setInterval;
+    const realClear = global.clearInterval;
+    const timers = new Set();
+    const watcher = new (require('events').EventEmitter)();
+    watcher.close = () => {};
+    let scans = 0, release;
+    try {
+      global.setInterval = (fn, ms) => {
+        const timer = { fn, ms };
+        timers.add(timer);
+        return timer;
+      };
+      global.clearInterval = (timer) => timers.delete(timer);
+      fs.watch = (_dir, _options, cb) => watcher.on('change', cb);
+      fs.readdirSync = (folder, ...opts) => {
+        if (folder === dir) scans++;
+        return realRead(folder, ...opts);
+      };
+      am.start();
+      const [safety] = timers;
+      assert.ok(safety.ms > 1000 && safety.ms < 20000);
+      for (const file of ['x.req.json.tmp', 'x.res.json', 'x.res.json.tmp']) watcher.emit('change', 'rename', file);
+      assert.equal(scans, 1, 'one startup scan includes cleanup');
+      const gate = new Promise((resolve) => { release = resolve; });
+      am.handle = async ({ id }) => { if (id === 1) await gate; return { id }; };
+      for (const id of [1, 2]) {
+        const file = `${id}.req.json`;
+        fs.writeFileSync(path.join(dir, file), JSON.stringify({ id }));
+        watcher.emit('change', 'rename', file);
+      }
+      release();
+      await new Promise(setImmediate);
+      for (const id of [1, 2]) assert.equal(JSON.parse(fs.readFileSync(path.join(dir, `${id}.res.json`))).id, id);
+      assert.equal(scans, 3, 'the second request did not have to wait for a timer');
+      watcher.emit('error', new Error('watch lost'));
+      assert.deepStrictEqual([...timers].map((timer) => timer.ms), [1000]);
+      const [poll] = timers;
+      fs.writeFileSync(path.join(dir, '3.req.json'), '{"id":3}');
+      poll.fn();
+      await new Promise(setImmediate);
+      assert.equal(JSON.parse(fs.readFileSync(path.join(dir, '3.res.json'))).id, 3);
+      am.stop();
+      assert.equal(timers.size, 0);
+      fs.watch = () => { throw new Error('ENOSPC'); };
+      am.start();
+      assert.deepStrictEqual([...timers].map((timer) => timer.ms), [1000]);
+    } finally {
+      am.stop();
+      fs.watch = realWatch;
+      fs.readdirSync = realRead;
+      global.setInterval = realInterval;
+      global.clearInterval = realClear;
+    }
+  });
+
+  await test('unsent inbox rows resume on startup and retry without polling the inbox', async () => {
+    const { am, deps, calls } = setup();
+    const id = 'thr_beta22';
+    await am.handle({ type: 'send', from: 'thr_alpha1', to: id, text: 'after restart' });
+    am.stop();
+    const restored = new AgentMessages(deps);
+    let timeout;
+    try {
+      let attempts = 0;
+      deps.isStarting = () => ++attempts === 1;
+      const rpc = deps.routeRpc;
+      const started = Date.now();
+      await new Promise((resolve, reject) => {
+        timeout = setTimeout(() => reject(new Error('retry missed its deadline')), 3500);
+        deps.routeRpc = (method, args) => {
+          if (method === 'turn/start') resolve();
+          return rpc(method, args);
+        };
+        restored.start();
+      });
+      assert.ok(Date.now() - started >= 1000, 'do not spin while the target is starting');
+      assert.equal(attempts, 2);
+      assert.equal(calls.filter((c) => c.method === 'turn/start').length, 1);
+      assert.equal(restored.scheduled.size, 0);
+    } finally {
+      clearTimeout(timeout);
+      restored.stop();
+    }
+  });
+
   await test('the command and the app talk through the request folder', async () => {
     const { am, dir, calls } = setup();
     am.start();

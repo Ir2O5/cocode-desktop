@@ -13,7 +13,7 @@
  * the settings file for no benefit.
  */
 (function () {
-  const { h } = window.UI;
+  const { h, frames } = window.UI;
 
   const KEY = 'cocode:split';
   const LIMITS = {
@@ -40,10 +40,13 @@
     }
   }
 
-  function apply() {
-    const root = document.documentElement;
-    if (sizes.sidebar) root.style.setProperty('--sidebar-w', `${sizes.sidebar}px`);
-    else root.style.removeProperty('--sidebar-w');
+  function apply(side) {
+    if (side !== 'panel') {
+      const root = document.documentElement;
+      if (sizes.sidebar) root.style.setProperty('--sidebar-w', `${sizes.sidebar}px`);
+      else root.style.removeProperty('--sidebar-w');
+    }
+    if (side === 'sidebar') return;
     const panel = document.getElementById('diff-panel');
     if (panel) {
       if (sizes.panel) {
@@ -67,51 +70,68 @@
     });
     let startX = 0;
     let startWidth = 0;
-    let dragging = false;
+    let pointerId = null;
+    let pendingWidth = 0;
+    let frame = 0;
 
     const widthOf = () => {
       if (side === 'sidebar') return document.getElementById('sidebar').getBoundingClientRect().width;
       return document.getElementById('diff-panel').getBoundingClientRect().width;
     };
 
+    const widthAt = (x) => clamp(startWidth + (side === 'sidebar' ? x - startX : startX - x), LIMITS[side]);
+    const flush = () => {
+      frame = 0;
+      if (sizes[side] === pendingWidth) return;
+      sizes[side] = pendingWidth;
+      apply(side);
+    };
     const move = (e) => {
-      if (!dragging) return;
-      const dx = e.clientX - startX;
-      // The sidebar grows to the right; the panel grows to the left.
-      const next = side === 'sidebar' ? startWidth + dx : startWidth - dx;
-      sizes[side] = clamp(next, LIMITS[side]);
-      apply();
+      if (e.pointerId !== pointerId) return;
+      pendingWidth = widthAt(e.clientX);
+      if (!frame) frame = frames.requestAnimationFrame(flush);
       e.preventDefault();
     };
 
-    const end = () => {
-      if (!dragging) return;
-      dragging = false;
+    const end = (e) => {
+      if (pointerId === null || (e.type !== 'blur' && e.pointerId !== pointerId)) return;
+      const captured = pointerId;
+      pointerId = null;
+      if (frame) frames.cancelAnimationFrame(frame);
+      if (e.type === 'pointerup' && (pendingWidth || e.clientX !== startX)) pendingWidth = widthAt(e.clientX);
+      if (pendingWidth) flush();
       document.body.classList.remove('splitting');
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', end);
+      window.removeEventListener('pointercancel', end);
+      window.removeEventListener('blur', end);
+      if (el.hasPointerCapture(captured)) el.releasePointerCapture(captured);
       save();
     };
+    el.addEventListener('lostpointercapture', end);
 
     el.addEventListener('pointerdown', (e) => {
-      if (e.button !== 0) return;
+      if (e.button !== 0 || e.isPrimary === false || pointerId !== null) return;
       // A collapsed sidebar has no width to grow from; opening it is the
       // toggle's job, not the grip's.
       if (side === 'sidebar' && document.getElementById('app').classList.contains('sidebar-hidden')) return;
       if (side === 'panel' && document.getElementById('diff-panel').hidden) return;
-      dragging = true;
+      pointerId = e.pointerId;
+      pendingWidth = 0;
       startX = e.clientX;
       startWidth = widthOf();
       document.body.classList.add('splitting');
-      el.setPointerCapture(e.pointerId);
+      try { el.setPointerCapture(pointerId); } catch (_) { /* window handlers still receive the drag */ }
       window.addEventListener('pointermove', move);
       window.addEventListener('pointerup', end);
+      window.addEventListener('pointercancel', end);
+      window.addEventListener('blur', end);
       e.preventDefault();
     });
 
     el.addEventListener('dblclick', () => {
       delete sizes[side];
-      apply();
+      apply(side);
       save();
     });
 
@@ -120,7 +140,7 @@
       const step = (e.shiftKey ? 32 : 8) * (e.key === 'ArrowRight' ? 1 : -1);
       const base = sizes[side] || widthOf();
       sizes[side] = clamp(side === 'sidebar' ? base + step : base - step, LIMITS[side]);
-      apply();
+      apply(side);
       save();
       e.preventDefault();
     });

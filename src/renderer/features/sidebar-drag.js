@@ -19,9 +19,9 @@
   const features = (window.Features = window.Features || {});
 
   features.sidebarDrag = function ({ $, S, applyDrop, projectIdForThread, onEnd }) {
+    const { requestAnimationFrame, cancelAnimationFrame } = window.UI.frames;
     const tree = $('project-tree');
     if (!tree) return;
-    const reduced = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : { matches: false };
 
     let pending = null; // pointer down, not yet a drag
     let drag = null; // active drag
@@ -278,7 +278,7 @@
       }
     }
 
-    function updateGhost(x, y) {
+    function updateGhost(x, y, box) {
       if (!drag || !drag.ghost) return;
       const dx = x - drag.startX;
       const dy = y - drag.startY;
@@ -286,16 +286,14 @@
       // to stay readable, because that is where the insertion line lands.
       // Keep it inside the sidebar too; a row floating over the transcript
       // looks like it left the list.
-      const lift = reduced.matches ? 0 : 22;
-      const box = tree.getBoundingClientRect();
-      const width = drag.ghost.offsetWidth || drag.ghost.getBoundingClientRect().width;
+      const reduced = window.UI.motionReduced();
+      const lift = reduced ? 0 : 22;
+      const width = drag.rowWidth;
       const wanted = drag.rowLeft + dx + lift;
       const minLeft = box.left + 4;
       const left = Math.min(Math.max(wanted, minLeft), Math.max(minLeft, box.right - width - 4));
       const appliedDx = left - drag.rowLeft;
-      drag.ghost.style.transform = `translate(${appliedDx}px, ${dy + lift}px) rotate(${reduced.matches ? 0 : 0.7}deg) scale(${reduced.matches ? 1 : 1.015})`;
-      drag.lastX = x;
-      drag.lastY = y;
+      drag.ghost.style.transform = `translate(${appliedDx}px, ${dy + lift}px) rotate(${reduced ? 0 : 0.7}deg) scale(${reduced ? 1 : 1.015})`;
     }
 
     function begin(e) {
@@ -309,8 +307,9 @@
         lastX: e.clientX,
         lastY: e.clientY,
         rowLeft: rect.left,
+        rowWidth: rect.width,
         before: snapshot(),
-        hit: null,
+        raf: 0,
         ghost: row.cloneNode(true)
       };
       const ghost = drag.ghost;
@@ -330,12 +329,11 @@
       window.addEventListener('blur', onCancel);
       document.body.classList.add('sidebar-dragging');
       window.addEventListener('keydown', onKey, true);
-      drag.raf = requestAnimationFrame(autoScroll);
-      updateGhost(e.clientX, e.clientY);
     }
 
-    function autoScroll() {
+    function paintDrag() {
       if (!drag) return;
+      drag.raf = 0;
       const box = tree.getBoundingClientRect();
       let delta = 0;
       if (drag.lastY < box.top + 42) delta = -Math.ceil((box.top + 42 - drag.lastY) / 4);
@@ -343,12 +341,11 @@
       if (delta) {
         const before = tree.scrollTop;
         tree.scrollTop += Math.max(-18, Math.min(18, delta));
-        if (tree.scrollTop !== before) {
-          drag.hit = hitTest(drag.lastX, drag.lastY);
-          paint(drag.hit, drag.kind);
-        }
+        if (tree.scrollTop !== before) drag.raf = requestAnimationFrame(paintDrag);
       }
-      drag.raf = requestAnimationFrame(autoScroll);
+      const hit = hitTest(drag.lastX, drag.lastY);
+      updateGhost(drag.lastX, drag.lastY, box);
+      paint(hit, drag.kind);
     }
 
     function onMove(e) {
@@ -359,13 +356,13 @@
       }
       if (!drag) return;
       e.preventDefault();
-      updateGhost(e.clientX, e.clientY);
-      drag.hit = hitTest(e.clientX, e.clientY);
-      paint(drag.hit, drag.kind);
+      drag.lastX = e.clientX;
+      drag.lastY = e.clientY;
+      if (!drag.raf) drag.raf = requestAnimationFrame(paintDrag);
     }
 
     function playFlip(before) {
-      if (!before || reduced.matches) return;
+      if (!before || window.UI.motionReduced()) return;
       for (const el of tree.querySelectorAll('[data-drag-kind][data-drag-id]')) {
         const old = before.get(rowKey(el));
         if (!old) continue;

@@ -68,6 +68,7 @@ Available subagent types:
 Research is a means, not the deliverable. For a normal task, use at most six web searches and then work from what you have; if the user explicitly asked for a broad survey, say how many sources you will cover and stop at that number.
 
 - Do not repeat a search with slightly different wording. A failed search is information: try `webfetch` on a result you already have, or say that the source is unreachable.
+- Reading a page: `webfetch` first. CoCode's in-app browser is for pages the model must actively operate (login, click, fill, playback), not for fetching and summarizing.
 - Reading the same file twice is almost never useful. Read the part you need once, then act.
 - Once you have enough to start, stop researching and produce the answer or file. If something is still missing, state exactly what and deliver the part you can finish.
 

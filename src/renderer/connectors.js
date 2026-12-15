@@ -348,14 +348,45 @@
     const rerender = () => render(root, ui);
     const settings = await api.getSettings();
     const servers = settings.mcpServers || [];
-    const inspect = await api.mcp.inspect().catch(() => null);
+    const paths = await api.mcp.paths?.().catch?.(() => null) || null;
 
     const s = ui.section(tr('连接器'), tr('连接器（MCP）让智能体直接操作你日常用的软件：飞书、钉钉、企业微信、Notion，以及浏览器、GitHub 等。需要运行环境的连接器，首次启用时 CoCode 会自动准备，不用自己安装。'));
+
+    // Two Codex-based products on one Mac use different CODEX_HOME folders, so
+    // show the real one. A hand-written [mcp_servers.*] belongs in the overlay:
+    // config.toml is regenerated on every launch.
+    if (paths) {
+      const openPath = (p) => api.mcp.openPath?.(p).catch((err) => toast(err.message, { kind: 'error' }));
+      const line = (label, p) => h('div.mcp-path-line', null,
+        h('span.mcp-path-label', { text: label }),
+        h('code.mcp-path-value', { text: p, title: p }),
+        h('button.mini-btn', { type: 'button', title: tr('打开'), 'aria-label': tr('打开'), html: icon('folder'), onclick: () => openPath(p) }));
+      s.appendChild(h('div.mcp-paths', null,
+        h('div.mcp-paths-title', { text: tr('MCP 配置文件') }),
+        line(tr('配置文件夹'), paths.codexHome),
+        line('config.toml', paths.configFile),
+        line('config.user.toml', paths.userOverlayFile),
+        h('div.setting-desc', { text: tr('config.toml 每次启动都会重写；手写的 MCP 配置请放在 config.user.toml，启动时会追加进去。') })));
+    }
+
     s.appendChild(h('div.row.skill-toolbar', null,
       h('button.btn.primary', { type: 'button', html: tr("{0}<span>自定义连接器</span>", [icon('plus')]), onclick: () => edit({ name: '', title: '', zone: selectedZone, transport: 'stdio', command: '', args: [], env: {}, url: '', bearerToken: '', enabled: true }, rerender) }),
       h('button.btn', { type: 'button', html: tr("{0}<span>从 JSON 导入</span>", [icon('download')]), onclick: () => importConfig(rerender) }),
-      servers.length ? h('button.btn', { type: 'button', html: tr("{0}<span>刷新状态</span>", [icon('refresh')]), onclick: () => { statusCache = null; rerender(); } }) : null,
-      h('button.btn', { type: 'button', title: tr('重新生成配置并让引擎重新加载 MCP，新会话生效'), html: tr("{0}<span>重新加载</span>", [icon('refresh')]), onclick: () => reloadNow(rerender) })));
+      h('button.btn', { type: 'button', html: tr("{0}<span>重新加载 MCP</span>", [icon('refresh')]), onclick: async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        try {
+          const res = await api.mcp.reload();
+          statusCache = null;
+          toast(tr('已重新加载 MCP：{0}', [(res && res.servers || []).join(', ') || tr('没有启用的服务器')]));
+          rerender();
+        } catch (err) {
+          toast(err.message, { kind: 'error' });
+        } finally {
+          btn.disabled = false;
+        }
+      } }),
+      servers.length ? h('button.btn', { type: 'button', html: tr("{0}<span>刷新状态</span>", [icon('refresh')]), onclick: () => { statusCache = null; rerender(); } }) : null));
     const zoneTabs = h('div.segmented.connector-zones', { role: 'group', 'aria-label': tr('连接器分区') });
     for (const [zone, label] of ZONES) {
       zoneTabs.appendChild(h('button', {
@@ -380,31 +411,6 @@
       rowEls.forEach((r) => { rows.appendChild(r.el); activeRows.set(r.server.name, r); });
       s.appendChild(rows);
       loadStatus().then((list) => rowEls.forEach((r) => r.setStatus(list.find((x) => x.name === r.server.name))));
-    }
-
-    // Servers codex will actually see that this page does not manage: built-ins
-    // and anything in config.user.toml. Read-only — config.toml is regenerated
-    // on every launch, and the overlay is the supported place for hand edits.
-    if (inspect && inspect.servers.length) {
-      const box = h('div.skill-group');
-      box.appendChild(h('div.skill-group-title', null,
-        h('span', { text: tr('配置文件中的服务器') }),
-        h('span.setting-desc', { text: tr('只读') })));
-      const list = h('div.list');
-      for (const sv of inspect.servers) {
-        const row = h('div.skill-row', { class: sv.enabled ? '' : 'off' });
-        row.appendChild(h('div.skill-icon', { html: icon('plug') }));
-        const label = h('div.setting-label', { text: sv.name });
-        label.appendChild(document.createTextNode(' '));
-        label.appendChild(h('span.badge', { text: sv.source === 'user' ? tr('config.user.toml') : tr('内置') }));
-        const where = sv.transport === 'http' ? `HTTP ${sv.url || ''}` : (sv.command || '');
-        row.appendChild(h('div.skill-text', null, label, h('div.setting-desc', { text: where })));
-        list.appendChild(row);
-      }
-      box.appendChild(list);
-      box.appendChild(h('div.setting-desc', { text: tr('配置文件：{0}', [inspect.configPath]) }));
-      box.appendChild(h('div.setting-desc', { text: tr('用户覆盖：{0}', [inspect.userConfigPath]) }));
-      s.appendChild(box);
     }
 
     const added = new Set(servers.map((x) => x.name));
@@ -442,18 +448,6 @@
       s.appendChild(tpl);
     }
     root.appendChild(s);
-  }
-
-  /** Regenerate config.toml and ask the engine to re-read it; new turns pick it up. */
-  async function reloadNow(rerender) {
-    try {
-      const res = await api.mcp.reload();
-      statusCache = null;
-      toast(tr('已重新加载 MCP：{0} 个连接器。新会话会使用最新配置。', [res.servers.length]));
-    } catch (err) {
-      toast(err.message, { kind: 'error' });
-    }
-    rerender();
   }
 
   const NODE_COMMAND = /^(npx|node|npm)(\.cmd|\.exe)?$/i;

@@ -8,6 +8,11 @@
  * scrolls and layout changes. The panel only mirrors their state into the
  * composer annotation strip and takes the crop.
  *
+ * Annotation mode is entered from the browser toolbar (panel calls setMode).
+ * Hovering highlights the element under the pointer; a click selects that
+ * element and attaches its (non-sensitive) metadata to the annotation, while
+ * dragging draws a region marquee. Escape leaves the mode.
+ *
  * `page` is injected with Function.prototype.toString(), so it must not use
  * anything from this file's scope. Everything it needs is declared inside.
  */
@@ -15,11 +20,12 @@
   const features = (window.Features = window.Features || {});
 
   function page(labels, placeBubble) {
-    const VERSION = 3;
+    const VERSION = 4;
     if (window.__cocodeAnnot && window.__cocodeAnnot.version >= VERSION) return true;
 
     const MAX = 8;
     const MIN = 12;
+    const DRAG_THRESHOLD = 4;
     const HOST_ATTR = 'data-cocode-annot';
     const anns = [];
     let seq = 0;
@@ -29,6 +35,9 @@
     let captureDepth = 0;
     let marquee = null;
     let select = null;
+    let annotMode = false;
+    let hoverTarget = null;
+    let cursorSheet = null;
     const epoch = 'e_' + Date.now() + '_' + Math.random().toString(36).slice(2);
 
     const host = document.createElement('div');
@@ -44,6 +53,7 @@
         border-radius: 5px; background: rgba(91,127,166,.10); pointer-events: auto;
         cursor: move; touch-action: none; }
       .box.active { border-style: solid; background: rgba(91,127,166,.16); }
+      .box.element { border-style: solid; border-color: #0069FB; background: rgba(0,105,251,.06); }
       .box .x, .bubble .x { position: absolute; border: 0; padding: 0; margin: 0;
         display: inline-flex; align-items: center; justify-content: center;
         border-radius: 50%; background: rgba(255,255,255,.9); color: #6f6559;
@@ -70,14 +80,23 @@
         font: inherit; font-size: 12px; line-height: 1.5; outline: none; }
       .note:focus { border-color: #9a9aa2; }
       .foot { min-height: 15px; margin-top: 5px; font-size: 10px; color: #8a8a8e; }
+      .hover-box { position: fixed; left: 0; top: 0; box-sizing: border-box; display: none;
+        border: 2px solid #0069FB; border-radius: 2px; background: rgba(0,105,251,.06);
+        pointer-events: none; }
       .marquee { position: fixed; box-sizing: border-box; display: none;
-        border: 1.5px solid #5b7fa6; border-radius: 4px;
-        background: rgba(91,127,166,.12); pointer-events: none; }
+        border: 1.5px dashed #0069FB; border-radius: 4px;
+        background: rgba(0,105,251,.08); pointer-events: none; }
+      .mode-hint { position: fixed; left: 50%; top: 12px; transform: translateX(-50%);
+        display: none; padding: 6px 12px; border-radius: 999px; white-space: nowrap;
+        background: rgba(32,32,35,.92); color: #fff; font-size: 11.5px;
+        pointer-events: none; box-shadow: 0 4px 14px rgba(0,0,0,.18); }
+      .wrap.mode .mode-hint { display: block; }
       .toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%);
         padding: 7px 12px; border-radius: 999px; background: rgba(32,32,35,.92);
         color: #fff; font-size: 11.5px; opacity: 0; transition: opacity .15s ease; }
       .toast.show { opacity: 1; }
-      .wrap.capturing .box, .wrap.capturing .bubble, .wrap.capturing .marquee {
+      .wrap.capturing .box, .wrap.capturing .bubble, .wrap.capturing .marquee,
+      .wrap.capturing .hover-box, .wrap.capturing .mode-hint {
         visibility: hidden !important; }
       .wrap.dragging .bubble { visibility: hidden !important; }
       .bubble.folded { width: auto; padding: 2px 6px; }
@@ -108,13 +127,18 @@
       shadow.appendChild(style);
     }
     shadow.appendChild(wrap);
+    const hoverBox = document.createElement('div');
+    hoverBox.className = 'hover-box';
+    wrap.appendChild(hoverBox);
+    const modeHint = document.createElement('div');
+    modeHint.className = 'mode-hint';
+    modeHint.textContent = labels.modeHint || '';
+    wrap.appendChild(modeHint);
     marquee = document.createElement('div');
     marquee.className = 'marquee';
     wrap.appendChild(marquee);
     (document.documentElement || document.body).appendChild(host);
 
-    const mod = () => ((navigator.platform || '').indexOf('Mac') >= 0 ? 'meta' : 'ctrl');
-    const isMod = (e) => (mod() === 'meta' ? e.metaKey : e.ctrlKey);
     const inside = (e) => {
       const path = e.composedPath ? e.composedPath() : [];
       return path.indexOf(host) >= 0 || (e.target && e.target.closest && e.target.closest('[' + HOST_ATTR + ']'));
@@ -138,6 +162,8 @@
         id: a.id,
         note: a.note,
         rev: a.rev || 1,
+        kind: a.kind,
+        element: a.element || null,
         rect: {
           x: Math.round(a.rect.x), y: Math.round(a.rect.y),
           width: Math.round(a.rect.width), height: Math.round(a.rect.height)
@@ -152,24 +178,277 @@
     }
 
     function nextChange(since) {
-      if (Number(since) !== version) return Promise.resolve({ version, epoch, list: snapshot() });
+      if (Number(since) !== version) return Promise.resolve({ version, epoch, mode: annotMode, list: snapshot() });
       const old = waiter;
       return new Promise((resolve) => {
-        waiter = () => resolve({ version, epoch, list: snapshot() });
+        waiter = () => resolve({ version, epoch, mode: annotMode, list: snapshot() });
         if (old) old();
       });
     }
 
-    function pick(x, y) {
-      if (!(x >= 0 && y >= 0 && x <= window.innerWidth && y <= window.innerHeight)) return document.body || document.documentElement;
-      const list = document.elementsFromPoint ? document.elementsFromPoint(x, y) : [document.elementFromPoint(x, y)];
-      for (const el of list) {
-        if (!el || el === host || (el.hasAttribute && el.hasAttribute(HOST_ATTR))) continue;
-        if (el === document.body) continue;
-        return el;
+    // ---- Element picking ---------------------------------------------------
+
+    /*
+     * Finds the deepest element at a point, descending through open shadow
+     * roots. Our own overlay and the page background (html/body) are skipped so
+     * a click on empty space does not create a full-page box.
+     */
+    function pickElementAt(x, y) {
+      if (!(x >= 0 && y >= 0 && x <= window.innerWidth && y <= window.innerHeight)) return null;
+      let root = document;
+      let chosen = null;
+      for (let depth = 0; depth < 12; depth++) {
+        let list = [];
+        try {
+          list = root.elementsFromPoint ? root.elementsFromPoint(x, y) : [root.elementFromPoint(x, y)];
+        } catch (_) { list = []; }
+        let found = null;
+        let fallback = null;
+        for (const node of list) {
+          if (!node || node.nodeType !== 1) continue;
+          if (node === host || (node.hasAttribute && node.hasAttribute(HOST_ATTR))) continue;
+          if (node === document.body || node === document.documentElement) {
+            if (!fallback) fallback = node;
+            continue;
+          }
+          found = node;
+          break;
+        }
+        const nextEl = found || (chosen ? null : fallback);
+        if (!nextEl) break;
+        chosen = nextEl;
+        if (nextEl.shadowRoot && typeof nextEl.shadowRoot.elementFromPoint === 'function') {
+          root = nextEl.shadowRoot;
+          continue;
+        }
+        break;
       }
-      return document.documentElement;
+      if (!chosen || chosen === document.body || chosen === document.documentElement) return null;
+      return chosen;
     }
+
+    function pick(x, y) {
+      return pickElementAt(x, y) || document.body || document.documentElement;
+    }
+
+    // ---- Element metadata --------------------------------------------------
+
+    function squash(v) {
+      return String(v == null ? '' : v).replace(/\s+/g, ' ').trim();
+    }
+
+    function cut(v, n) {
+      const s = squash(v);
+      return s.length > n ? s.slice(0, n - 1) + '…' : s;
+    }
+
+    function escapeSel(v) {
+      const s = String(v == null ? '' : v);
+      if (window.CSS && typeof window.CSS.escape === 'function') return window.CSS.escape(s);
+      return s.replace(/([^a-zA-Z0-9_-])/g, '\\$1');
+    }
+
+    function escapeAttr(v) {
+      return String(v == null ? '' : v).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    }
+
+    function tagOf(el) {
+      return String(el && el.tagName || '').toLowerCase() || 'div';
+    }
+
+    function simpleClasses(el) {
+      const out = [];
+      const raw = String((el.getAttribute && el.getAttribute('class')) || '');
+      for (const c of raw.split(/\s+/)) {
+        if (!c || c.length > 32 || !/^[a-zA-Z_]/.test(c) || /[^a-zA-Z0-9_-]/.test(c)) continue;
+        if (out.indexOf(c) < 0) out.push(c);
+        if (out.length >= 2) break;
+      }
+      return out;
+    }
+
+    function isUniqueIn(scope, sel) {
+      if (!sel || !scope || typeof scope.querySelectorAll !== 'function') return false;
+      try { return scope.querySelectorAll(sel).length === 1; } catch (_) { return false; }
+    }
+
+    function stableAttrSelector(el, scope) {
+      const id = el.id ? String(el.id) : '';
+      if (id) {
+        const sel = '#' + escapeSel(id);
+        if (isUniqueIn(scope, sel)) return sel;
+      }
+      const attrs = ['data-testid', 'data-test', 'data-qa', 'aria-label', 'name'];
+      for (const name of attrs) {
+        const val = el.getAttribute && el.getAttribute(name);
+        if (!val) continue;
+        const sel = `[${name}="${escapeAttr(val)}"]`;
+        if (isUniqueIn(scope, sel)) return sel;
+      }
+      return '';
+    }
+
+    function selectorWithin(el, scope) {
+      if (!el || el.nodeType !== 1 || el === scope) return '';
+      const stable = stableAttrSelector(el, scope);
+      if (stable) return stable.slice(0, 300);
+      const parts = [];
+      let cur = el;
+      for (let depth = 0; depth < 5 && cur && cur.nodeType === 1 && cur !== scope; depth++) {
+        if (cur === document.body || cur === document.documentElement) break;
+        let part = tagOf(cur);
+        const id = cur.id ? String(cur.id) : '';
+        if (id) {
+          const unique = '#' + escapeSel(id);
+          if (isUniqueIn(scope, unique)) { parts.unshift(unique); break; }
+          part += '#' + escapeSel(id);
+        } else {
+          const classes = simpleClasses(cur);
+          if (classes.length) part += '.' + classes.join('.');
+        }
+        const parent = cur.parentElement;
+        if (parent && !isUniqueIn(scope, part)) {
+          let same = 0;
+          let index = 1;
+          for (const child of parent.children) {
+            if (child.tagName === cur.tagName) {
+              same += 1;
+              if (child === cur) index = same;
+            }
+          }
+          if (same > 1) part += `:nth-of-type(${index})`;
+        }
+        parts.unshift(part);
+        const joined = parts.join(' > ');
+        if (isUniqueIn(scope, joined)) return joined.slice(0, 300);
+        cur = parent;
+      }
+      return parts.join(' > ').slice(0, 300);
+    }
+
+    function selectorFor(el) {
+      const chain = [];
+      let cur = el;
+      let root = cur.getRootNode ? cur.getRootNode() : document;
+      let shadow = false;
+      for (let guard = 0; guard < 8; guard++) {
+        if (root && root.host) {
+          shadow = true;
+          chain.unshift(selectorWithin(cur, root));
+          cur = root.host;
+          root = cur.getRootNode ? cur.getRootNode() : document;
+        } else break;
+      }
+      const scope = root && typeof root.querySelectorAll === 'function' ? root : document;
+      chain.unshift(selectorWithin(cur, scope));
+      return { selector: chain.filter(Boolean).join(' >>> ').slice(0, 300), shadow };
+    }
+
+    function pathFor(el) {
+      const parts = [];
+      let cur = el;
+      for (let guard = 0; cur && cur.nodeType === 1 && guard < 10; guard++) {
+        if (cur === document.body || cur === document.documentElement) break;
+        let part = tagOf(cur);
+        if (cur.id) part += '#' + cur.id;
+        else {
+          const classes = simpleClasses(cur);
+          if (classes.length) part += '.' + classes[0];
+        }
+        parts.unshift(part);
+        const root = cur.getRootNode ? cur.getRootNode() : null;
+        cur = root && root.host ? root.host : cur.parentElement;
+      }
+      return parts.join(' > ').slice(0, 300);
+    }
+
+    function roleOf(el) {
+      const explicit = el.getAttribute && el.getAttribute('role');
+      if (explicit && squash(explicit)) return squash(explicit).split(' ')[0].slice(0, 40);
+      const tag = tagOf(el);
+      if (tag === 'a') return 'link';
+      if (tag === 'button') return 'button';
+      if (tag === 'select') return 'select';
+      if (tag === 'textarea') return 'textbox';
+      if (tag === 'input') {
+        const t = String((el.getAttribute && el.getAttribute('type')) || 'text').toLowerCase();
+        if (t === 'button' || t === 'submit' || t === 'reset' || t === 'image') return 'button';
+        if (t === 'checkbox') return 'checkbox';
+        if (t === 'radio') return 'radio';
+        if (t === 'range') return 'slider';
+        if (t === 'file') return 'file';
+        if (t === 'search') return 'searchbox';
+        if (t === 'number') return 'spinbutton';
+        return 'textbox';
+      }
+      if (tag.length === 2 && tag.charAt(0) === 'h' && tag.charAt(1) >= '1' && tag.charAt(1) <= '6') return 'heading';
+      if (tag === 'img') return 'img';
+      if (tag === 'nav') return 'navigation';
+      if (tag === 'main') return 'main';
+      if (tag === 'header') return 'banner';
+      if (tag === 'footer') return 'contentinfo';
+      if (tag === 'aside') return 'complementary';
+      if (tag === 'form') return 'form';
+      if (tag === 'table') return 'table';
+      if (tag === 'ul' || tag === 'ol') return 'list';
+      if (tag === 'li') return 'listitem';
+      if (tag === 'p') return 'paragraph';
+      if (tag === 'label') return 'label';
+      return 'generic';
+    }
+
+    // Name for humans/agents. Never reads input.value or textarea.value.
+    function nameOf(el) {
+      const aria = el.getAttribute && el.getAttribute('aria-label');
+      if (aria && squash(aria)) return cut(aria, 100);
+      if (el.labels && el.labels.length) {
+        const labelsText = Array.from(el.labels).map((l) => l.textContent || '').join(' ');
+        if (squash(labelsText)) return cut(labelsText, 100);
+      }
+      const attr = el.getAttribute && (el.getAttribute('placeholder') || el.getAttribute('alt') || el.getAttribute('title'));
+      if (attr && squash(attr)) return cut(attr, 100);
+      const txt = squash(el.textContent);
+      if (txt) return cut(txt, 100);
+      const nm = el.getAttribute && el.getAttribute('name');
+      if (nm && squash(nm)) return cut(nm, 100);
+      return '';
+    }
+
+    // Metadata attached to an element annotation. Deliberately omits form
+    // values: only labels, text and stable selectors are shared with the model.
+    function describeElement(el, point) {
+      const tag = tagOf(el);
+      const r = el.getBoundingClientRect();
+      const sel = selectorFor(el);
+      const meta = {
+        tag,
+        role: roleOf(el),
+        name: nameOf(el),
+        selector: sel.selector.slice(0, 300),
+        path: pathFor(el),
+        text: cut(el.textContent, 160),
+        rect: {
+          x: Math.round(r.left), y: Math.round(r.top),
+          width: Math.round(r.width), height: Math.round(r.height)
+        },
+        point: {
+          x: Math.round(point ? point.x : 0),
+          y: Math.round(point ? point.y : 0)
+        },
+        viewport: { width: window.innerWidth, height: window.innerHeight },
+        pageUrl: location.href
+      };
+      const aria = el.getAttribute && el.getAttribute('aria-label');
+      if (aria && squash(aria)) meta.ariaLabel = cut(aria, 100);
+      const href = el.getAttribute && el.getAttribute('href');
+      if (tag === 'a' && href) meta.href = cut(href, 200);
+      const type = el.getAttribute && el.getAttribute('type');
+      if (type) meta.type = cut(type, 40);
+      if (sel.shadow) meta.shadow = true;
+      return meta;
+    }
+
+    // ---- Layout / rendering ------------------------------------------------
 
     function resolveRect(a) {
       if (a.dragging) return a.rect;
@@ -306,9 +585,10 @@
       window.addEventListener('blur', up);
     }
 
-    function clamp(r) {
-      const width = Math.max(24, Math.min(window.innerWidth, Math.round(r.width)));
-      const height = Math.max(24, Math.min(window.innerHeight, Math.round(r.height)));
+    function clamp(r, min) {
+      const floor = Math.max(1, typeof min === 'number' ? min : 24);
+      const width = Math.max(floor, Math.min(window.innerWidth, Math.round(r.width)));
+      const height = Math.max(floor, Math.min(window.innerHeight, Math.round(r.height)));
       return {
         x: Math.max(0, Math.min(window.innerWidth - width, Math.round(r.x))),
         y: Math.max(0, Math.min(window.innerHeight - height, Math.round(r.y))),
@@ -318,7 +598,7 @@
 
     function build(a) {
       const box = document.createElement('div');
-      box.className = 'box';
+      box.className = 'box' + (a.kind === 'element' ? ' element' : '');
       const del = document.createElement('button');
       del.type = 'button';
       del.className = 'x';
@@ -411,11 +691,15 @@
         setTimeout(() => { t.classList.remove('show'); setTimeout(() => t.remove(), 200); }, 1800);
         return null;
       }
-      const rect = opts.restore ? { x: r.x, y: r.y, width: r.width, height: r.height } : clamp(r);
+      const kind = opts.kind === 'element' && opts.element ? 'element' : 'region';
+      const element = kind === 'element' ? opts.element : null;
+      const rect = opts.restore ? { x: r.x, y: r.y, width: r.width, height: r.height } : clamp(r, kind === 'element' ? 1 : 24);
       const a = {
         id: opts.id || ('a_' + Date.now() + '_' + (++seq)),
         note: opts.note || '',
         rev: opts.rev || 1,
+        kind,
+        element,
         rect,
         size: { w: rect.width, h: rect.height },
         anchor: null,
@@ -466,6 +750,60 @@
       marquee.style.display = 'none';
     }
 
+    // ---- Hover highlight + annotation mode ---------------------------------
+
+    function showHover(el) {
+      if (!el || !el.getBoundingClientRect) { hideHover(); return; }
+      const r = el.getBoundingClientRect();
+      if (r.width < 1 || r.height < 1) { hideHover(); return; }
+      hoverTarget = el;
+      hoverBox.style.transform = `translate3d(${Math.round(r.left)}px, ${Math.round(r.top)}px, 0)`;
+      hoverBox.style.width = Math.max(1, Math.round(r.width)) + 'px';
+      hoverBox.style.height = Math.max(1, Math.round(r.height)) + 'px';
+      hoverBox.style.display = 'block';
+    }
+
+    function hideHover() {
+      hoverTarget = null;
+      if (hoverBox) hoverBox.style.display = 'none';
+    }
+
+    function syncCursor() {
+      try {
+        if (annotMode) {
+          if (!cursorSheet) {
+            cursorSheet = new CSSStyleSheet();
+            cursorSheet.replaceSync('*, *::before, *::after { cursor: crosshair !important; }');
+          }
+          const list = Array.from(document.adoptedStyleSheets || []);
+          if (list.indexOf(cursorSheet) < 0) document.adoptedStyleSheets = list.concat(cursorSheet);
+        } else if (cursorSheet) {
+          document.adoptedStyleSheets = Array.from(document.adoptedStyleSheets || []).filter((s) => s !== cursorSheet);
+        }
+      } catch (_) {
+        // Older engines: the cursor cue is cosmetic.
+      }
+    }
+
+    function cancelSelect() {
+      select = null;
+      hideMarquee();
+    }
+
+    function setMode(enabled) {
+      const next = Boolean(enabled);
+      const changed = next !== annotMode;
+      annotMode = next;
+      wrap.classList.toggle('mode', annotMode);
+      syncCursor();
+      if (!annotMode) {
+        cancelSelect();
+        hideHover();
+      }
+      if (changed) notify(true);
+      return annotMode;
+    }
+
     let layoutFrame = 0;
     function scheduleLayout() {
       if (layoutFrame) return;
@@ -477,47 +815,110 @@
 
     // ---- page events -------------------------------------------------------
     const onDown = (e) => {
-      if (!isMod(e) || e.button !== 0 || inside(e)) return;
+      if (!annotMode) return;
+      if (inside(e)) return;
+      if (e.button !== 0 && e.pointerType === 'mouse') return;
       e.preventDefault();
       e.stopPropagation();
       const start = { x: e.clientX, y: e.clientY };
-      select = { start, anchor: pick(start.x, start.y) };
-      showMarquee({ x: start.x, y: start.y, width: 0, height: 0 });
+      select = { start, anchor: pickElementAt(start.x, start.y), dragging: false, pointerId: e.pointerId };
+      hideHover();
     };
     const onMove = (e) => {
-      if (!select) return;
-      e.preventDefault();
-      e.stopPropagation();
-      const r = normalize(select.start, { x: e.clientX, y: e.clientY }, 0);
-      if (r) showMarquee(r);
+      if (select) {
+        if (e.pointerId !== undefined && select.pointerId !== undefined && e.pointerId !== select.pointerId) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const dx = e.clientX - select.start.x;
+        const dy = e.clientY - select.start.y;
+        if (!select.dragging && Math.hypot(dx, dy) > DRAG_THRESHOLD) {
+          select.dragging = true;
+          hideHover();
+        }
+        if (select.dragging) {
+          const r = normalize(select.start, { x: e.clientX, y: e.clientY }, 0);
+          if (r) showMarquee(r);
+        }
+        return;
+      }
+      if (!annotMode) return;
+      if (inside(e)) { hideHover(); return; }
+      const el = pickElementAt(e.clientX, e.clientY);
+      if (el) showHover(el);
+      else hideHover();
     };
     const onUp = (e) => {
       if (!select) return;
+      if (e.pointerId !== undefined && select.pointerId !== undefined && e.pointerId !== select.pointerId) return;
       e.preventDefault();
       e.stopPropagation();
-      const r = normalize(select.start, { x: e.clientX, y: e.clientY }, MIN);
-      const anchorEl = select.anchor;
+      const s = select;
       select = null;
       hideMarquee();
-      if (r) create(r, anchorEl);
+      const dx = e.clientX - s.start.x;
+      const dy = e.clientY - s.start.y;
+      const moved = s.dragging || Math.hypot(dx, dy) > DRAG_THRESHOLD;
+      if (moved) {
+        const r = normalize(s.start, { x: e.clientX, y: e.clientY }, MIN);
+        if (!r) return;
+        create(r, s.anchor, { kind: 'region', element: null });
+        return;
+      }
+      // A click selects the element under the pointer.
+      const el = pickElementAt(e.clientX, e.clientY) || s.anchor;
+      if (!el) return;
+      const raw = el.getBoundingClientRect();
+      const left = Math.max(0, raw.left);
+      const top = Math.max(0, raw.top);
+      const right = Math.min(window.innerWidth, raw.right);
+      const bottom = Math.min(window.innerHeight, raw.bottom);
+      const rect = { x: left, y: top, width: right - left, height: bottom - top };
+      if (rect.width < 2 || rect.height < 2) return;
+      const meta = describeElement(el, { x: e.clientX, y: e.clientY });
+      create(rect, el, { kind: 'element', element: meta });
     };
+
+    // In annotation mode the page must not react to clicks (buttons, links,
+    // focus), while our own overlay inside the shadow root keeps working.
+    const guard = (e) => {
+      if (!annotMode || inside(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+    };
+
     window.addEventListener('pointerdown', onDown, true);
     window.addEventListener('pointermove', onMove, true);
     window.addEventListener('pointerup', onUp, true);
-    window.addEventListener('pointercancel', () => { select = null; hideMarquee(); }, true);
+    window.addEventListener('pointercancel', () => { cancelSelect(); hideHover(); }, true);
+    window.addEventListener('mousedown', guard, true);
+    window.addEventListener('mouseup', guard, true);
+    window.addEventListener('click', guard, true);
+    window.addEventListener('dblclick', guard, true);
+    window.addEventListener('pointerleave', () => { if (!select) hideHover(); }, true);
     window.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && select) {
+      if (e.key !== 'Escape') return;
+      if (inside(e)) return;
+      if (select) {
         e.preventDefault(); e.stopPropagation();
-        select = null; hideMarquee();
+        cancelSelect();
+        return;
+      }
+      if (annotMode) {
+        e.preventDefault(); e.stopPropagation();
+        setMode(false);
       }
     }, true);
     window.addEventListener('scroll', scheduleLayout, true);
     window.addEventListener('resize', scheduleLayout);
+    window.addEventListener('blur', () => { cancelSelect(); hideHover(); });
 
     window.__cocodeAnnot = {
       version: VERSION,
       nextChange,
-      snapshot: () => ({ version, epoch, list: snapshot() }),
+      snapshot: () => ({ version, epoch, mode: annotMode, list: snapshot() }),
+      setMode,
+      mode: () => annotMode,
+      getMode: () => annotMode,
       previewRect: (id) => { const a = find(id); return a ? { ...a.rect } : null; },
       captureMode(enabled) {
         captureDepth = Math.max(0, captureDepth + (enabled ? 1 : -1));
@@ -530,8 +931,10 @@
         for (const w of Array.isArray(list) ? list : []) {
           if (!w || !w.id || find(w.id)) continue;
           const pr = w.page || { x: w.rect.x + window.scrollX, y: w.rect.y + window.scrollY, w: w.rect.width, h: w.rect.height };
+          const kind = w.kind === 'element' && w.element ? 'element' : 'region';
           create({ x: pr.x, y: pr.y, width: pr.w, height: pr.h }, null, {
-            id: w.id, note: w.note || '', rev: w.rev || 1, page: pr, restore: true
+            id: w.id, note: w.note || '', rev: w.rev || 1, page: pr, restore: true,
+            kind, element: kind === 'element' ? w.element : null
           });
           changed = true;
         }
@@ -539,8 +942,8 @@
         return changed;
       },
       clear() {
-        select = null;
-        hideMarquee();
+        cancelSelect();
+        hideHover();
         for (const a of anns.slice()) {
           if (a._ro) a._ro.disconnect();
           a.box.remove(); a.bubble.remove();
@@ -563,7 +966,8 @@
     const labels = {
       index: tr('批注 {0}'), remove: tr('删除批注'), foot: tr('会随下一条消息一起发出'),
       placeholder: tr('在这里添加批注'), limit: tr('最多同时放 8 条批注，先删掉一条再框选'),
-      collapse: tr('收起批注'), expand: tr('展开批注')
+      collapse: tr('收起批注'), expand: tr('展开批注'),
+      modeHint: tr('点击元素或拖动框选 · Esc 退出')
     };
     return view.executeJavaScript(`(${page.toString()})(${JSON.stringify(labels)}, ${window.PreviewAnnotation.placeBubble.toString()})`, true)
       .then((ok) => Boolean(ok))

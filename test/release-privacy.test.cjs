@@ -34,10 +34,10 @@ function bundleFixtures() {
   put('native-tools/out/manifest.json', JSON.stringify({ tools: [{ id: 'cua-driver', version, files: {
     'darwin-arm64': file(assets['darwin-arm64']), 'linux-x64': file(assets['linux-x64'])
   } }] }));
-  for (const name of ['transformers.min.js', 'ort-wasm-simd-threaded.jsep.mjs', 'ort-wasm-simd-threaded.jsep.wasm', 'LICENSE']) {
+  for (const name of ['sherpa-onnx-asr.js', 'sherpa-onnx-wasm-main-vad-asr.js', 'sherpa-onnx-wasm-main-vad-asr.wasm', 'sherpa-onnx-wasm-main-vad-asr.data']) {
     put(`src/renderer/vendor/voice-runtime/${name}`, contents);
   }
-  put('src/renderer/vendor/voice-runtime/version.txt', '3.8.1');
+  put('src/renderer/vendor/voice-runtime/version.txt', '2.0.4');
 }
 
 function archive(file, entries) {
@@ -133,10 +133,10 @@ test('source audit ignores personal project files and does not modify them', asy
   await beforePack(context, { ...options, claudeBundleCheck: () => ({}) });
   assert.deepStrictEqual(fs.readFileSync(personal), before);
   const leak = put('skills/example/leak.md', '198.18.0.12');
-  const modelLeak = put('src/renderer/vendor/voice-runtime/models/test-model/leak.json', '198.18.0.12');
+  const modelLeak = put('src/renderer/vendor/voice-runtime/leak.json', '198.18.0.12');
   result = privacy.auditSource(root);
   assert.deepStrictEqual(result.findings.filter((f) => f.rule === 'server-ip-literal').map((f) => f.file).sort(), [
-    'skills/example/leak.md', 'src/renderer/vendor/voice-runtime/models/test-model/leak.json'
+    'skills/example/leak.md', 'src/renderer/vendor/voice-runtime/leak.json'
   ]);
   await assert.rejects(beforePack(context, { ...options, claudeBundleCheck: () => ({}) }), /privacy check blocked/);
   fs.unlinkSync(leak);

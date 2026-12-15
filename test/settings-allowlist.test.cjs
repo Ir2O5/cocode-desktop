@@ -96,6 +96,32 @@ test('Claude cache TTL and the private-network switch persist through updateSett
   assert.strictEqual(settings.updateSettings({ claudeCacheTtl: '2h' }).claudeCacheTtl, '5m', 'unknown TTLs still fall back to 5m');
 });
 
+test('animation preferences persist independently of temporary power saving', () => {
+  const settings = require(path.join(ROOT, 'src/main/settings.cjs'));
+  assert.ok(allowList().has('motionPreference'));
+  assert.strictEqual(settings.loadSettings().motionPreference, 'system');
+  for (const motionPreference of ['full', 'reduced', 'system']) {
+    settings.updateSettings({ motionPreference });
+    assert.strictEqual(settings.updateSettings({ powerSaving: true }).motionPreference, motionPreference);
+    settings.updateSettings({ powerSaving: false });
+    assert.strictEqual(settings.loadSettings().motionPreference, motionPreference);
+  }
+  assert.strictEqual(settings.updateSettings({ motionPreference: 'invalid' }).motionPreference, 'system');
+});
+
+test('the refresh limit defaults off and power saving only overrides it temporarily', () => {
+  const settings = require(path.join(ROOT, 'src/main/settings.cjs'));
+  assert.ok(allowList().has('limitRefreshRate') && allowList().has('powerSavingRefreshLimit'));
+  assert.equal(settings.publicSettings().limitRefreshRate, false);
+  for (const limited of [true, false]) {
+    settings.updateSettings({ limitRefreshRate: limited });
+    assert.equal(settings.updateSettings({ powerSaving: true }).powerSavingRefreshLimit, true);
+    assert.equal(settings.updateSettings({ powerSavingRefreshLimit: false }).powerSavingRefreshLimit, false);
+    assert.equal(settings.updateSettings({ powerSaving: false }).limitRefreshRate, limited);
+  }
+  assert.equal(settings.updateSettings({ limitRefreshRate: 'false' }).limitRefreshRate, false);
+});
+
 test('display sleep prevention defaults on and can be disabled', () => {
   const settings = require(path.join(ROOT, 'src/main/settings.cjs'));
   assert.equal(settings.publicSettings().preventDisplaySleepDuringRequests, true);

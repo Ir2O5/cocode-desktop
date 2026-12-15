@@ -10,6 +10,7 @@
 (function () {
   const tr = window.I18N.t;
   const { h, on, esc, icon, duration, shortenPath, basename, diffStats, renderDiff } = window.UI;
+  const { frames } = window.UI;
 
   // The server arrives as `cua-driver` from codex and as `cua_driver` from the
   // Claude engines (tool ids cannot carry a hyphen). One test for both.
@@ -94,6 +95,9 @@
 
   // The app's own "carry on" turn (auto-continue.js): an instruction to the model, not user text.
   const AUTO_CONTINUE_RE = /<auto_continue>[\s\S]*?<\/auto_continue>\s*/;
+  // Codex's goal/continuation context lives in user-role items but is never typed by the user.
+  const CODEX_INTERNAL_CONTEXT_RE = /<codex_internal_context\b[^>]*>[\s\S]*?<\/codex_internal_context>\s*/g;
+  const GOAL_CONTEXT_RE = /<goal_context>[\s\S]*?<\/goal_context>\s*/g;
   // Box annotations travel in the message so the model can pair each crop with
   // its note, but they are not part of what the user typed: the bubble strips
   // the block and the cards above the composer already show the notes.
@@ -110,6 +114,8 @@
     rawText = rawText
       .replace(AUTO_CONTINUE_RE, '')
       .replace(HANDOFF_NOTE_RE, '')
+      .replace(CODEX_INTERNAL_CONTEXT_RE, '')
+      .replace(GOAL_CONTEXT_RE, '')
       .replace(ANNOTATION_BLOCK_RE, '')
       .replace(WORKDIR_NOTE_RE, '')
       .replace(/^\n+/, '');
@@ -123,6 +129,12 @@
       .filter(Boolean);
     const cleanText = rawText.replace(ATTACHMENT_REF_RE, '').trim();
     return { text: cleanText, files, quotes: quoted.quotes };
+  }
+
+  function isInternalContextMessage(rawText) {
+    const raw = String(rawText || '');
+    if (!/<(?:codex_internal_context|goal_context)\b/.test(raw)) return false;
+    return raw.replace(CODEX_INTERNAL_CONTEXT_RE, '').replace(GOAL_CONTEXT_RE, '').trim() === '';
   }
 
   // ---- Activity rows -------------------------------------------------------
@@ -186,39 +198,61 @@
     return needsAnswer ? tr('等待你的回答') : null;
   }
 
+  /** Whether an item is a screen-control (cua-driver) call in this turn. */
+  function isScreenItem(it) {
+    if (!it) return false;
+    if (it.type === 'mcpToolCall') return isScreenServer(it.server) && !!screenActionPair(it.tool);
+    if (it.type === 'commandExecution') {
+      const line = prettyCommand(it.command).trim();
+      if (!line || /[;&|<>\r\n`$()]/.test(line)) return false;
+      return basename(line.split(/\s+/)[0] || '').replace(/\.(?:exe|cmd)$/i, '') === 'cua-driver';
+    }
+    return false;
+  }
+
   /** What the agent is doing right now, for the running turn's status line. */
   function currentActivity(turn) {
     if (turn._toolProgress > 0) return tr('正在生成工具参数 · {0} 字符', [turn._toolProgress.toLocaleString()]);
     const items = turn.items || [];
+    // Only inspect the work after the latest user message in this turn.
+    let start = 0;
     for (let i = items.length - 1; i >= 0; i--) {
-      const it = items[i];
-      if (it.type === 'userMessage') break;
-      const active = it.status === 'inProgress' || i === items.length - 1;
-      if (!active) continue;
-      switch (it.type) {
-        case 'commandExecution': {
-          const acts = it.commandActions || [];
-          if (acts.length && acts.every((a) => a.type === 'read')) return tr('正在读取文件');
-          if (acts.length && acts.every((a) => a.type === 'search')) return tr('正在搜索代码');
-          if (acts.length && acts.every((a) => a.type === 'listFiles') && (acts.some((a) => a.path) || /^\s*(ls|dir|tree|find|eza|exa)\b/i.test(prettyCommand(it.command)))) return tr('正在浏览文件');
-          return it.status === 'inProgress' ? commandActivity(it.command) || tr('正在运行命令') : tr('正在思考');
-        }
-        case 'fileChange': return it.status === 'inProgress' ? tr('正在编辑文件') : tr('正在思考');
-        case 'mcpToolCall': {
-          if (it.status !== 'inProgress') return tr('正在思考');
-          return (isScreenServer(it.server) && screenActivity(it.tool, it.arguments)) || tr('正在调用工具');
-        }
-        case 'dynamicToolCall': return it.status === 'inProgress' ? tr('正在调用工具') : tr('正在思考');
-        case 'webSearch': return tr('正在搜索网页');
-        case 'contextCompaction': return tr('正在压缩上下文');
-        case 'collabAgentToolCall':
-        case 'subAgentActivity': return tr('正在协调子智能体');
-        case 'agentMessage': return tr('正在回复');
-        case 'imageGeneration': return tr('正在生成图片');
-        default: return tr('正在思考');
-      }
+      if (items[i].type === 'userMessage') { start = i + 1; break; }
     }
-    return tr('正在思考');
+    let activeIndex = -1;
+    for (let i = items.length - 1; i >= start; i--) {
+      if (items[i].status === 'inProgress' || i === items.length - 1) { activeIndex = i; break; }
+    }
+    const it = items[activeIndex];
+    if (!it) return tr('正在思考');
+    // Thinking after screen work should read as screen control, not ordinary thought.
+    let screenBefore = false;
+    for (let i = activeIndex - 1; i >= start; i--) {
+      if (isScreenItem(items[i])) { screenBefore = true; break; }
+    }
+    const thinking = () => (screenBefore ? tr('屏幕操控中 · 正在思考下一步') : tr('正在思考'));
+    switch (it.type) {
+      case 'commandExecution': {
+        const acts = it.commandActions || [];
+        if (acts.length && acts.every((a) => a.type === 'read')) return tr('正在读取文件');
+        if (acts.length && acts.every((a) => a.type === 'search')) return tr('正在搜索代码');
+        if (acts.length && acts.every((a) => a.type === 'listFiles') && (acts.some((a) => a.path) || /^\s*(ls|dir|tree|find|eza|exa)\b/i.test(prettyCommand(it.command)))) return tr('正在浏览文件');
+        return it.status === 'inProgress' ? commandActivity(it.command) || tr('正在运行命令') : thinking();
+      }
+      case 'fileChange': return it.status === 'inProgress' ? tr('正在编辑文件') : thinking();
+      case 'mcpToolCall': {
+        if (it.status !== 'inProgress') return thinking();
+        return (isScreenServer(it.server) && screenActivity(it.tool, it.arguments)) || tr('正在调用工具');
+      }
+      case 'dynamicToolCall': return it.status === 'inProgress' ? tr('正在调用工具') : thinking();
+      case 'webSearch': return tr('正在搜索网页');
+      case 'contextCompaction': return tr('正在压缩上下文');
+      case 'collabAgentToolCall':
+      case 'subAgentActivity': return tr('正在协调子智能体');
+      case 'agentMessage': return tr('正在回复');
+      case 'imageGeneration': return tr('正在生成图片');
+      default: return thinking();
+    }
   }
 
   function commandActivity(command) {
@@ -491,28 +525,28 @@
         }
         win.scrollTop += delta * easeShare(0.32, now - last);
         last = now;
-        win._thinkRaf = requestAnimationFrame(step);
+        win._thinkRaf = frames.requestAnimationFrame(step);
       };
-      win._thinkRaf = requestAnimationFrame(step);
+      win._thinkRaf = frames.requestAnimationFrame(step);
     }
   }
 
   /**
-   * Cheap fingerprint of everything an activity body is built from. Streaming
-   * only ever appends, so lengths plus status catch every change without
-   * hashing the content itself.
+   * Text deltas append in place. Tool payloads arrive as whole IPC snapshots:
+   * compare those by identity in the cache, not by serialising a screenshot
+   * on every frame (and missing replacements of the same encoded length).
    */
   function bodySignature(item) {
     const len = (v) => (typeof v === 'string' ? v.length : Array.isArray(v) ? v.reduce((n, x) => n + len(x && typeof x === 'object' ? (x.text || x.summary_text || x.diff || x.unified_diff || '') : x), v.length) : v ? 1 : 0);
     return [
       item.status, item.exitCode, item.durationMs,
       len(item.aggregatedOutput), len(item.summary), len(item.content), len(item.changes),
-      item.result ? JSON.stringify(item.result).length : 0, item.error ? 1 : 0,
+      item.error?.message,
       len(item.text), len(item.review), len(item.prompt), item._rpace ? item._rpace.shown : 0,
       // What the thought shows is cut by the pacer; the cache must follow that
       // text, not only the pacer's counter (which stands still when it stops).
       item.type === 'reasoning' ? reasoningShown(item).length : 0,
-      (item.receiverThreadIds || []).length, item.agentsStates ? JSON.stringify(item.agentsStates).length : 0
+      (item.receiverThreadIds || []).length
     ].join('|');
   }
 
@@ -595,7 +629,7 @@
         // Only the verb shimmers ("正在运行"), the command itself stays legible
         // with its normal code styling.
         head = `${icon(s.icon)}<span class="row-text"><span class="${item.status === 'inProgress' ? 'shimmer-text' : ''}">${esc(s.text)}</span>${s.code ? ` <code>${esc(truncate(s.code, 90))}</code>` : ''}</span>${statusSuffix(item)}`;
-        body = () => `<div class="cmd-body"><div class="cmd-line">$ ${esc(showCommand(item.command))}</div>${item.aggregatedOutput ? `<pre class="cmd-output">${esc(tail(item.aggregatedOutput, 20000))}</pre>` : ''}<div class="cmd-meta">${item.cwd ? esc(item.cwd) : ''}${item.durationMs !== null && item.durationMs !== undefined ? ` · ${duration(item.durationMs)}` : ''}${item.exitCode !== null && item.exitCode !== undefined ? tr(" · 退出码 {0}", [item.exitCode]) : ''}</div></div>`;
+        body = () => `<div class="cmd-body"><div class="cmd-line">$ ${esc(showCommand(item.command))}</div>${item.aggregatedOutput ? `<pre class="cmd-output">${esc(tail(item.aggregatedOutput, window.ToolResult.COMMAND_CHARS))}</pre>` : ''}<div class="cmd-meta">${item.cwd ? esc(item.cwd) : ''}${item.durationMs !== null && item.durationMs !== undefined ? ` · ${duration(item.durationMs)}` : ''}${item.exitCode !== null && item.exitCode !== undefined ? tr(" · 退出码 {0}", [item.exitCode]) : ''}</div></div>`;
         break;
       }
       case 'fileChange': {
@@ -725,11 +759,13 @@
       const build = body;
       body = () => {
         const sig = bodySignature(item);
-        if (item._bodySig !== sig || item._bodyHtml === undefined) {
-          item._bodyHtml = build();
-          item._bodySig = sig;
-        }
-        return item._bodyHtml;
+        const cached = activityBodies.get(item);
+        if (cached && item._bodySig === sig && cached.result === item.result &&
+            cached.args === item.arguments && cached.states === item.agentsStates) return cached.html;
+        const html = build();
+        activityBodies.set(item, { html, result: item.result, args: item.arguments, states: item.agentsStates });
+        item._bodySig = sig;
+        return html;
       };
     }
     on(row, 'click', (e) => {
@@ -772,18 +808,14 @@
       // `_closing` keeps the body mounted while it folds, so a streaming
       // re-render in the middle of the fold cannot cut the animation short.
       if (item._open || item._closing) {
-        // When the live body already shows this exact content, ship an empty
-        // shell carrying only the signature: morph keeps the live subtree, and
-        // the 20k-character HTML is not parsed again just to be thrown away.
-        // The shell is only used when that live node really exists, so a fresh
-        // render (opening a thread, re-painting a group) always gets full HTML.
+        // Unchanged bodies need no throwaway DOM. morph/fillShells also
+        // materialise a shell if the old row was removed or replaced.
+        const previous = activityBodies.get(item);
         const html = body();
-        const previous = liveBodies.get(item)?.deref();
-        const live = previous?.isConnected && previous.__sig === html;
-        const bodyEl = h('div.activity-body', { html: live ? '' : html });
+        const bodyEl = h('div.activity-body');
         bodyEl.__sig = html;
-        if (live) bodyEl.__shell = true;
-        else liveBodies.set(item, new WeakRef(bodyEl));
+        if (previous?.html === html) bodyEl.__shell = true;
+        else bodyEl.innerHTML = html;
         row.appendChild(bodyEl);
       }
     }
@@ -798,8 +830,8 @@
   /** The last lines of a running command's output, shown under its header while folded. */
   function cmdTailEl(item) {
     if (item.type !== 'commandExecution' || item.status !== 'inProgress' || !item.aggregatedOutput) return null;
-    const lines = item.aggregatedOutput.replace(/\s+$/, '').split('\n').slice(-3).join('\n');
-    return lines.trim() ? h('pre.cmd-tail', { text: lines }) : null;
+    const lines = window.ToolResult.commandPreview(item.aggregatedOutput);
+    return lines ? h('pre.cmd-tail', { text: lines }) : null;
   }
   const REVEAL_MS = 320;
   const FOLD_MS = 240;
@@ -843,12 +875,18 @@
     return [parseFloat(cs.marginTop) || 0, parseFloat(cs.marginBottom) || 0];
   }
 
-  // A cached thread item must not keep an unmounted row and its DOM tree alive.
-  const liveBodies = new WeakMap();
+  // Keep derived HTML out of the conversation history. Even a still-loaded
+  // thread releases its expanded tool bodies when it leaves the screen.
+  let activityBodies = new WeakMap();
+  function forgetBodies(items) {
+    for (const item of items) {
+      if (item._open || item._closing) activityBodies.delete(item);
+    }
+  }
+
   function fillBody(bodyEl, item, body) {
-    bodyEl.innerHTML = body();
-    bodyEl.__sig = item._bodyHtml;
-    liveBodies.set(item, new WeakRef(bodyEl));
+    bodyEl.__sig = body();
+    bodyEl.innerHTML = bodyEl.__sig;
   }
 
   /** Expand a row in place (never through a full re-render: that can race with streaming and drop the body). */
@@ -901,6 +939,7 @@
       // Opened again in the middle of the fold: that click already built the
       // new body and took the preview away; putting it back would show both.
       if (item._open) return;
+      activityBodies.delete(item);
       if (bodyEl) bodyEl.remove();
       // Put back what the body replaced, without a full re-render: on a long
       // thread that rebuild walks every row.
@@ -958,12 +997,25 @@
     move_cursor: [tr('正在移动鼠标'), tr('已移动鼠标')],
     type_text: [tr('正在输入文字'), tr('已输入文字')],
     set_value: [tr('正在填写'), tr('已填写')],
+    paste: [tr('正在粘贴'), tr('已粘贴')],
+    select_text: [tr('正在选择文本'), tr('已选择文本')],
     press_key: [tr('正在按键'), tr('已按键')],
     hotkey: [tr('正在按快捷键'), tr('已按快捷键')],
     invoke_menu: [tr('正在使用菜单'), tr('已使用菜单')],
     run_steps: [tr('正在执行一组屏幕操作'), tr('已执行一组屏幕操作')],
+    run_script: [tr('正在运行屏幕脚本'), tr('已运行屏幕脚本')],
     set_window_frame: [tr('正在调整窗口'), tr('已调整窗口')],
     clipboard_write: [tr('正在写入剪贴板'), tr('已写入剪贴板')],
+    zoom: [tr('正在放大查看'), tr('已放大查看')],
+    agent_display: [tr('正在调整虚拟显示器'), tr('已调整虚拟显示器')],
+    parse_visual_regions: [tr('正在解析画面区域'), tr('已解析画面区域')],
+    start_session: [tr('正在启动屏幕会话'), tr('已启动屏幕会话')],
+    end_session: [tr('正在结束屏幕会话'), tr('已结束屏幕会话')],
+    set_agent_cursor_enabled: [tr('正在启用光标提示'), tr('已启用光标提示')],
+    set_agent_cursor_theme: [tr('正在设置光标样式'), tr('已设置光标样式')],
+    set_agent_cursor_motion: [tr('正在设置光标动效'), tr('已设置光标动效')],
+    set_agent_cursor_badge: [tr('正在设置光标徽标'), tr('已设置光标徽标')],
+    get_agent_cursor_state: [tr('正在读取光标状态'), tr('已读取光标状态')],
     browser_navigate: [tr('正在打开网页'), tr('已打开网页')],
     browser_click: [tr('正在点击网页'), tr('已点击网页')],
     browser_type: [tr('正在网页中输入'), tr('已在网页中输入')],
@@ -978,14 +1030,34 @@
     browser_dialog: [tr('正在处理网页弹窗'), tr('已处理网页弹窗')]
   };
 
+  const SCREEN_HISTORY_ACTION = [tr('正在查看屏幕历史'), tr('已查看屏幕历史')];
+
+  // Tools that configure or inspect the driver rather than one desktop/browser surface.
+  const SCREEN_CONTROL_TOOLS = new Set([
+    'run_steps', 'run_script', 'agent_display', 'get_guide', 'check_permissions',
+    'get_cursor_position', 'get_screen_size', 'start_session', 'end_session',
+    'set_agent_cursor_enabled', 'set_agent_cursor_theme', 'set_agent_cursor_motion',
+    'set_agent_cursor_badge', 'get_agent_cursor_state'
+  ]);
+  const SCREEN_OBSERVE_TOOLS = new Set([
+    'get_window_state', 'verify_state', 'get_desktop_state', 'get_accessibility_tree',
+    'list_apps', 'list_windows', 'zoom', 'parse_visual_regions'
+  ]);
+
+  function screenActionPair(tool) {
+    if (typeof tool !== 'string') return null;
+    if (Object.hasOwn(SCREEN_ACTIONS, tool)) return SCREEN_ACTIONS[tool];
+    return tool.startsWith('history_') ? SCREEN_HISTORY_ACTION : null;
+  }
+
   /** "正在点击" / "已点击" for a screen-control tool, or null for any other tool. */
   function screenActionLabel(tool, running = true) {
-    const pair = Object.hasOwn(SCREEN_ACTIONS, tool) && SCREEN_ACTIONS[tool];
+    const pair = screenActionPair(tool);
     return pair ? pair[running ? 0 : 1] : null;
   }
 
   function screenCallLabel(item) {
-    if (!Object.hasOwn(SCREEN_ACTIONS, item.tool)) return null;
+    if (!screenActionPair(item.tool)) return null;
     const state = item.result?.structuredContent;
     if (item.status === 'failed' || item.status === 'declined' || item.error || item.result?.isError ||
         (item.tool === 'run_steps' && state?.ok === false)) {
@@ -1000,33 +1072,124 @@
   }
 
   function screenSurface(tool) {
-    if (typeof tool !== 'string' || !Object.hasOwn(SCREEN_ACTIONS, tool)
-      || ['run_steps', 'get_guide', 'check_permissions', 'get_cursor_position', 'get_screen_size', 'list_apps', 'list_windows'].includes(tool)) return null;
+    if (!screenActionPair(tool) || SCREEN_CONTROL_TOOLS.has(tool) || tool.startsWith('history_')) return null;
     return tool.startsWith('browser_') || tool === 'get_browser_state' ? 'browser' : 'desktop';
   }
 
-  function screenActivity(tool, args) {
-    let surface = screenSurface(tool);
-    if (tool === 'run_steps') {
-      if (typeof args === 'string') {
-        try { args = JSON.parse(args); } catch (_) { return null; }
-      }
-      const steps = args?.steps;
-      if (Array.isArray(steps) && steps.length) {
-        const first = screenSurface(steps[0]?.tool);
-        if (first && steps.every((step) => screenSurface(step?.tool) === first)) surface = first;
+  function screenArgsObject(args) {
+    if (typeof args === 'string') {
+      try { return JSON.parse(args); } catch (_) { return null; }
+    }
+    return args && typeof args === 'object' ? args : {};
+  }
+
+  /** A run_steps entry is either {tool, args} or the shorthand {click: {...}}. */
+  function screenStepObject(step) {
+    if (!step || typeof step !== 'object') return null;
+    if (typeof step.tool === 'string') {
+      return step.args && typeof step.args === 'object' ? { ...step, ...step.args } : step;
+    }
+    const shorthand = Object.keys(step).find((k) => step[k] && typeof step[k] === 'object'
+      && !['args', 'expect', 'wait_for'].includes(k));
+    return shorthand ? { ...step[shorthand], tool: shorthand } : null;
+  }
+
+  function shortUrl(url) {
+    const raw = String(url || '').trim();
+    return raw.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split(/[?#]/)[0].replace(/\/+$/, '') || raw;
+  }
+
+  function rawScreenTarget(a, compact, includeTool = true) {
+    if (!a || typeof a !== 'object') return '';
+    const str = (v) => (typeof v === 'string' ? v.trim() : '');
+    const app = str(a.app) || str(a.app_name) || str(a.window) || str(a.name) || str(a.bundle_id);
+    if (app) return app;
+    if (str(a.url)) return compact ? shortUrl(a.url) : str(a.url);
+    if (Array.isArray(a.keys) && a.keys.length) return a.keys.join('+');
+    if (str(a.keys)) return str(a.keys);
+    if (str(a.key)) return str(a.key);
+    if (str(a.text)) return `“${truncate(str(a.text), compact ? 14 : 30)}”`;
+    if (a.menu_path) {
+      const menu = Array.isArray(a.menu_path) ? a.menu_path.join(' › ') : String(a.menu_path);
+      if (menu.trim()) return menu.trim();
+    }
+    if (a.display_id !== undefined && a.display_id !== null) return tr('显示器 #{0}', [a.display_id]);
+    if (a.window_id !== undefined && a.window_id !== null) return tr('窗口 #{0}', [a.window_id]);
+    if (a.pid !== undefined && a.pid !== null) return tr('PID {0}', [a.pid]);
+    if (typeof a.script === 'string') {
+      const m = a.script.match(/(?:getApp|launch)\(\s*["'`]([^"'`]+)["'`]/);
+      if (m) return m[1];
+    }
+    if (str(a.session)) return str(a.session);
+    if (includeTool && str(a.tool)) return str(a.tool);
+    return '';
+  }
+
+  function screenTargetHint(a, compact) {
+    let hint = rawScreenTarget(a, compact);
+    if (!hint && Array.isArray(a.steps)) {
+      for (const raw of a.steps) {
+        hint = rawScreenTarget(screenStepObject(raw), compact, false);
+        if (hint) break;
       }
     }
-    if (surface === 'browser') return tr('正在操作浏览器');
-    if (surface === 'desktop') return tr('正在操作桌面');
-    return null;
+    return hint;
+  }
+
+  function screenTargetText(a) {
+    const hint = screenTargetHint(a, true);
+    return hint ? truncate(hint, 20) : '';
   }
 
   /** A short hint of what the action targets: an app, a key, a URL or typed text. */
   function screenTarget(args) {
-    const a = args || {};
-    const hint = a.app_name || a.name || a.bundle_id || a.url || a.keys || a.key || (a.text ? `“${truncate(a.text, 30)}”` : '') || (a.menu_path ? [].concat(a.menu_path).join(' › ') : '');
+    const a = screenArgsObject(args);
+    if (!a) return '';
+    const hint = screenTargetHint(a, false);
     return hint ? ` <span class="muted">${esc(truncate(String(hint), 60))}</span>` : '';
+  }
+
+  function screenActivity(tool, args) {
+    const pair = screenActionPair(tool);
+    if (!pair) return null;
+    const a = screenArgsObject(args);
+    if (!a) return null;
+    const target = screenTargetText(a);
+    const withTarget = (text) => (target ? tr('{0}（{1}）', [text, target]) : text);
+
+    if (tool === 'run_steps') {
+      if (!Array.isArray(a.steps) || !a.steps.length) return null;
+      let surface = null;
+      let count = 0;
+      const names = new Set();
+      for (const raw of a.steps) {
+        const step = screenStepObject(raw);
+        if (!step || !step.tool) continue; // a check-only step does not choose a surface
+        if (!screenActionPair(step.tool)) return null;
+        const s = screenSurface(step.tool);
+        if (!s) continue;
+        if (surface && surface !== s) return null;
+        surface = s;
+        count += 1;
+        names.add(step.tool);
+      }
+      if (!surface) return null;
+      const prefix = surface === 'browser' ? tr('正在操作浏览器') : tr('正在操作桌面');
+      const action = names.size === 1 ? screenActionPair([...names][0])[0] : tr('正在执行 {0} 步', [count]);
+      return `${prefix} · ${withTarget(action)}`;
+    }
+
+    if (tool === 'run_script') {
+      return `${tr('正在操作桌面')} · ${withTarget(pair[0])}`;
+    }
+
+    const surface = screenSurface(tool);
+    if (!surface) return withTarget(pair[0]);
+    const prefix = surface === 'browser' ? tr('正在操作浏览器') : tr('正在操作桌面');
+    if (surface === 'browser' || SCREEN_OBSERVE_TOOLS.has(tool)) {
+      return `${prefix} · ${withTarget(pair[0])}`;
+    }
+    return withTarget(pair[0]);
   }
 
   // ---- Sub-agents -------------------------------------------------------------
@@ -1212,6 +1375,11 @@
     card.querySelectorAll('[data-memory-add]').forEach((add) => add.remove());
   }
 
+  /** Codex appends diagnostics such as ", url: …, cf-ray: …" to provider errors. */
+  function stripErrorDiagnostics(text) {
+    return String(text || '').replace(/(?:,\s*(?:url|cf-ray):\s*[^,\s]+)+\s*$/i, '').trim();
+  }
+
   /** codex wraps provider errors as "unexpected status 402 Payment Required: <message>, url: <url>". */
   /**
    * Turn a provider error into something a person can act on.
@@ -1244,6 +1412,9 @@
       }
       return tr('当前该模型算力紧张，请稍后再试。');
     }
+    if (/所有渠道均不可用|model_unavailable/i.test(raw)) {
+      return tr('当前模型暂时不可用，请稍后重试。');
+    }
     if (/safety_limit_exceeded|对话涉及敏感内容|finish_reason:\s*SAFETY/i.test(raw)) {
       return tr('对话涉及敏感内容，建议更换话题');
     }
@@ -1265,14 +1436,14 @@
       return tr('请求太频繁被限流了，稍等一会儿再试。');
     }
 
-    const m = /^unexpected status (\d+)[^:]*:\s*([\s\S]*?)(?:,\s*url:\s*\S+)?$/.exec(raw);
-    if (!m) return raw;
-    let text = m[2].trim();
+    const m = /^unexpected status (\d+)[^:]*:\s*([\s\S]*)$/.exec(raw);
+    if (!m) return stripErrorDiagnostics(raw);
+    let text = stripErrorDiagnostics(m[2].trim());
     try {
       const j = JSON.parse(text);
       text = (j.error && (j.error.message || j.error.code)) || j.message || text;
     } catch (_) {}
-    return text || tr("服务返回错误（{0}）", [m[1]]);
+    return stripErrorDiagnostics(text) || tr("服务返回错误（{0}）", [m[1]]);
   }
 
   function truncate(s, n) {
@@ -1485,7 +1656,10 @@
     return node;
   }
 
-  document.addEventListener('cocode:active-thread', ({ detail }) => window.Markdown.transcript.select(detail.id));
+  document.addEventListener('cocode:active-thread', ({ detail }) => {
+    activityBodies = new WeakMap();
+    window.Markdown.transcript.select(detail.id);
+  });
 
   function liveReplySignatures(previous) {
     const signatures = new Map();
@@ -1499,14 +1673,18 @@
   }
 
   function markdownNode(text, { itemId, streaming = false, fade = false, previousHtml } = {}) {
-    const html = window.Markdown.transcript.get(text || '', streaming, itemId);
+    const progress = streaming ? {} : null;
+    const html = window.Markdown.transcript.get(text || '', streaming, itemId, progress);
     if (!streaming && previousHtml === html) {
       const shell = h('div.md');
       shell.__sig = html;
       shell.__shell = true;
       return shell;
     }
-    const node = h('div.md', { html });
+    const prefix = previousHtml !== undefined && progress?.reuse;
+    const node = h('div.md', { html: prefix ? html.slice(prefix.html.length) : html });
+    if (prefix) node.__prefix = prefix;
+    if (progress?.prefix) node.__stable = progress.prefix;
     // A faded copy has a different shape from a plain one, so it needs its own
     // signature: otherwise morph would skip the swap and leave the spans behind
     // once the reply is final.
@@ -1583,19 +1761,27 @@
     for (const key of ['_pace', '_rpace']) {
       const p = item[key];
       if (!p || !p.active) continue;
+      if (frames.hidden || document.hidden) {
+        p.active = false;
+        pacing.delete(p);
+        continue;
+      }
       p.item = item;
       pacing.add(p);
       any = true;
     }
     if (any && !paceFrame) {
       paceLast = 0;
-      paceFrame = requestAnimationFrame(paceStep);
+      paceFrame = frames.requestAnimationFrame(paceStep);
     }
   }
 
   function startPace(item, key, before, tick, opts) {
-    if (window.UI.motionReduced()) {
-      if (item[key]) item[key].active = false;
+    if (frames.hidden || document.hidden || window.UI.motionReduced()) {
+      if (item[key]) {
+        item[key].active = false;
+        pacing.delete(item[key]);
+      }
       return;
     }
     if (!item[key] || !item[key].active) item[key] = { active: true, shown: before, acc: 0, item, tick, ...opts };
@@ -1628,6 +1814,16 @@
     return pacing.size > 0;
   }
 
+  function finishPacing() {
+    if (paceFrame) frames.cancelAnimationFrame(paceFrame);
+    paceFrame = 0;
+    for (const p of pacing) {
+      p.active = false;
+      p.tick();
+    }
+    pacing.clear();
+  }
+
   /** Show everything at once: a turn that was stopped or failed should not keep typing. */
   function paceFlush(turn) {
     for (const item of turn.items) {
@@ -1641,7 +1837,7 @@
     if (!paceLast) paceLast = now;
     const dt = now - paceLast;
     if (dt < PACE_TICK_MS) {
-      paceFrame = requestAnimationFrame(paceStep);
+      paceFrame = frames.requestAnimationFrame(paceStep);
       return;
     }
     paceLast = now;
@@ -1670,18 +1866,16 @@
         pacing.delete(p);
       }
     }
-    if (pacing.size) paceFrame = requestAnimationFrame(paceStep);
+    if (pacing.size) paceFrame = frames.requestAnimationFrame(paceStep);
   }
 
   /*
    * Words fade in as they arrive.
    *
    * Only the last block of the reply is touched, and each text node in it is cut
-   * into spans (a token owns the whitespace before it). The spans must exist in
-   * the freshly rendered copy too: morph pairs children by position, so the
-   * words already on screen keep their span — and their finished animation —
-   * while only a newly appended span plays the entrance. Cutting the text up
-   * only on the live node would be undone by the next morph and replay it all.
+   * into spans (a token owns the whitespace before it). Formatted blocks are
+   * paired by morph; plain paragraphs can update their live spans directly.
+   * Only a newly appended span plays the entrance.
    */
   const FADE_SIG = '\u0001fade';
   const FADE_SKIP = '.code-block, .md-table-wrap, .md-diagram, pre, img, svg, hr';
@@ -1712,6 +1906,10 @@
       if (count > FADE_MAX_SPANS) return false;
       cuts.push([n, tokens]);
     }
+    if (block.localName === 'p' && cuts.length === 1 && block.firstChild === cuts[0][0] && !block.firstChild.nextSibling) {
+      block.__fadeTokens = cuts[0][1];
+      return true;
+    }
     for (const [n, tokens] of cuts) {
       const frag = document.createDocumentFragment();
       for (const t of tokens) frag.appendChild(h('span.tok', { text: t }));
@@ -1720,13 +1918,28 @@
     return cuts.length > 0;
   }
 
+  /*
+   * Copy, then the check draws itself in. The class is dropped and re-added on
+   * every click so a double click replays the animation instead of sitting on a
+   * finished one; both icons stay in the DOM so the swap can cross-fade.
+   */
   function copyButton(getText) {
-    const btn = h('button.mini-btn', { type: 'button', title: tr('复制'), html: icon('copy') });
+    const btn = h('button.mini-btn.copy-btn', {
+      type: 'button',
+      title: tr('复制'),
+      html: `${icon('copy', 'ic-copy')}<svg class="ic ic-check" viewBox="0 0 24 24"><path pathLength="1" d="M5 12.5 10 17 19 7"/></svg>`
+    });
+    let back = 0;
     on(btn, 'click', async () => {
       await window.agent.copy(getText());
-      btn.innerHTML = icon('check');
-      setTimeout(() => {
-        btn.innerHTML = icon('copy');
+      clearTimeout(back);
+      btn.classList.remove('copied');
+      void btn.offsetWidth;
+      btn.classList.add('copied');
+      btn.title = tr('已复制');
+      back = setTimeout(() => {
+        btn.classList.remove('copied');
+        btn.title = tr('复制');
       }, 1200);
     });
     return btn;
@@ -1952,7 +2165,7 @@
       if (meta.codex_approval_kind === 'mcp_tool_call') {
         // codex asks before an MCP tool call through an empty form.
         const tool = ((p.message || '').match(/tool "([^"]+)"/) || [])[1] || '';
-        const screen = isScreenServer(p.serverName) && SCREEN_ACTIONS[tool];
+        const screen = isScreenServer(p.serverName) && screenActionPair(tool);
         title = screen ? tr("屏幕操控：是否允许{0}？", [screen[0].replace(/^正在/, '')]) : tr("是否允许「{0}」使用工具 {1}？", [p.serverName, tool]);
         const params = (meta.tool_params_display || []).map((x) => `${x.display_name || x.name} = ${typeof x.value === 'string' ? x.value : JSON.stringify(x.value)}`);
         detail = params.length ? `<pre class="cmd-output">${esc(params.join('\n').slice(0, 600))}</pre>` : '';
@@ -2218,6 +2431,7 @@
     // them in one paragraph made a running command read as the last sentence of
     // the thought ("... Maybe 正在运行 ..."), which is what looked stacked.
     const buildTrail = () => {
+      forgetBodies(items);
       // A finished turn whose last section is work ends on a status line, not
       // on a place to read thoughts: leaving its tail on screen put a block of
       // reasoning under the final reply. Clicking still opens the full record.
@@ -2397,6 +2611,7 @@
     items.forEach((item, i) => {
       flushPending(i);
       if (item.type === 'userMessage') {
+        if (isInternalContextMessage(userText(item))) return;
         sections.push({ kind: 'user', item });
         work = null;
       } else if (item.type === 'agentMessage') {
@@ -2427,17 +2642,15 @@
       }
     });
     flushPending(Infinity);
-    // No public prose before tool use: show the actual public activity, not
-    // sentences inferred from a thinking block. Never synthesize a chat item.
+    // No public prose before tool use: show an explicit plan step, never
+    // sentences inferred from a thinking block or a repeat of the live work
+    // header (which already names the tool activity and any blocking prompt).
     const activeWork = sections.at(-1);
     if (running && tview.meta?.engine === 'claude' && activeWork?.kind === 'work'
         && sections.at(-2)?.kind !== 'answer') {
       const tool = activeWork.items.findLast(it => CLAUDE_TOOL_ITEMS.has(it.type));
-      if (tool) {
-        const step = turn.plan?.plan?.find(s => s.status === 'inProgress' && typeof s.step === 'string' && s.step.trim());
-        const status = blockingActivity(turn, tview) || step?.step || workGroupSummary([tool]);
-        if (status) sections.splice(-1, 0, { kind: 'publicProgress', toolId: tool.id, status });
-      }
+      const step = turn.plan?.plan?.find(s => s.status === 'inProgress' && typeof s.step === 'string' && s.step.trim());
+      if (tool && step?.step) sections.splice(-1, 0, { kind: 'publicProgress', toolId: tool.id, status: step.step });
     }
 
     // A turn that is still running after its last message shows a quiet
@@ -2492,7 +2705,10 @@
     for (const sec of sections) {
       if (compact && isProcess(sec)) {
         appendProcessToggle();
-        if (!processOpen) continue;
+        if (!processOpen) {
+          if (sec.kind === 'work') forgetBodies(sec.items);
+          continue;
+        }
       }
       if (sec.kind === 'publicProgress') {
         node.appendChild(h('div.work-status.public-progress', {
@@ -2530,7 +2746,7 @@
         const draining = isDraining(sec.item);
         const streaming = (sec === writing && sec.item.status !== 'completed') || draining;
         const isLast = sec === lastAnswer;
-        if (!streaming && previous) replySignatures ??= liveReplySignatures(previous);
+        if (previous) replySignatures ??= liveReplySignatures(previous);
         node.appendChild(agentMessage(sec.item, {
           final: !streaming,
           streaming,
@@ -2655,9 +2871,9 @@
       }
       s.scrollTop += Math.max(1, delta * easeShare(0.25, now - last));
       last = now;
-      followFrame = requestAnimationFrame(step);
+      followFrame = frames.requestAnimationFrame(step);
     };
-    followFrame = requestAnimationFrame(step);
+    followFrame = frames.requestAnimationFrame(step);
   }
 
   /**
@@ -2761,9 +2977,107 @@
     if (pending) pending.classList.remove('pending');
   }
 
-  function renderAll(tview, hooks) {
+  // Keep one stable element per chapter for scroll anchoring, navigation and
+  // notifications. Only the nearby chapters need Markdown, actions and images.
+  const turnHeights = new WeakMap();
+  const rowTurns = new WeakMap();
+  let viewport = null;
+
+  function closeViewport() {
+    viewport?.observer.disconnect();
+    viewport = null;
+  }
+
+  document.addEventListener('cocode:active-thread', (event) => {
+    if (viewport && viewport.view.id !== event.detail?.id) closeViewport();
+  });
+
+  function deferTurn(row, turn, height) {
+    const user = turn.items?.find((i) => i.type === 'userMessage' && !isInternalContextMessage(userText(i)));
+    const label = user && parseUserMessage(userText(user)).text;
+    row.dataset.turnSpacer = (label || '').replace(/\s+/g, ' ').trim().slice(0, 90);
+    row.style.height = `${height}px`;
+    row.replaceChildren();
+  }
+
+  function materializeTurn(row) {
+    const turn = rowTurns.get(row);
+    if (!viewport || !turn || !row.isConnected || !row.hasAttribute('data-turn-spacer')) return;
+    const prior = bulkRender;
+    bulkRender = true;
+    try {
+      const node = renderTurn(viewport.view, turn, viewport.hooks, viewport.paint);
+      window.UI.fillShells(node);
+      row.replaceChildren(...node.childNodes);
+      row.style.removeProperty('height');
+      delete row.dataset.turnSpacer;
+      followThinkWindows(row, { animate: false });
+    } finally { bulkRender = prior; }
+  }
+
+  function updateViewport(entries, observer) {
+    if (viewport?.observer !== observer || viewport.finding) return;
+    const s = scroller();
+    const top = s.getBoundingClientRect().top;
+    const scroll = s.scrollTop;
+    const selection = window.getSelection();
+    const above = [];
+    const hide = [];
+    const show = [];
+    for (const { target: row, isIntersecting } of entries) {
+      if (!row.isConnected) continue;
+      if (isIntersecting) {
+        if (!row.hasAttribute('data-turn-spacer')) continue;
+        const rect = row.getBoundingClientRect();
+        if (rect.bottom <= top) above.push([row, rect.height]);
+        show.push(row);
+      } else if (!row.hasAttribute('data-turn-spacer') && !row.contains(document.activeElement)
+        && (selection?.isCollapsed !== false || !selection.containsNode(row, true))
+        && !row.querySelector('.approval-card, textarea, .work-body, .activity-body, video, audio, .find-hit')
+        && !row.classList.contains('find-hit')) {
+        const height = row.getBoundingClientRect().height;
+        if (height > 0) hide.push([row, height]);
+      }
+    }
+    for (const [row, height] of hide) {
+      const turn = rowTurns.get(row);
+      turnHeights.set(turn, height);
+      deferTurn(row, turn, height);
+    }
+    for (const row of show) materializeTurn(row);
+    // Replace estimates above the reader without moving the visible text.
+    if (above.length) s.scrollTop = scroll + above.reduce((sum, [row, height]) =>
+      sum + row.getBoundingClientRect().height - height, 0);
+  }
+
+  function prepareFind(active) {
+    if (!viewport || viewport.finding === active) return;
+    viewport.finding = active;
+    viewport.observer.disconnect();
+    for (const row of viewport.rows) {
+      if (active) materializeTurn(row);
+      else viewport.observer.observe(row);
+    }
+  }
+
+  function renderAll(tview, hooks, { prepend = false } = {}) {
     const root = container();
-    root.innerHTML = '';
+    closeViewport();
+    // Pagination inserts missing runs, including gaps after a reconnect.
+    // Keep existing rows in the document so selection and expanded work survive.
+    const kept = new Map();
+    if (prepend) {
+      for (const child of [...root.children]) {
+        const turn = rowTurns.get(child);
+        if (turn) kept.set(turn, child);
+        else child.remove();
+      }
+    } else root.innerHTML = '';
+    let cursor = root.firstChild;
+    const append = (node) => {
+      if (cursor === node) cursor = cursor.nextSibling;
+      else root.insertBefore(node, cursor);
+    };
     bulkRender = true;
     // The welcome screen is an overlay in the same column as the transcript.
     // Opening a conversation hides it, but any other path that paints turns (a
@@ -2775,39 +3089,72 @@
     const welcome = document.getElementById('welcome');
     if (welcome) welcome.hidden = Boolean(tview.turns && tview.turns.length);
     if (tview.meta && tview.meta.parentThreadId) {
-      root.appendChild(h('div.subagent-banner', null,
+      append(h('div.subagent-banner', null,
         h('span', { html: tr("{0}这是一个子智能体的工作记录，它由上级会话派出，完成后把结果交回上级会话。", [icon('agents')]) }),
         h('button.btn.small', { type: 'button', text: tr('返回上级会话'), onclick: () => window.App.openThreadAnywhere(tview.meta.parentThreadId) })));
     }
+    if (tview.historyOnly) {
+      // The engine could not resume this thread (it stays locked or silent).
+      // The transcript above is the copy saved on disk; make that explicit and
+      // leave a way to try again without restarting the whole app.
+      append(h('div.turn-error', null,
+        h('div', { text: tr('引擎还没有恢复这个会话，下面显示的是已保存的历史记录。') }),
+        h('div.row', { style: 'margin-top:10px;gap:8px' },
+          h('button.btn.small', { type: 'button', text: tr('重试'), onclick: () => hooks.retryLoad?.() }))));
+    }
     if (tview.hasMoreBefore) {
-      root.appendChild(h('button.load-more', { type: 'button', text: tr('加载更早的消息'), onclick: hooks.loadMore }));
+      append(h('button.load-more', { type: 'button', text: tr('加载更早的消息'), onclick: hooks.loadMore }));
     }
     let prevModel = null;
     let prevInherited = false;
     const modelOf = modelsForPaint(tview);
     const paint = { formats: {} }; // Fresh each paint, including after a locale or time-zone change.
+    const s = scroller();
+    if (tview.turns.length > 30 && typeof IntersectionObserver === 'function' && s &&
+        /^(auto|scroll)$/.test(getComputedStyle(s).overflowY)) {
+      viewport = { view: tview, hooks, paint, rows: [], finding: false,
+        observer: new IntersectionObserver(updateViewport, { root: s, rootMargin: '900px 0px' }) };
+    }
+    const protectedTurns = new Set([...tview.approvals.values()].map((req) => req.params.turnId));
+    let remaining = tview.turns.length;
     for (const turn of tview.turns) {
       // Where the earlier conversation ends and this one begins (handoff.js).
       if (prevInherited && !turn._inherited) {
-        root.appendChild(h('div.handoff-divider', null,
+        append(h('div.handoff-divider', null,
           h('span', { text: tr('以上是原对话的记录（只读），已在这个新对话里继续') }),
           tview.originId ? h('button.btn.small', { type: 'button', text: tr('打开原对话'), onclick: () => window.App.openThreadAnywhere(tview.originId) }) : null));
       }
       prevInherited = Boolean(turn._inherited);
       const model = modelOf(turn);
-      if (model && prevModel && !sameModel(model, prevModel)) root.appendChild(modelSwitchDivider(prevModel, model));
+      if (model && prevModel && !sameModel(model, prevModel)) append(modelSwitchDivider(prevModel, model));
       if (model) prevModel = model;
-      const node = renderTurn(tview, turn, hooks, paint);
-      window.UI.fillShells(node);
-      root.appendChild(node);
+      remaining--;
+      const defer = viewport && remaining >= 12 && turn.status === 'completed' && !protectedTurns.has(turn.id)
+        && !turn._pendingUser?.length && !turn.items?.some((it) => it._editing || it.type === 'contextCompaction' || peerOf(it));
+      let node = kept.get(turn);
+      if (defer && !node) {
+        node = h('div.turn', { 'data-turn': turn.id });
+        deferTurn(node, turn, turnHeights.get(turn) || 180);
+      } else if (!node || (!defer && node.hasAttribute('data-turn-spacer'))) {
+        node = renderTurn(tview, turn, hooks, paint);
+        window.UI.fillShells(node);
+      }
+      rowTurns.set(node, turn);
+      append(node);
+      if (defer) {
+        viewport.rows.push(node);
+        viewport.observer.observe(node);
+      }
     }
+    while (cursor) { const old = cursor; cursor = cursor.nextSibling; old.remove(); }
     followThinkWindows(root, { animate: false });
     // Approvals that could not be attributed to a loaded turn.
     const orphan = [...tview.approvals.entries()].filter(([, r]) => r.params.turnId && !tview.turns.some((t) => t.id === r.params.turnId));
     for (const [rid, req] of orphan) root.appendChild(approvalCard(rid, req, hooks.decide));
     renderPeerInbox(tview);
+    hooks.refreshIdleCacheTip?.();
     bulkRender = false;
-    scrollToBottom();
+    if (!prepend) scrollToBottom();
   }
 
   function renderPeerInbox(tview, { follow = false } = {}) {
@@ -2866,6 +3213,7 @@
     // Patch in place: replacing the node every streaming tick resets hover,
     // selection and images, which reads as flicker.
     const live = old ? window.UI.morph(old, next) : next;
+    rowTurns.set(live, turn);
     if (!old) {
       window.UI.fillShells(next);
       const root = container();
@@ -2879,7 +3227,7 @@
   // Stop auto-follow as soon as the user scrolls by hand.
   document.addEventListener('DOMContentLoaded', () => {
     scroller().addEventListener('wheel', () => {
-      if (followFrame) cancelAnimationFrame(followFrame);
+      if (followFrame) frames.cancelAnimationFrame(followFrame);
       followFrame = 0;
     }, { passive: true });
   });
@@ -2981,5 +3329,5 @@
     }
   });
 
-  window.ThreadRender = { screenActionLabel, renderAll, rerenderTurn, renderPeerInbox, scrollToBottom, userText, parseUserMessage, friendlyError, pace, paceKick, paceFlush, committedModel, updatePendingSwitch, commitSwitch, paceReasoning, reasoningLength, paceBusy };
+  window.ThreadRender = { screenActionLabel, renderAll, rerenderTurn, renderPeerInbox, materializeTurn, prepareFind, scrollToBottom, userText, parseUserMessage, friendlyError, pace, paceKick, paceFlush, committedModel, updatePendingSwitch, commitSwitch, paceReasoning, reasoningLength, paceBusy, finishPacing };
 })();

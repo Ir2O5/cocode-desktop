@@ -94,6 +94,62 @@ const shells = new BackgroundShells();
   } finally { process.kill = originalKill; }
   console.log('  ok   liveness changes refresh the panel');
 
+  const watch = fs.watch, read = fs.readFileSync, interval = global.setInterval;
+  let onChange, poll, reads = 0;
+  const completed = { id: 'one', command: 'test', started: Date.now(), exitCode: 0 };
+  try {
+    fs.writeFileSync(state, JSON.stringify({ jobs: [completed] }));
+    fs.watch = (_, _options, fn) => { onChange = fn; return { close() {}, on() {} }; };
+    fs.readFileSync = (file, ...args) => {
+      if (file === state) reads++;
+      return read(file, ...args);
+    };
+    global.setInterval = (fn, ms) => {
+      if (ms === 5000) poll = fn;
+      return {};
+    };
+    shells.start();
+    assert.equal(reads, 1);
+    for (let i = 0; i < 120; i++) {
+      onChange('change', 'bg-test.log');
+      poll();
+    }
+    assert.equal(reads, 1, 'idle checks do not parse job history');
+    assert.equal(shells.timer, null, 'log output does not schedule a registry refresh');
+    const external = { id: 'external', pid: 987654, command: 'test', started: Date.now(), exitCode: null };
+    fs.writeFileSync(state, JSON.stringify({ jobs: [completed, external] }));
+    alive = true;
+    process.kill = (pid, signal) => {
+      assert.strictEqual(signal, 0);
+      assert.strictEqual(pid, external.pid);
+      if (!alive) throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+      return true;
+    };
+    poll();
+    assert.ok(shells.lastKey.includes(':running:'), 'a missed watch is picked up by the safety poll');
+    const activeReads = reads;
+    poll();
+    assert.equal(reads, activeReads, 'a live PID alone needs no JSON parse');
+    alive = false;
+    poll();
+    assert.ok(shells.lastKey.includes(':stopped:'), 'a dead PID refreshes even with no file changes');
+    fs.writeFileSync(state, '{');
+    poll();
+    assert.ok(shells.lastKey.includes(':stopped:'), 'a partial file does not clear the panel');
+    fs.writeFileSync(state, JSON.stringify({ jobs: [completed] }));
+    poll();
+    assert.ok(!shells.lastKey.includes('external'));
+    onChange('rename', 'jobs.json');
+    assert.ok(shells.timer);
+  } finally {
+    shells.stop();
+    fs.watch = watch;
+    fs.readFileSync = read;
+    global.setInterval = interval;
+    process.kill = originalKill;
+  }
+  console.log('  ok   unchanged registries stay cold; missed changes and silent exits are recovered');
+
   const plugin = fs.readFileSync(path.join(__dirname, '..', 'src/main/claude-engine/compat/background.mjs'), 'utf-8');
   assert.ok(/jobs\.json/.test(plugin), 'the plugin persists its jobs');
   assert.ok(/sessionID: ctx\.sessionID/.test(plugin), 'a job knows which conversation started it');
@@ -103,7 +159,7 @@ const shells = new BackgroundShells();
   assert.ok(/进程运行中/.test(ui));
   assert.ok(/src="features\/background-tasks\.js"/.test(fs.readFileSync(path.join(__dirname, '..', 'src/renderer/index.html'), 'utf-8')));
   console.log('  ok   plugin persistence, adoption, and the running-process UI are wired');
-  console.log('\n5 passed, 0 failed');
+  console.log('\n6 passed, 0 failed');
 })().catch((err) => {
   console.log(`  FAIL ${err.message}`);
   console.log('\n0 passed, 1 failed');

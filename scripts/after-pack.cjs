@@ -6,6 +6,7 @@ const { auditResources, enforce } = require('./release/privacy.cjs');
 const { enforceCacheIntegrity } = require('./release/cache-integrity.cjs');
 const { copyScreenBundle } = require('./release/screen-bundle.cjs');
 const { copyClaudeBundle } = require('./release/claude-bundle.cjs');
+const { copyCuaMod } = require('./release/cua-mod.cjs');
 
 /**
  * electron-builder skips signing when no Developer ID is available, and macOS
@@ -22,6 +23,7 @@ exports.default = async function afterPack(context, { copyClaude = copyClaudeBun
   enforce(auditResources(context.packager.projectDir, resources));
   enforceCacheIntegrity(context.packager.projectDir, resources);
   await copyScreenBundle(context, resources);
+  await copyCuaMod(context, resources);
   await copyClaude(context, resources);
   // Plist edits and codesign only make sense for a macOS bundle built on a Mac.
   // Windows and Linux targets built from this Mac must be left alone: there is

@@ -95,8 +95,25 @@ test('web boxes are draggable, resizable, scroll with their element and stay edi
   assert.ok(PANEL.includes('window.__cocodeAnnot.nextChange'));
   assert.ok(PANEL.includes('window.__cocodeAnnot.restore'));
   assert.ok(PANEL.includes('function syncWebAnnotations('));
+  assert.ok(PANEL.includes('function clearWebBox('));
+  assert.ok(PANEL.includes('function removeWebBox('));
   assert.ok(PANEL.includes('function clearWebAnnotations()'));
   assert.ok(PANEL.includes('function removeWebAnnotation(id)'));
+});
+
+test('annotation mode is self-contained in the page and selects elements like Codex', () => {
+  assert.ok(WEB.includes('function setMode(') && WEB.includes('setMode,'));
+  assert.ok(WEB.includes('mode: () => annotMode'));
+  assert.ok(WEB.includes('function pickElementAt('));
+  assert.ok(WEB.includes('shadowRoot.elementFromPoint'));
+  assert.ok(WEB.includes('DRAG_THRESHOLD = 4'));
+  assert.ok(WEB.includes("kind: 'element'") && WEB.includes("kind: 'region'"));
+  assert.ok(WEB.includes('function describeElement('));
+  assert.ok(WEB.includes('element: a.element || null'));
+  assert.ok(WEB.includes('modeHint: tr('));
+  assert.ok(WEB.includes('.hover-box') && WEB.includes('#0069FB'));
+  assert.ok(!WEB.includes('isMod'), 'Command/Ctrl is no longer the entry gate');
+  assert.ok(!WEB.includes('metaKey'));
 });
 
 test('an annotation by itself is enough to send', () => {
@@ -105,12 +122,38 @@ test('an annotation by itself is enough to send', () => {
   assert.ok(APP.includes('setAnnotationImage,'));
 });
 
-test('the web tip is offered once on the first real page and can be dismissed', () => {
-  assert.ok(PANEL.includes("const WEB_TIP_KEY = 'cocode:web-annot-tip-seen:v2';"));
+test('the web tip points at the toolbar button once on the first real page', () => {
+  assert.ok(PANEL.includes("const WEB_TIP_KEY = 'cocode:web-annot-tip-seen:v3';"));
   assert.ok(PANEL.includes('function maybeWebTip('));
   assert.ok(PANEL.includes("if (!/^(https?|file):/i.test(tab.url)) return;"));
+  assert.ok(PANEL.includes('点击浏览器工具栏的批注图标'));
+  assert.ok(!PANEL.includes('按住 {0} 左键拖动'));
   assert.ok(PANEL.includes('localStorage.setItem(WEB_TIP_KEY'));
   assert.ok(PANEL.includes('maybeWebTip(pane, tab);'));
+});
+
+test('the browser toolbar annotation button toggles page mode and tracks Escape', () => {
+  assert.ok(PANEL.includes('button.mini-btn.browser-annot'));
+  assert.ok(PANEL.includes("title: tr('网页批注')"));
+  assert.ok(PANEL.includes("'aria-pressed': 'false'"));
+  assert.ok(PANEL.includes("tr('退出批注模式')"));
+  assert.ok(PANEL.includes('function syncAnnotButton('));
+  assert.ok(PANEL.includes('function applyAnnotMode('));
+  assert.ok(PANEL.includes('view.executeJavaScript(`window.__cocodeAnnot.setMode(${JSON.stringify(next)})`, true)'));
+  assert.ok(PANEL.includes("window.__cocodeAnnot.setMode(true)"));
+  assert.ok(PANEL.includes('syncAnnotButton(tab)'));
+});
+
+test('element annotations keep their metadata through panel and app', () => {
+  assert.ok(PANEL.includes("kind: e.kind || 'region'"));
+  assert.ok(PANEL.includes('element: e.element || null'));
+  assert.ok(PANEL.includes('Boolean(state && state.mode)'));
+  assert.ok(APP.includes("targetKind: w.kind === 'element' ? 'element' : 'region'"));
+  assert.ok(APP.includes('element: w.element || null'));
+  assert.ok(APP.includes('function webElementInfo('));
+  assert.ok(APP.includes("'tag', 'role', 'name', 'selector', 'path', 'text'"));
+  assert.ok(APP.includes("tr('目标元素信息：{0}', [JSON.stringify(el)])"));
+  assert.ok(!APP.includes('el.value'));
 });
 
 test('the file preview note box asks for a note without an example', () => {

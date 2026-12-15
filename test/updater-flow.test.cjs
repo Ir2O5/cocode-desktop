@@ -41,11 +41,12 @@ function fixture(kind = 'mac') {
       return { stdout: command.includes('PlistBuddy') ? '1.1.0\n' : '' };
     }
   });
-  updater.latest = { version: '1.1.0', platforms: { [PLATFORM_KEY]: kind === 'win' ? '/update.exe' : '/update.dmg' } };
+  const data = Buffer.alloc(kind === 'win' ? 10 * 1024 * 1024 : 16);
+  if (kind === 'win') data.write('MZ');
+  updater.latest = { version: '1.1.0', platforms: { [PLATFORM_KEY]: kind === 'win' ? '/update.exe' : '/update.dmg' },
+    sha256: { [PLATFORM_KEY]: require('crypto').createHash('sha256').update(data).digest('hex') } };
   updater._download = async (_url, file) => {
     roots.add(path.dirname(file));
-    const data = Buffer.alloc(kind === 'win' ? 10 * 1024 * 1024 : 16);
-    if (kind === 'win') data.write('MZ');
     fs.writeFileSync(file, data);
     updater.downloadedBytes = 16;
     updater.totalBytes = 16;
@@ -327,9 +328,9 @@ test('real loopback downloads report bytes, reject broken bodies and reset redir
     setTimeout(() => req.url === '/cut' ? res.destroy() : res.end('5678'), 20);
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  f.updater.deps.httpGet = http.get;
+  f.updater.deps.httpGet = (url, opts, cb) => http.get(`http://127.0.0.1:${server.address().port}${new URL(url).pathname}`, opts, cb);
   f.updater._download = Updater.prototype._download;
-  const base = `http://127.0.0.1:${server.address().port}`;
+  const base = f.updater.deps.getServer();
   const file = path.join(f.dir, 'download');
   f.updater._phase('downloading', 0);
   try {
@@ -410,6 +411,17 @@ test('a recorded Windows installer failure skips the grace period and offers a m
   assert.match(state.error, /退出码 2，可能是旧版卸载失败/);
   assert.doesNotMatch(state.error, /update helper started/);
   assert.ok(!fs.existsSync(tmp), 'staging is reclaimed only after a terminal failure');
+});
+
+test('restart snapshots permissions before launching the replacement helper', async () => {
+  const f = fixture();
+  await f.updater.install();
+  const calls = [];
+  f.updater.deps.beforeReplace = async () => { calls.push('snapshot'); };
+  const launch = f.updater.deps.launch;
+  f.updater.deps.launch = async (...args) => { calls.push('launch'); return launch(...args); };
+  await f.updater.restart();
+  assert.deepEqual(calls, ['snapshot', 'launch']);
 });
 
 (async () => {

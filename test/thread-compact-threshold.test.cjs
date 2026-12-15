@@ -138,17 +138,6 @@ test('app.js: resume carries the thread id, queued work waits for the compaction
   assert.ok(/!compacting && \(S\.queues\.get\(threadId\)/.test(app));
 });
 
-test('DeepSeek long-context hint: only when the point in force is past the cliff', () => {
-  const { ring } = load();
-  // 1M window -> 950K usable; 80% = 760K, past the 350K cliff.
-  const early = ring.longContextHint('Deepseek-v4.1-flash', 20000, 760000);
-  assert.match(early, /偏高/);
-  assert.match(early, /死循环和复读/);
-  assert.match(early, /调到 30%/, '30% of 950K = 285K is the highest preset under 350K');
-  assert.match(ring.longContextHint('Deepseek-v4.1-flash', 360000, 760000), /CoCode 不会自动压缩/, 'past the cliff: the existing warning');
-  assert.strictEqual(ring.longContextHint('Deepseek-v4.1-flash', 20000, 285000), '', 'a low point needs no hint');
-  assert.strictEqual(ring.longContextHint('GLM-5', 20000, 760000), '', 'other models get no hint');
-});
 
 let failed = 0;
 for (const [n, f] of tests) {

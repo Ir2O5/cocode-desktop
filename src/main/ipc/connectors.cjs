@@ -59,38 +59,6 @@ function explainedRow(raw, servers) {
 const STATUS_PARAMS = { detail: 'full', limit: 100 };
 
 /**
- * Read [mcp_servers.*] tables from a TOML file without pulling in a parser.
- * Only the fields the connectors page shows are kept; values stay strings.
- * @returns {{ name: string, transport: string, command?: string, url?: string, enabled: boolean }[]}
- */
-function readMcpTables(file) {
-  let text = '';
-  try { text = fs.readFileSync(file, 'utf-8'); } catch (_) { return []; }
-  const out = [];
-  let cur = null;
-  for (const raw of text.split(/\r?\n/)) {
-    const line = raw.trim();
-    if (!line || line.startsWith('#')) continue;
-    const head = line.match(/^\[mcp_servers\.(?:"([^"]+)"|([A-Za-z0-9_.-]+))\]$/);
-    if (head) {
-      cur = { name: head[1] || head[2], transport: 'stdio', enabled: true };
-      out.push(cur);
-      continue;
-    }
-    if (line.startsWith('[')) { cur = null; continue; }
-    if (!cur) continue;
-    const kv = line.match(/^([A-Za-z0-9_]+)\s*=\s*(.+)$/);
-    if (!kv) continue;
-    const quoted = kv[2].trim().match(/^"(.*)"$/);
-    const value = quoted ? quoted[1] : kv[2].trim();
-    if (kv[1] === 'command') cur.command = value;
-    else if (kv[1] === 'url') { cur.url = value; cur.transport = 'http'; }
-    else if (kv[1] === 'enabled') cur.enabled = value !== 'false';
-  }
-  return out;
-}
-
-/**
  * @param {object} deps
  * @param {(channel: string, fn: Function) => void} deps.handle  wrapped ipcMain.handle
  * @param {import('../engine.cjs').Engine} deps.engine
@@ -108,11 +76,49 @@ function registerConnectorIpc({ handle, engine, send, nativeTools }) {
     });
   }
 
+  const CONFIG_FILE = path.join(CODEX_HOME, 'config.toml');
+  const OVERLAY_FILE = path.join(CODEX_HOME, 'config.user.toml');
+
   /** Rewrite config.toml and, when codex is up, reload its MCP servers. */
   async function reloadMcp() {
     engine.writeConfig();
-    if (engine.state.status === 'ready') await engine.request('config/mcpServer/reload', {}, 30000).catch(() => {});
+    // Names only: never log env values or tokens. This is the line support can
+    // ask for when a hand-written server "does not appear".
+    const names = (loadSettings().mcpServers || []).map((s) => s && s.name).filter(Boolean);
+    console.log(`[mcp] reload (${names.length}): ${names.join(', ') || '(none)'}`);
+    if (engine.state.status === 'ready') {
+      await engine.request('config/mcpServer/reload', {}, 30000).catch((err) => console.error('[mcp] reload failed:', err.message));
+    }
   }
+
+  // The settings page shows these paths: two Codex-based products on one Mac
+  // otherwise look identical, and a hand edit to the wrong file is invisible.
+  handle('mcp:paths', () => ({
+    codexHome: CODEX_HOME,
+    configFile: CONFIG_FILE,
+    userOverlayFile: OVERLAY_FILE
+  }));
+
+  handle('mcp:open', async (target) => {
+    const p = String(target || '');
+    const allowed = new Set([CODEX_HOME, CONFIG_FILE, OVERLAY_FILE]);
+    if (!allowed.has(p)) throw new Error(t('不允许打开这个路径'));
+    if (!fs.existsSync(p)) {
+      // The overlay is created on first launch only when the user has settings;
+      // open it here so "where do I put my MCP server?" has an answer even then.
+      if (p !== OVERLAY_FILE) throw new Error(t('这个文件还没有生成，请先启动一次引擎'));
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      fs.writeFileSync(p, '# User settings and MCP servers. Appended to config.toml at launch.\n', { mode: 0o600 });
+    }
+    const err = await require('electron').shell.openPath(p);
+    if (err) throw new Error(err);
+    return true;
+  });
+
+  handle('mcp:reload', async () => {
+    await reloadMcp();
+    return { servers: (loadSettings().mcpServers || []).map((s) => s && s.name).filter(Boolean) };
+  });
 
   /**
    * Make sure the enabled connectors have a Node.js to run on. Never throws:
@@ -243,34 +249,6 @@ function registerConnectorIpc({ handle, engine, send, nativeTools }) {
     const res = await engine.request('mcpServerStatus/list', STATUS_PARAMS, 60000);
     const servers = loadSettings().mcpServers;
     return (res.data || []).map((row) => explainedRow(row, servers));
-  });
-
-  // What config.toml actually contains, including servers this page does not
-  // own (built-ins and config.user.toml entries). Read-only in the UI: the file
-  // is regenerated on every launch, and config.user.toml is appended verbatim.
-  handle('mcp:inspect', () => {
-    const configPath = path.join(CODEX_HOME, 'config.toml');
-    const userConfigPath = path.join(CODEX_HOME, 'config.user.toml');
-    const mine = new Set((loadSettings().mcpServers || []).map((s) => s.name));
-    const overlay = readMcpTables(userConfigPath).filter((s) => !mine.has(s.name));
-    const overlayNames = new Set(overlay.map((s) => s.name));
-    const builtin = readMcpTables(configPath)
-      .filter((s) => !mine.has(s.name))
-      .map((s) => ({ ...s, source: overlayNames.has(s.name) ? 'user' : 'builtin' }));
-    const seen = new Set(builtin.map((s) => s.name));
-    return {
-      configPath,
-      userConfigPath,
-      servers: [...builtin, ...overlay.filter((s) => !seen.has(s.name)).map((s) => ({ ...s, source: 'user' }))]
-    };
-  });
-
-  // Re-run config generation and codex's own MCP reload, without restarting the
-  // app-server: `config/mcpServer/reload` re-reads the file those servers came from.
-  handle('mcp:reload', async () => {
-    await reloadMcp();
-    const names = (loadSettings().mcpServers || []).filter((s) => s.enabled !== false).map((s) => s.name);
-    return { ok: true, servers: names, configPath: path.join(CODEX_HOME, 'config.toml') };
   });
 
   // 企业微信 one-click: download the official CLI, show its QR code, and once the

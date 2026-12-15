@@ -11,6 +11,7 @@ const { CONFIG_DIR, ensureDir, writeFileAtomic } = require('./paths.cjs');
  * Prompt files are replace-in-place:
  *   prompts/system.md          shared agent rules, all models
  *   prompts/models/<family>.md model-specific notes (tool dialect, habits)
+ *   prompts/models/<family>/<model ID>.md complete notes for one model
  *   prompts/cobot.md           CoBot-only behavior, independent of mounts
  *
  * A missing user file means the bundled default is used. Deleting it (the
@@ -62,12 +63,6 @@ function isUnmodifiedCopy(file) {
   try { return digest(fs.readFileSync(file)) === expected; } catch (_) { return false; }
 }
 
-function rememberCopy(file, source) {
-  const state = copyState();
-  state.files[copyKey(file)] = digest(fs.readFileSync(source));
-  saveCopyState(state);
-}
-
 function forgetCopy(file) {
   const state = copyState();
   if (!state.files[copyKey(file)]) return;
@@ -86,53 +81,22 @@ function userOverride(file) {
  * untouched copy is refreshed when the bundled prompt changed, so opening it
  * in an editor shows exactly what the model would receive.
  */
-function syncCopy(file, source) {
-  if (!source || !fs.existsSync(source)) return false;
-  if (!fs.existsSync(file)) {
-    fs.copyFileSync(source, file);
-    rememberCopy(file, source);
-    return true;
-  }
-  if (isUnmodifiedCopy(file)) {
-    const sourceBuf = fs.readFileSync(source);
-    if (digest(fs.readFileSync(file)) !== digest(sourceBuf)) {
-      fs.copyFileSync(source, file);
-      rememberCopy(file, source);
-    }
-  }
-  return true;
-}
-
-// One-shot migration for the Gemini prompt fix (batch folder reads / 64 MB
-// upload limit). Refresh the Gemini copies once, even when the user edited
-// them, and keep a backup beside each file. Bump FORCE_REFRESH_ID only when
-// another forced refresh is intended; later releases leave it unchanged, so
-// this overwrite never runs twice.
-const FORCE_REFRESH_ID = 1;
-const FORCED_GEMINI_COPIES = [
-  ['models/gemini.md', 'gemini.md'],
-  ['models/gemini.base.md', 'gemini.core.md']
-];
-
-function forceRefreshGeminiCopies() {
+function syncCopies(files) {
   const state = copyState();
-  if (state.forcedRefresh === FORCE_REFRESH_ID) return false;
   let changed = false;
-  for (const [copy, builtin] of FORCED_GEMINI_COPIES) {
-    const file = path.join(USER_DIR, copy);
-    const source = path.join(BUILTIN_MODELS, builtin);
-    if (!fs.existsSync(file) || !fs.existsSync(source)) continue;
-    const sourceBuf = fs.readFileSync(source);
-    if (digest(fs.readFileSync(file)) !== digest(sourceBuf)) {
-      fs.copyFileSync(file, `${file}.bak-forced-${FORCE_REFRESH_ID}`);
-      fs.copyFileSync(source, file);
-      changed = true;
+  for (const [file, text] of files) {
+    const key = copyKey(file);
+    const next = digest(text);
+    if (fs.existsSync(file)) {
+      const current = digest(fs.readFileSync(file));
+      if (current !== state.files[key] || current === next) continue;
     }
-    state.files[copy] = digest(sourceBuf);
+    ensureDir(path.dirname(file));
+    writeFileAtomic(file, text, 0o600);
+    state.files[key] = next;
+    changed = true;
   }
-  state.forcedRefresh = FORCE_REFRESH_ID;
-  saveCopyState(state);
-  return changed;
+  if (changed) saveCopyState(state);
 }
 
 function mounted(settings, id) {
@@ -173,9 +137,44 @@ function modelPrompt(builtinName, userId, settings) {
     ?? '';
 }
 
+// A provider prefix is a route, not a directory. Only known snapshots and
+// effort suffixes alias a named model; future siblings must not inherit edits.
+function promptModelId(family, slug) {
+  const name = String(slug || '').normalize('NFKC').trim()
+    .replace(/(^|[/:])official\/(?=gemini-)/i, '$1official-').split(/[/:]/).pop().trim();
+  if (!/^[a-z0-9][a-z0-9._-]{0,126}[a-z0-9]$/i.test(name) || !family.match.test(name)) return '';
+  const key = name.toLowerCase();
+  const ids = Object.keys(family.promptVariants || {});
+  const base = key.replace(/--cocode-effort-\w+$/, '')
+    .replace(/(?:-(?:\d{4}-\d{2}-\d{2}|\d{8}|none|minimal|low|medium|high|xhigh|max|ultra|persistent|fast|tiered|latest))+$/, '')
+    .replace(/^(claude-(?:haiku|sonnet|opus)-\d+)-(\d+)$/, '$1.$2');
+  return ids.find((id) => id.toLowerCase() === key)
+    || ids.find((id) => id.toLowerCase() === base) || name;
+}
+
+function variantText(family, id) {
+  // A channel adapter describes tools in one engine only. Unknown Gemini IDs
+  // use the shared contract until the user supplies a model-specific addition.
+  const common = family.channelAdapter ? '' : fs.readFileSync(builtinFor(family.id, family), 'utf8');
+  const variant = family.promptVariants[id];
+  if (!variant) return common;
+  return [common.trimEnd(), fs.readFileSync(path.join(BUILTIN_MODELS, variant), 'utf8')].filter(Boolean).join('\n\n');
+}
+
+function promptForModel(family, slug, settings) {
+  if (!mounted(settings, family.id)) return '';
+  const id = promptModelId(family, slug);
+  const file = id && path.join(USER_MODELS, family.id, `${id}.md`);
+  return (file ? userOverride(file) : null) ?? variantText(family, id);
+}
+
 /** The opencode channel's prompt. `null` means the mount is switched off. */
-function claudePrompt(settings) {
+function claudePrompt(settings, model = settings?.model) {
   if (!mounted(settings, 'claude')) return null;
+  if (model) {
+    const family = require('./model-profiles.cjs').familyOf(model);
+    if (family.id === 'claude') return promptForModel(family, model, settings);
+  }
   return userOverride(path.join(USER_MODELS, 'claude.md')) ?? read(CLAUDE_CHANNEL) ?? '';
 }
 
@@ -214,6 +213,19 @@ function list(families, settings) {
   }];
   for (const family of families) {
     if (!family.prompt) continue;
+    if (family.promptVariants) {
+      const dir = path.join(USER_MODELS, family.id);
+      const exists = fs.existsSync(dir);
+      entries.push({
+        id: family.id, kind: 'model', label: family.label, perModel: true,
+        hint: '按模型 ID 加载提示词。打开文件夹可单独编辑，删除对应文件即可恢复默认。',
+        path: dir, builtin: builtinFor(family.id, family), exists,
+        customized: exists && fs.readdirSync(dir).some((name) =>
+          name.endsWith('.md') && !isUnmodifiedCopy(path.join(dir, name))),
+        mounted: mounted(settings, family.id)
+      });
+      continue;
+    }
     const userPath = path.join(USER_MODELS, `${family.id}.md`);
     const state = promptState(userPath);
     entries.push({
@@ -239,38 +251,93 @@ function ensureFolder() {
   return USER_DIR;
 }
 
-/** Make sure the editable copy exists and matches the bundled text when untouched. */
-function materialize(id, families) {
-  ensureFolder();
-  let file;
-  let source;
+function editableFiles(id, families, slugs) {
   if (id === 'system' || id === 'cobot') {
-    file = id === 'cobot' ? USER_COBOT : USER_SYSTEM;
-    source = id === 'cobot' ? BUILTIN_COBOT : BUILTIN_SYSTEM;
-  } else {
-    const family = families.find((f) => f.id === id);
-    if (!family || !family.prompt) throw new Error(`unknown prompt: ${id}`);
-    file = path.join(USER_MODELS, `${id}.md`);
-    source = builtinFor(id, family);
-    if (!source || !fs.existsSync(source)) throw new Error(`no bundled prompt for ${id}`);
+    return [[id === 'cobot' ? USER_COBOT : USER_SYSTEM,
+      fs.readFileSync(id === 'cobot' ? BUILTIN_COBOT : BUILTIN_SYSTEM, 'utf8')]];
   }
-  syncCopy(file, source);
-  return file;
+  const family = families.find((f) => f.id === id);
+  if (!family || !family.prompt) throw new Error(`unknown prompt: ${id}`);
+  if (family.promptVariants) {
+    const ids = new Set(Object.keys(family.promptVariants));
+    for (const slug of slugs) {
+      const name = promptModelId(family, slug);
+      if (name) ids.add(name);
+    }
+    return Array.from(ids, (name) => [path.join(USER_MODELS, id, `${name}.md`), variantText(family, name)]);
+  }
+  return [[path.join(USER_MODELS, `${id}.md`), fs.readFileSync(builtinFor(id, family), 'utf8')]];
+}
+
+/** Return an actual directory for split families, a single file otherwise. */
+function materialize(id, families, slugs = []) {
+  const files = editableFiles(id, families, slugs);
+  syncCopies(files);
+  return families.some((f) => f.id === id && f.promptVariants) ? path.join(USER_MODELS, id) : files[0][0];
+}
+
+function allEditableFiles(families, slugs) {
+  const ids = ['system', 'cobot', ...families.filter((f) => f.prompt).map((f) => f.id)];
+  return ids.flatMap((id) => editableFiles(id, families, slugs));
 }
 
 /**
  * Fill the prompt folder with every bundled prompt, so opening it shows the
  * whole set instead of only the files the user happened to edit before.
  */
-function materializeAll(families) {
-  ensureFolder();
-  syncCopy(USER_SYSTEM, BUILTIN_SYSTEM);
-  syncCopy(USER_COBOT, BUILTIN_COBOT);
-  for (const family of families) {
-    if (!family.prompt) continue;
-    syncCopy(path.join(USER_MODELS, `${family.id}.md`), builtinFor(family.id, family));
-  }
+function materializeAll(families, slugs = []) {
+  syncCopies(allEditableFiles(families, slugs));
   return USER_DIR;
+}
+
+// One release migration, not an app-version check. Later launches and updates
+// must preserve edits, even if the generated-copy cache is removed.
+const REFRESH_MARKER = path.join(CONFIG_DIR, 'prompt-model-files-v1.json');
+
+function refreshBundledPrompts(families, slugs = []) {
+  if (fs.existsSync(REFRESH_MARKER)) return;
+  ensureDir(CONFIG_DIR);
+  const files = allEditableFiles(families, slugs);
+  const managed = new Set([COPY_STATE, ...files.map(([file]) => file)]);
+  const checkDir = (dir) => {
+    if (fs.existsSync(dir) && !fs.lstatSync(dir).isDirectory()) throw new Error('Unsafe prompt directory');
+  };
+  checkDir(USER_DIR);
+  checkDir(USER_MODELS);
+  // Previously editable family overrides and optional base layers are retired
+  // into the same backup. Missing files resolve to the bundled defaults.
+  managed.add(path.join(USER_MODELS, 'other.md'));
+  for (const family of families) {
+    if (family.base) managed.add(path.join(USER_MODELS, `${family.id}.base.md`));
+    // Archive any per-ID DeepSeek copies from preview builds, without recreating them.
+    if (!family.promptVariants && family.id !== 'deepseek') continue;
+    managed.add(path.join(USER_MODELS, `${family.id}.md`));
+    const dir = path.join(USER_MODELS, family.id);
+    checkDir(dir);
+    if (!fs.existsSync(dir)) continue;
+    for (const name of fs.readdirSync(dir)) {
+      if (name.endsWith('.md') && promptModelId(family, name.slice(0, -3))) managed.add(path.join(dir, name));
+    }
+  }
+  const originals = [...managed].filter((file) => fs.existsSync(file));
+  if (originals.some((file) => !fs.lstatSync(file).isFile())) throw new Error('Unsafe prompt file');
+  const backup = originals.length ? fs.mkdtempSync(path.join(CONFIG_DIR, 'prompt-backup-')) : null;
+  const archived = [];
+  try {
+    // Keep backups outside the live prompt tree (the catalog hashes it recursively).
+    for (const file of originals) {
+      const dest = path.join(backup, path.relative(USER_DIR, file));
+      ensureDir(path.dirname(dest));
+      fs.renameSync(file, dest);
+      archived.push([file, dest]);
+    }
+    syncCopies(files);
+    writeFileAtomic(REFRESH_MARKER, JSON.stringify({ backup, at: Date.now() }), 0o600);
+  } catch (error) {
+    for (const [file, dest] of archived) fs.renameSync(dest, file);
+    throw error;
+  }
+  return backup;
 }
 
 /** Restore the bundled default by dropping the user override. */
@@ -326,6 +393,7 @@ function readPrompt(id, families, settings) {
   if (id === 'claude') return claudePrompt(settings) ?? '';
   const family = families.find((f) => f.id === id);
   if (!family) return '';
+  if (family.promptVariants) return promptForModel(family, settings?.model, settings);
   return modelPrompt(family.prompt, family.id, settings);
 }
 
@@ -341,12 +409,14 @@ module.exports = {
   saveCobotPrompt,
   subagentPrompt,
   modelPrompt,
+  promptForModel,
+  promptModelId,
   claudePrompt,
   list,
   ensureFolder,
   materialize,
   materializeAll,
-  forceRefreshGeminiCopies,
+  refreshBundledPrompts,
   isUnmodifiedCopy,
   reset,
   readPrompt

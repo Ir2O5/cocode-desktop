@@ -167,7 +167,7 @@
     const voiceSwitch = switchFor(window.Features.voiceInputEnabled(), window.Features.setVoiceInputEnabled);
     voiceSwitch.querySelector('input').setAttribute('aria-label', tr('语音输入'));
     const voiceLang = h('select.text-input.compact-select', { 'aria-label': tr('语音识别语言') },
-      h('option', { value: 'auto', text: tr('跟随系统') }),
+      h('option', { value: 'auto', text: tr('自动识别') }),
       h('option', { value: 'zh', text: tr('中文') }),
       h('option', { value: 'en', text: 'English' }));
     voiceLang.value = window.Features.voiceLanguageSetting?.() || 'auto';
@@ -179,7 +179,7 @@
       h('div.skill-row', null,
         h('div.skill-text', null,
           h('div.setting-label', { text: tr('识别语言') }),
-          h('div.setting-desc', { text: tr('默认跟随系统语言。用中文说话时不要选 English。') })),
+          h('div.setting-desc', { text: tr('默认自动识别中英文等语言，也可以手动指定中文或 English。') })),
         h('div.skill-actions', null, voiceLang))));
     root.append(voice);
 
@@ -359,6 +359,16 @@
         rerender();
       });
       box.appendChild(row(tr('操作确认'), confirming ? tr('智能体操作屏幕前会先征求你的同意，方式见下一行。') : tr('关闭：智能体可以直接完成屏幕操作；付款、输入密码、发送消息等敏感操作仍会先停下来问你。'), confirmSwitch));
+
+      const cursorSwitch = window.Settings.toggle(sc.cursor !== false, async (on) => {
+        try {
+          window.App.settingsChanged(await api.screen.set({ cursor: on }));
+        } catch (err) {
+          toast(err.message, { kind: 'error' });
+        }
+        rerender();
+      });
+      box.appendChild(row(tr('彩色光标'), tr('操作屏幕时在目标位置显示 Cua Driver 自带的彩色光标（按会话配色，可关闭）。'), cursorSwitch));
 
       if (confirming) {
         const seg = h('div.segmented');

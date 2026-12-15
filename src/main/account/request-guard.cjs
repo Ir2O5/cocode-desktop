@@ -131,20 +131,6 @@ function collectImages(root) {
               else if (el.image_url && typeof el.image_url === 'object') el.image_url.url = v;
             } });
           }
-          // Gemini native shapes carry bytes under parts[].inlineData.
-          const inline = el.inlineData || el.inline_data;
-          if (inline && typeof inline === 'object' && typeof inline.data === 'string'
-              && /^image\//i.test(String(inline.mimeType || inline.mime_type || ''))) {
-            const mime = () => inline.mimeType || inline.mime_type;
-            found.push({ arr: node, idx: i, kind: 'inline_data',
-              get: () => `data:${mime()};base64,${inline.data}`,
-              set: (v) => {
-                const m = /^data:([^;]+);base64,([\s\S]*)$/.exec(v);
-                if (!m) return;
-                if ('mimeType' in inline) inline.mimeType = m[1]; else inline.mime_type = m[1];
-                inline.data = m[2];
-              } });
-          }
         }
         visit(el);
       }
@@ -174,17 +160,6 @@ function collectToolOutputs(root) {
     }
     if (node.role === 'tool' && typeof node.content === 'string' && node.content.length > TOOL_OUTPUT_KEEP_CHARS) {
       found.push({ type: 'tool', get content() { return node.content; }, set content(v) { node.content = v; } });
-      return;
-    }
-    // Gemini native tool results: parts[].functionResponse.response.<field>.
-    const fr = node.functionResponse || node.function_response;
-    if (fr && fr.response && typeof fr.response === 'object' && !Array.isArray(fr.response)) {
-      for (const key of Object.keys(fr.response)) {
-        const value = fr.response[key];
-        if (typeof value === 'string' && value.length > TOOL_OUTPUT_KEEP_CHARS) {
-          found.push({ type: 'function_response', get output() { return fr.response[key]; }, set output(v) { fr.response[key] = v; } });
-        }
-      }
       return;
     }
     for (const key of Object.keys(node)) visit(node[key]);
@@ -287,11 +262,9 @@ function shrinkRequest(buffer, contentType, { keepContent = true } = {}) {
     const text = saved
       ? `[image omitted from this request to stay under the upload limit — saved at ${saved}. Call view_image on that path if you need to look again.]`
       : IMAGE_STUB;
-    img.arr[img.idx] = img.kind === 'inline_data'
-      ? { text }
-      : img.kind === 'image_url'
-        ? { type: 'text', text }
-        : { type: 'input_text', text };
+    img.arr[img.idx] = img.kind === 'image_url'
+      ? { type: 'text', text }
+      : { type: 'input_text', text };
     stats.dropped += 1;
   }
 

@@ -17,6 +17,7 @@ const staging = new Set();
 const test = (name, fn) => tests.push({ name, fn });
 let seq = 0;
 const digest = (data) => crypto.createHash('sha256').update(data).digest('hex');
+const mirror = 'https://cocode.oss-cn-hangzhou.aliyuncs.com';
 
 function fixture() {
   const dir = path.join(root, `case-${seq++}`);
@@ -28,7 +29,8 @@ function fixture() {
     isAuto: () => auto, isIdle: () => idle, requestQuit: () => { quits++; },
     installKind: () => 'appimage', send() {}, launch: async () => { launches++; }
   });
-  u.latest = { version: '1.1.0', platforms: { [PLATFORM_KEY]: 'https://bucket.example/CoCode.AppImage' } };
+  u.latest = { version: '1.1.0', platforms: { [PLATFORM_KEY]: `${mirror}/CoCode.AppImage` },
+    sha256: { [PLATFORM_KEY]: digest('prepared') } };
   u._installAppImage = async (url, tmp) => {
     preparations++;
     const file = path.join(dir, 'next');
@@ -51,7 +53,7 @@ test('fresh install defaults on, an explicit opt-out survives normalization', ()
 });
 
 test('automatic URLs use Cloudflare origin; manual URLs keep the fast bucket', () => {
-  const info = { platforms: { [PLATFORM_KEY]: 'https://bucket.example/installer.dmg?token=public' } };
+  const info = { platforms: { [PLATFORM_KEY]: `${mirror}/installer.dmg?version=1` } };
   assert.strictEqual(downloadUrl(info, 'https://site.example', { automatic: true }), 'https://site.example/downloads/installer.dmg');
   assert.strictEqual(downloadUrl(info, 'https://site.example'), info.platforms[PLATFORM_KEY]);
   info.background = { [PLATFORM_KEY]: '/downloads/new.dmg' };
@@ -71,6 +73,33 @@ test('main-process automatic update prepares, launches once and requests quit wi
   assert.strictEqual(f.u.phase, 'restarting');
   await f.u.autoTick();
   assert.strictEqual(f.counts().launches, 1);
+});
+
+test('an incomplete manifest or untrusted download cannot start an install', async () => {
+  const f = fixture();
+  for (const missing of [undefined, '', 'not-a-sha256']) {
+    f.u.latest.sha256[PLATFORM_KEY] = missing;
+    await assert.rejects(f.u.install(), /SHA-256/);
+  }
+  assert.strictEqual(f.counts().preparations, 0);
+  for (const target of ['https://example.invalid/file', `${mirror}:123/file`, 'http://site.example/file', 'https://user@site.example/file']) {
+    for (const automatic of [true, false]) {
+      assert.throws(() => downloadUrl({ url: target }, 'https://site.example', { key: 'mac-arm64', automatic }), /受信任/);
+    }
+  }
+});
+
+test('a downloaded manifest cannot redirect a manual download outside the allowlist', async () => {
+  const f = fixture();
+  let calls = 0;
+  const { EventEmitter } = require('events');
+  f.u.deps.httpGet = (_url, _opts, cb) => {
+    calls++;
+    process.nextTick(() => cb({ statusCode: 302, headers: { location: 'https://third-party.invalid/file' }, resume() {} }));
+    return new EventEmitter();
+  };
+  await assert.rejects(f.u._download(`${mirror}/file`, path.join(f.dir, 'payload')), /受信任/);
+  assert.strictEqual(calls, 1);
 });
 
 test('busy apps may download in the background but never replace or quit', async () => {
@@ -151,7 +180,7 @@ test('manual preparation uses the fast URL and never becomes an automatic restar
   f.u._installAppImage = (url, tmp) => { seen = url; return prepare(url, tmp); };
   await f.u.install();
   await f.u.autoTick();
-  assert.strictEqual(seen, 'https://bucket.example/CoCode.AppImage');
+  assert.strictEqual(seen, `${mirror}/CoCode.AppImage`);
   assert.strictEqual(f.u.pending.automatic, false);
   assert.strictEqual(f.counts().quits, 0);
 });
@@ -292,12 +321,36 @@ test('Windows helper preserves special paths without cmd expansion and keeps /D 
     assert.ok(nsis.includes(`!macro ${hook}\n  !insertmacro cocodeCheckOldUninstall`));
   }
   assert.match(nsis, /MessageBox .*uninstallFailed.* \/SD IDOK\s+SetErrorLevel 2\s+Quit/);
+
+  // Replace electron-builder's two-shot CHECK_APP_RUNNING (which gives up with
+  // "CoCode 无法关闭" while a renderer/helper is still exiting) with a loop that
+  // waits until every CoCode process in the install directory is gone.
+  assert.ok(nsis.includes('!macro customCheckAppRunning'));
+  assert.ok(nsis.includes('Get-CimInstance -ClassName Win32_Process'));
+  assert.ok(nsis.includes('cocodeCheckLoop:'));
+  assert.ok(nsis.includes('IntCmp $R1 1 0 cocodeCheckOk cocodeCheckOk'));
+  assert.ok(!nsis.includes('$$ErrorActionPreference = "Stop"'));
+
+  // Rebuild the PowerShell script from the NSIS FileWrite lines so an escaping
+  // mistake (a bare $root that NSIS would expand, or an unbalanced block) fails
+  // here instead of on a user's Windows machine.
+  const ps = nsis.split(/\r?\n/)
+    .map((line) => line.match(/^\s*FileWrite \$0 '(.*)'\s*$/))
+    .filter(Boolean)
+    .map((m) => m[1].replace(/\$\$/g, '$').replace(/\$\\r\$\\n/g, '\n'))
+    .join('');
+  assert.ok(ps.includes('param([string]$root)'));
+  assert.ok(ps.includes('Stop-Process -Id $procId -Force'));
+  assert.ok(ps.includes('exit 1'));
+  assert.ok(!ps.includes('$$'), 'NSIS escape leaked into the PowerShell script');
+  assert.strictEqual((ps.match(/\{/g) || []).length, (ps.match(/\}/g) || []).length);
 });
 
 test('SHA256 rejects corrupt downloads and accepts valid checksums case-insensitively', async () => {
   const f = fixture();
   const file = path.join(f.dir, 'payload');
   fs.writeFileSync(file, 'test data');
+  await assert.rejects(f.u._verifyDownload(file), /校验失败/);
   f.u.expectedHash = '0'.repeat(64);
   await assert.rejects(f.u._verifyDownload(file), /校验失败/);
   f.u.expectedHash = digest('test data').toUpperCase();
@@ -311,10 +364,10 @@ test('automatic downloads refuse redirects that would consume the fast bucket', 
     res.end();
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  f.u.deps.httpGet = http.get;
+  f.u.deps.httpGet = (_url, opts, cb) => http.get(`http://127.0.0.1:${server.address().port}/redirect`, opts, cb);
   f.u.installAutomatic = true;
   try {
-    await assert.rejects(f.u._download(`http://127.0.0.1:${server.address().port}/redirect`, path.join(f.dir, 'payload')), /外部存储/);
+    await assert.rejects(f.u._download(`${f.u.deps.getServer()}/redirect`, path.join(f.dir, 'payload')), /外部存储/);
   } finally { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); }
 });
 

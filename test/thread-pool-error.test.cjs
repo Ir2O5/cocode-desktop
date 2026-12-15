@@ -39,4 +39,13 @@ assert.strictEqual(zh(wrapped('请求太频繁，请稍后再试')),
   '请求太频繁被限流了，稍等一会儿再试。');
 assert.strictEqual(zh('unexpected status 429: rate limit exceeded'),
   '请求太频繁被限流了，稍等一会儿再试。');
+const unavailable = 'unexpected status 503 Service Unavailable: 当前模型所有渠道均不可用，请稍后重试, url: http://127.0.0.1:52872/v1/responses, cf-ray: a6a0c18ffc612f59-LAX';
+assert.strictEqual(zh(unavailable), '当前模型暂时不可用，请稍后重试。');
+assert.strictEqual(en(unavailable), 'This model is temporarily unavailable. Please try again later.');
+assert.strictEqual(zh('当前模型所有渠道均不可用，请稍后重试, cf-ray: a6a0c18ffc612f59-LAX, url: https://example.invalid/v1/responses'),
+  '当前模型暂时不可用，请稍后重试。');
+assert.strictEqual(zh('unexpected status 503 Service Unavailable: upstream busy, url: https://example.invalid/v1/responses, cf-ray: abc'),
+  'upstream busy');
+assert.strictEqual(zh('上游服务繁忙, url: http://127.0.0.1:52872/v1/responses, cf-ray: abc'),
+  '上游服务繁忙');
 console.log('Pool recovery and ordinary rate-limit messages: OK');
