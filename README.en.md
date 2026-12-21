@@ -4,6 +4,7 @@
   <p>Cross-platform desktop agent workbench for software development and everyday office work</p>
   <p><a href="README.md">简体中文</a> | English</p>
   <p>
+    <a href="#cocode-in-action">Demos</a> ·
     <a href="#quick-start">Quick Start</a> ·
     <a href="#core-capabilities">Capabilities</a> ·
     <a href="#design-choices">Design Choices</a> ·
@@ -19,18 +20,54 @@
   </p>
 </div>
 
+<p align="center">
+  <a href="docs/animations/full/light/panel-sidebar.gif"><img src="docs/animations/full/light/panel-sidebar.gif" width="100%" alt="CoCode shows a sales report conversation beside the project’s monthly spreadsheets"></a>
+</p>
+
 CoCode is an Electron-based desktop agent application (an independent product, not an official client of any model provider). It brings together multi-engine model adapters, cross-platform sandboxing, code and office document previews, an embedded browser, and multi-agent collaboration (CoBot) in a single workbench.
 
 > [!NOTE]
 > **Licensing & Repository Scope**: This repository is a **source-available** release tree of the CoCode desktop client. It does not include server-side services, account data, model weights, or prebuilt engine binaries.
 > The official desktop client is free for individuals and organizations for everyday work and commercial project delivery, and supports using your own third-party API keys without purchasing platform credits. Commercial distribution, white-labeling, or redistributing modified versions with official commercial entrypoints, branding, or copyright notices removed or replaced is not permitted without prior written authorization. See [LICENSE.md](LICENSE.md) and [licenses/NOTICE.md](licenses/NOTICE.md) for details.
 
-<!--
-Suggested screenshots before public release (e.g. under .github/assets/):
-![Workbench: Chat, Diff, and Output Preview](.github/assets/workspace.png)
-![Document & Web Region Annotation](.github/assets/annotation.png)
-![CoBot & Sandbox Settings](.github/assets/cobot.png)
--->
+## CoCode in action
+
+These clips show the desktop app in its light theme, using sample projects and conversations. Select a preview to open the full-size GIF.
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/animations/full/light/new-message.gif"><img src="docs/animations/preview/light/new-message.gif" width="100%" alt="A new message bubble appears in the conversation"></a><br>
+      <strong>Sending a message</strong>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/animations/full/light/streaming.gif"><img src="docs/animations/preview/light/streaming.gif" width="100%" alt="CoCode checks sales figures and streams the results"></a><br>
+      <strong>Streaming a reply</strong>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/animations/full/light/panel-sidebar.gif"><img src="docs/animations/preview/light/panel-sidebar.gif" width="100%" alt="Monthly spreadsheets open in the project panel beside the conversation"></a><br>
+      <strong>Browsing project files</strong>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/animations/full/light/scroll-to-latest.gif"><img src="docs/animations/preview/light/scroll-to-latest.gif" width="100%" alt="The conversation scrolls back to the latest reply"></a><br>
+      <strong>Jumping to the latest reply</strong>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/animations/full/light/glow-rainbow.gif"><img src="docs/animations/preview/light/glow-rainbow.gif" width="100%" alt="A rainbow travels along the screen edges during screen control"></a><br>
+      <strong>Rainbow glow</strong> · <a href="docs/animations/full/light/glow-rainbow.mp4">HD video (MP4)</a>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/animations/full/light/glow-orange.gif"><img src="docs/animations/preview/light/glow-orange.gif" width="100%" alt="An amber glow pulses around the screen during screen control"></a><br>
+      <strong>Amber glow</strong> · <a href="docs/animations/full/light/glow-orange.mp4">HD video (MP4)</a>
+    </td>
+  </tr>
+</table>
+
+**Screenshots**　[Chat](docs/screenshots/conversation.png) · [File preview](docs/screenshots/file-preview.png) · [Outputs](docs/screenshots/outputs.png) · [Models](docs/screenshots/model-families.png) · [Prompts](docs/screenshots/prompts.png) · [Cache usage](docs/screenshots/cache-hit.png) · [CoBot](docs/screenshots/cobot.png)
 
 ---
 

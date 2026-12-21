@@ -4,6 +4,7 @@
   <p>面向软件开发与日常办公的跨平台桌面智能体工作台</p>
   <p>简体中文 | <a href="README.en.md">English</a></p>
   <p>
+    <a href="#动画演示">动画演示</a> ·
     <a href="#快速开始">快速开始</a> ·
     <a href="#核心能力">核心能力</a> ·
     <a href="#设计取舍">设计取舍</a> ·
@@ -19,18 +20,54 @@
   </p>
 </div>
 
+<p align="center">
+  <a href="docs/animations/full/light/panel-sidebar.gif"><img src="docs/animations/full/light/panel-sidebar.gif" width="100%" alt="在 CoCode 工作台核对销售汇总，同时浏览右侧项目文件中的月度报表"></a>
+</p>
+
 CoCode 是一个基于 Electron 构建的桌面智能体应用（独立产品，并非任何模型提供方的官方客户端）。它把多模型原生内核适配、三平台沙箱隔离、代码与办公文档预览、内置浏览器以及多角色协作（CoBot）整合到同一个工作台内。
 
 > [!NOTE]
 > **授权与仓库边界**：本仓库为 CoCode 桌面端的**源码可见（Source-Available）发布候选**，不含服务端、账号数据、模型权重及预编译引擎二进制文件。
 > 官方桌面客户端免费供个人与企业用于日常工作和商业项目交付，支持在设置中使用自有第三方 API Key，不要求购买平台额度；未经权利人事先书面授权，不得商业分发、白标贴牌，或移除/替换官方商业入口、品牌与版权标识后再向第三方分发。详见 [LICENSE.md](LICENSE.md) 与 [licenses/NOTICE.md](licenses/NOTICE.md)。
 
-<!--
-推荐在发布前补充 2~3 张界面截图放在此处（建议存入 .github/assets/）：
-![主工作台：会话、Diff 与产物预览](.github/assets/workspace.png)
-![文档与网页框选批注](.github/assets/annotation.png)
-![CoBot 与沙箱设置](.github/assets/cobot.png)
--->
+## 动画演示
+
+以下动图录自 CoCode 浅色界面，项目和对话均使用演示数据。点击预览可查看原尺寸 GIF。
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/animations/full/light/new-message.gif"><img src="docs/animations/preview/light/new-message.gif" width="100%" alt="用户发送消息后，新气泡进入对话"></a><br>
+      <strong>发送消息</strong>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/animations/full/light/streaming.gif"><img src="docs/animations/preview/light/streaming.gif" width="100%" alt="CoCode 核对销售数据，逐步显示结果"></a><br>
+      <strong>流式回复</strong>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/animations/full/light/panel-sidebar.gif"><img src="docs/animations/preview/light/panel-sidebar.gif" width="100%" alt="在对话旁展开项目文件，查看每月的销售表"></a><br>
+      <strong>浏览项目文件</strong>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/animations/full/light/scroll-to-latest.gif"><img src="docs/animations/preview/light/scroll-to-latest.gif" width="100%" alt="从较早的对话平滑滚动到最新回复"></a><br>
+      <strong>回到最新消息</strong>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/animations/full/light/glow-rainbow.gif"><img src="docs/animations/preview/light/glow-rainbow.gif" width="100%" alt="屏幕操作时，彩色光带沿屏幕边缘流动"></a><br>
+      <strong>彩虹光晕</strong> · <a href="docs/animations/full/light/glow-rainbow.mp4">高清视频 (MP4)</a>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/animations/full/light/glow-orange.gif"><img src="docs/animations/preview/light/glow-orange.gif" width="100%" alt="屏幕操作时，琥珀色光晕沿屏幕边缘明暗变化"></a><br>
+      <strong>琥珀光晕</strong> · <a href="docs/animations/full/light/glow-orange.mp4">高清视频 (MP4)</a>
+    </td>
+  </tr>
+</table>
+
+**界面截图**　[会话](docs/screenshots/conversation.png) · [文件预览](docs/screenshots/file-preview.png) · [成果面板](docs/screenshots/outputs.png) · [模型选择](docs/screenshots/model-families.png) · [提示词](docs/screenshots/prompts.png) · [缓存用量](docs/screenshots/cache-hit.png) · [CoBot](docs/screenshots/cobot.png)
 
 ---
 
