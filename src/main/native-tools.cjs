@@ -29,7 +29,7 @@ const MANIFEST_TTL_MS = 10 * 60 * 1000;
 const PLATFORM = `${process.platform}-${process.arch}`;
 
 const run = (cmd, args, opts = {}) => new Promise((resolve, reject) => {
-  execFile(cmd, args, { maxBuffer: 64 * 1024 * 1024, windowsHide: true, ...opts }, (err, stdout, stderr) => (err ? reject(new Error(stderr || err.message)) : resolve(stdout)));
+  execFile(cmd, args, { maxBuffer: 64 * 1024 * 1024, ...opts }, (err, stdout, stderr) => (err ? reject(new Error(stderr || err.message)) : resolve(stdout)));
 });
 
 class NativeTools extends EventEmitter {

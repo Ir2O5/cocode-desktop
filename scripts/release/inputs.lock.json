@@ -1,5 +1,5 @@
 {
-  "generatedFor": "2.3.7",
+  "generatedFor": "2.3.6",
   "codex": {
     "path": "bin/mac-arm64/codex",
     "version": "codex-cli 0.177.4",

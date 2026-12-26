@@ -216,7 +216,7 @@ class PluginHost extends EventEmitter {
     };
     let child;
     try {
-      child = spawn(codex, args, { cwd: data, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+      child = spawn(codex, args, { cwd: data, env, stdio: ['pipe', 'pipe', 'pipe'] });
     } catch (err) {
       state.status = 'error';
       state.error = err.message;
@@ -426,7 +426,7 @@ class PluginHost extends EventEmitter {
     delete env.ELECTRON_RUN_AS_NODE;
     let c;
     try {
-      c = spawn(file, Array.isArray(m.args) ? m.args.map(String) : [], { cwd: path.dirname(file), env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+      c = spawn(file, Array.isArray(m.args) ? m.args.map(String) : [], { cwd: path.dirname(file), env, stdio: ['pipe', 'pipe', 'pipe'] });
     } catch (err) {
       reply({ t: 'spawnError', msg: err.message, code: err.code });
       return;

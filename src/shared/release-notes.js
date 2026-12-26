@@ -82,47 +82,11 @@
     }
   };
 
+  // 2.3.7 is the local test build id and shares the 2.3.6 notice content.
   RELEASES['2.3.7'] = {
+    ...RELEASES['2.3.6'],
     version: '2.3.7',
-    headline: { zh: 'CoCode 2.3.7 已就绪', en: 'CoCode 2.3.7 is ready' },
-    summary: {
-      zh: '集中修复 Windows 自动更新与连接器终端弹窗，替换更新更可靠。',
-      en: 'A focused Windows reliability update: self-updates finish, and npx connectors no longer open a terminal.'
-    },
-    installSummary: {
-      zh: '安装完成。这一版修复了 Windows 更新失败与终端弹窗。',
-      en: 'Installation complete. This release fixes Windows update failures and console windows.'
-    },
-    sections: [
-      {
-        title: { zh: 'Windows 自动更新', en: 'Windows self-update' },
-        text: {
-          zh: '安装目录只允许管理员写入时，更新会正确请求管理员授权；安装完成后修复该目录的更新权限，后续更新可直接替换，不再反复要求手动安装。',
-          en: 'When the install folder is administrator-only, the updater asks for elevation, finishes the replacement, and repairs the folder update permission so later updates can replace files directly.'
-        }
-      },
-      {
-        title: { zh: '更新失败提示', en: 'Clearer update failures' },
-        text: {
-          zh: '区分管理员授权被取消、旧进程占用和安装后版本不一致；失败会回到原版本并显示具体原因。',
-          en: 'Cancelled elevation, leftover processes and a version mismatch are reported separately; a failed swap returns to the old version with the real reason.'
-        }
-      },
-      {
-        title: { zh: '连接器不再弹终端', en: 'No terminal for connectors' },
-        text: {
-          zh: 'Context7 等通过 npx 启动的 MCP 连接器改由不创建控制台的宿主运行，新建或恢复对话不再弹出空白 Windows Terminal。',
-          en: 'MCP connectors launched through npx (including Context7) now run under a console-free host, so starting a conversation no longer opens a blank Windows Terminal.'
-        }
-      },
-      {
-        title: { zh: '2.3.6 的功能', en: 'Everything from 2.3.6' },
-        text: {
-          zh: '包含新配色、侧边提问、模型菜单、搜索与文献检索、云语音转写和接管模式（测试版）。',
-          en: 'Includes the 2.3.6 themes, side-panel questions, refreshed model menu, search and literature, cloud speech-to-text, and takeover mode (beta).'
-        }
-      }
-    ]
+    headline: { zh: 'CoCode 2.3.7 已就绪', en: 'CoCode 2.3.7 is ready' }
   };
 
   function normalizeVersion(value) {

@@ -64,51 +64,27 @@ function builtinScript(file) {
   return dest;
 }
 
-/**
- * On Windows, a console MCP command launched by a windowless host produces a
- * Windows Terminal window. Route every non-CoCode stdio launch through the
- * bundled GUI executable (CoCode.exe), which runs stdio-host.cjs as Node and
- * starts the real command with windowsHide. Codex itself launches npx through
- * `cmd.exe /c npx.cmd`, which is why Context7 and similar connectors opened a
- * terminal when a conversation initialized (measured 2026-12-27).
- */
-function windowsStdioHost(spec, { platform = process.platform, execPath = process.execPath } = {}) {
-  if (platform !== 'win32') return spec;
-  const normalize = (p) => {
-    try { return require('path').win32.normalize(String(p)).toLowerCase(); } catch (_) { return String(p).toLowerCase(); }
-  };
-  // This app already launches its own relay/browser/WeCom servers through the
-  // GUI executable; wrapping them again would only add another process.
-  if (normalize(spec.command) === normalize(execPath)) return spec;
-  return {
-    ...spec,
-    command: execPath,
-    args: [require('path').join(__dirname, 'stdio-host.cjs'), spec.command, ...(spec.args || [])],
-    env: { ...(spec.env || {}), ELECTRON_RUN_AS_NODE: '1' }
-  };
-}
-
-function launchSpec(server, { zh = false, platform = process.platform, execPath = process.execPath } = {}) {
+function launchSpec(server, { zh = false } = {}) {
   // Built-in connectors store no command: it points into the app bundle, which
   // moves with every update, so it is worked out at launch time.
-  let spec;
   if (server.builtin === 'wecom') {
-    spec = { ...require('../wecom.cjs').launch(), startupTimeoutSec: 30 };
-  } else if (server.builtin === 'sqlite') {
+    const spec = require('../wecom.cjs').launch();
+    return { ...spec, startupTimeoutSec: 30 };
+  }
+  if (server.builtin === 'sqlite') {
     // node:sqlite needs Node 22.13+: the private runtime, not Electron's Node 20
     // and not whatever Node the user happens to have.
-    spec = { command: nodeRuntime.privateNode() || 'node', args: [builtinScript('sqlite-mcp.cjs'), ...(server.args || []).slice(0, 1)], env: {}, startupTimeoutSec: 30 };
-  } else if (server.builtin === 'youtube') {
-    spec = { command: nodeRuntime.privateNode() || 'node', args: [builtinScript('youtube-mcp.cjs')],
-      env: { COCODE_YOUTUBE_API_KEY: server.bearerToken || '' }, startupTimeoutSec: 30 };
-  } else {
-    const adapted = nodeRuntime.adapt({ ...server, env: server.env || {} }, { zh });
-    const args = [...adapted.args];
-    const oauthArg = OAUTH_ARG[server.oauth && server.oauth.provider];
-    if (oauthArg && server.oauth.accessToken) args.push(oauthArg, server.oauth.accessToken);
-    spec = { command: adapted.command, args, env: adapted.env, startupTimeoutSec: adapted.startupTimeoutSec };
+    return { command: nodeRuntime.privateNode() || 'node', args: [builtinScript('sqlite-mcp.cjs'), ...(server.args || []).slice(0, 1)], env: {}, startupTimeoutSec: 30 };
   }
-  return windowsStdioHost(spec, { platform, execPath });
+  if (server.builtin === 'youtube') {
+    return { command: nodeRuntime.privateNode() || 'node', args: [builtinScript('youtube-mcp.cjs')],
+      env: { COCODE_YOUTUBE_API_KEY: server.bearerToken || '' }, startupTimeoutSec: 30 };
+  }
+  const spec = nodeRuntime.adapt({ ...server, env: server.env || {} }, { zh });
+  const args = [...spec.args];
+  const oauthArg = OAUTH_ARG[server.oauth && server.oauth.provider];
+  if (oauthArg && server.oauth.accessToken) args.push(oauthArg, server.oauth.accessToken);
+  return { command: spec.command, args, env: spec.env, startupTimeoutSec: spec.startupTimeoutSec };
 }
 
 /** One [mcp_servers.<name>] table for codex's config.toml. */
