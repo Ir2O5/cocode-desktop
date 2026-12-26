@@ -25,12 +25,13 @@ CoCode 基于 Codex 开源项目构建，随应用分发其 `codex` 可执行程
 
 桌面源码含 CoCode 的 ACP、会话和 shell 作业适配脚本（`native-tools/`）；安装包还会分发修改后的 Google Gemini CLI 归档。`v0.65.0` 上游采用 [Apache-2.0](engines/gemini-cli-LICENSE.txt)；其[随包第三方声明](engines/gemini-cli-bundled-THIRD_PARTY_NOTICES.txt)另行保留，不应改标为 CoCode 原创。项目：https://github.com/google-gemini/gemini-cli 。构建时须记录实际补丁修订，并在改过的上游文件内保留变更说明。
 
-## Cua Driver（屏幕操控）
+## Cocode-cua（屏幕操作组件，基于 Cua Driver 开源项目改造）
 
-「屏幕操控」由 Cua Driver 提供：智能体通过它读取窗口内容、在后台点击和输入。安装包内置目标平台的官方压缩归档，首次开启时在本机解压。macOS 使用嵌入模式，系统权限由 CoCode 统一申请。
+CoCode 的「屏幕操作」组件名为 **Cocode-cua**：它在 [Cua Driver](https://github.com/trycua/cua) 开源项目基础上修改而来，由 CoCode 分发与维护，上游版权与 MIT 许可继续保留。智能体通过它读取窗口内容、在后台点击和输入；安装包内置目标平台的压缩归档，首次使用时在本机解压。macOS 使用嵌入模式，系统权限由 CoCode 统一申请。
 
-- 项目地址：https://github.com/trycua/cua
+- 上游项目地址：https://github.com/trycua/cua
 - 许可证：MIT，Copyright (c) 2025 Cua AI, Inc.（全文见 `cua-driver-LICENSE.txt`）
+- 内置浏览器的智能体光标改编自 Cua Driver 0.73.7 的 `cua.default` 主题和会话配色，Copyright (c) 2026 Cua AI, Inc.（[MIT 许可全文](desktop-2.3.1/cua-0.73.7-LICENSE.md)）。
 - `cua-driver-rs-v0.38.0` 的 [Rust 第三方声明](engines/cua-driver-Rust-THIRD_PARTY_NOTICES.md) 也需保留。Node 兼容模块含 MPL-2.0 组件，见[组件声明](engines/cua-driver-node-runtime-NOTICE.md)和[许可全文](engines/MPL-2.0.txt)。对应上游版本与构建脚本：https://github.com/trycua/cua/tree/cua-driver-rs-v0.38.0 。源码候选不含该归档。
 
 ## 本地语音输入

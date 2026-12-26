@@ -65,7 +65,7 @@
 
     // ---- conversation chapters (right-edge rail) -----------------------------
 
-    const scrub = { turns: [], tops: [], rows: [], active: -1, cachedAt: 0, scheduled: false, syncing: false };
+    const scrub = { turns: [], tops: new Map(), rows: [], active: -1, cachedAt: 0, scheduled: false, syncing: false };
 
     function scrubLabel(turn) {
       if (turn.hasAttribute('data-turn-spacer')) return turn.dataset.turnSpacer || tr('（无内容）');
@@ -105,27 +105,29 @@
       }
     }
 
-    /** Cache each turn's content-top offset relative to #transcript once per layout pass. */
-    function cacheScrubOffsets() {
+    // Streaming and spacer replacement can resize the transcript many times.
+    // Invalidate cheaply and measure only the binary search path on demand.
+    function resetScrubOffsets() {
       scrub.cachedAt = performance.now();
-      if (!scrub.turns.length) {
-        scrub.tops = [];
-        return;
-      }
-      const t = $('transcript');
-      const base = t.getBoundingClientRect().top - t.scrollTop;
-      scrub.tops = scrub.turns.map((turn) => turn.getBoundingClientRect().top - base);
+      scrub.tops.clear();
     }
 
-    /** Binary search: last index whose cached top - scrollTop <= 80 (falls back to 0). */
-    function findActiveTurn(tops, scrollTop) {
+    /** Last chapter at or above the reading line, or the first one. */
+    function findActiveTurn(t) {
+      const { tops, turns } = scrub;
+      const scrollTop = t.scrollTop;
       const limit = scrollTop + 80;
+      let base;
       let lo = 0;
-      let hi = tops.length - 1;
+      let hi = turns.length - 1;
       let idx = 0;
       while (lo <= hi) {
         const mid = (lo + hi) >>> 1;
-        if (tops[mid] <= limit) {
+        if (!tops.has(mid)) {
+          base ??= t.getBoundingClientRect().top - scrollTop;
+          tops.set(mid, turns[mid].getBoundingClientRect().top - base);
+        }
+        if (tops.get(mid) <= limit) {
           idx = mid;
           lo = mid + 1;
         } else {
@@ -144,15 +146,17 @@
         root.hidden = true;
         root.classList.remove('open');
         scrub.turns = [];
-        scrub.tops = [];
+        resetScrubOffsets();
         scrub.rows = [];
+        $('scrub-pop').replaceChildren();
         return;
       }
       root.hidden = false;
+      root.classList.toggle('long-history', turns.length > SCRUB_WINDOW * 4);
       scrub.turns = turns;
 
       const pop = $('scrub-pop');
-      pop.textContent = '';
+      const fragment = document.createDocumentFragment();
       const rows = [];
       turns.forEach((turn, i) => {
         const label = scrubLabel(turn);
@@ -164,23 +168,17 @@
         row.dataset.index = String(i);
         row.title = label;
 
-        const text = document.createElement('span');
-        text.className = 'scrub-item';
-        text.textContent = label;
-
-        const tick = document.createElement('span');
-        tick.className = 'scrub-tick';
-
-        row.append(text, tick);
-        row.addEventListener('click', () => scrubGo(i));
-        pop.appendChild(row);
+        fragment.appendChild(row);
         rows.push(row);
       });
       scrub.rows = rows;
       scrub.from = null;
-      cacheScrubOffsets();
+      resetScrubOffsets();
       scrub.active = -1;
+      // Reading the transcript offsets flushes layout. Fold the offscreen
+      // rows before attaching them or hundreds of height transitions start.
       scrubSyncActive();
+      pop.replaceChildren(fragment);
     }
 
     /**
@@ -239,8 +237,8 @@
     /** Mark the chapter whose heading has passed the top of the viewport. */
     function scrubSyncActive() {
       scrub.syncing = false;
-      if (!scrub.tops.length) return;
-      const idx = findActiveTurn(scrub.tops, $('transcript').scrollTop);
+      if (!scrub.turns.length) return;
+      const idx = findActiveTurn($('transcript'));
       scrubSetActive(idx);
     }
 
@@ -249,6 +247,10 @@
       // and its panel (a short grace so crossing the gap does not flicker it shut).
       const rail = $('scrubber');
       const inner = $('transcript-inner');
+      $('scrub-pop').addEventListener('click', (event) => {
+        const row = event.target.closest('.scrub-row');
+        if (row) scrubGo(Number(row.dataset.index));
+      });
       let closeTimer = 0;
       const open = () => {
         clearTimeout(closeTimer);
@@ -271,15 +273,14 @@
         scrub.scheduled = true;
         requestAnimationFrame(buildScrubber);
       }).observe(inner, { childList: true });
-      // Turn heights grow during streaming or collapse/expand; coalesce via rAF
-      // and throttle offset refreshes to at most once every 200ms (never on scroll).
+      // Coalesce height changes during streaming or collapse/expand.
       if (typeof ResizeObserver === 'function') {
         let resizeRaf = 0;
         let resizeTimer = 0;
         const flushOffsets = () => {
           resizeRaf = 0;
           if (!scrub.turns.length) return;
-          cacheScrubOffsets();
+          resetScrubOffsets();
           scrubSyncActive();
         };
         const scheduleOffsets = () => {
@@ -296,7 +297,7 @@
       $('transcript').addEventListener(
         'scroll',
         () => {
-          if (!scrub.tops.length || scrub.syncing) return;
+          if (!scrub.turns.length || scrub.syncing) return;
           scrub.syncing = true;
           requestAnimationFrame(scrubSyncActive);
         },

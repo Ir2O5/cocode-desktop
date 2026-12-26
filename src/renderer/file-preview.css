@@ -13,3 +13,69 @@ video.file-preview-media {
   background: #111;
   border-radius: 8px;
 }
+
+/* ---- Zoom, page width and panning ---------------------------------------- */
+.file-preview { container: file-preview / inline-size; }
+.fp-view { display: flex; align-items: center; flex: none; gap: 6px; -webkit-app-region: no-drag; }
+.fp-width {
+  height: 26px; max-width: 124px; padding: 0 4px;
+  border: 1px solid var(--border); border-radius: 7px;
+  background: var(--bg); color: var(--text-2);
+  font: inherit; font-size: 12px; cursor: pointer;
+}
+.fp-width:hover { background: var(--bg-hover); color: var(--text); }
+.fp-width:focus-visible { outline: 1px solid var(--link); outline-offset: 1px; }
+.fp-width:disabled { opacity: .35; cursor: default; }
+.fp-width option { background: var(--bg-elev); color: var(--text); }
+
+/* In a side panel the file name and the file actions keep the first row, and
+   the view controls get their own. */
+@container file-preview (max-width: 600px) {
+  body .file-preview.embedded .fp-bar, body.file-window .fp-bar { flex-wrap: wrap; row-gap: 4px; padding-block: 8px; }
+  .fp-actions { display: contents; }
+  .fp-view { order: 1; flex: 1 0 100%; justify-content: space-between; }
+}
+
+.fp-doc { zoom: var(--fp-zoom, 1); }
+.fp-doc[data-width="full"] { max-width: none; }
+.fp-doc[data-width="a4"] { width: 794px; max-width: none; }
+.fp-doc[data-width="phone"] { width: 390px; max-width: none; }
+/* Viewport units are zoomed like any other length; undo that for heights that
+   are meant to match the window. */
+.fp-doc .fp-table-wrap { max-height: calc((100vh - 150px) / var(--fp-zoom, 1)); }
+.fp-doc .fp-frame.page { min-height: calc((100vh - 150px) / var(--fp-zoom, 1)); }
+
+/* Grow with the enlarged content, so that all of it can be scrolled to. */
+.fp-doc.fp-sized { width: max-content; min-width: 100%; max-width: none; }
+.fp-pdf-pages { width: max-content; min-width: 100%; }
+.fp-sized .fp-image { max-width: none; max-height: none; height: auto; }
+.fp-sized .fp-slides-host { margin-inline: auto; }
+/* A scrollbar that comes and goes would change the width being fitted to. */
+.fp-scroll:has(> .fp-sized), .file-preview .fp-pdf-scroll { scrollbar-gutter: stable; }
+
+/* Like the side panel; the standalone window inherits the app's `none`. */
+.fp-scroll { user-select: text; }
+.fp-stage.pannable .fp-scroll { cursor: grab; }
+.fp-stage.pannable .fp-scroll.panning { cursor: grabbing; }
+.fp-stage.hand .fp-scroll { user-select: none; -webkit-user-select: none; }
+/* A frame would swallow the drag that is meant to move it. */
+.fp-stage.hand iframe { pointer-events: none; }
+
+/* ---- Image viewer -------------------------------------------------------- */
+/* The viewer covers the title bar, whose drag region would take its clicks. */
+.image-viewer { -webkit-app-region: no-drag; }
+/* The stage is black in both themes. */
+.image-viewer-bar {
+  --text: #fff; --text-2: rgba(255, 255, 255, .78); --text-3: rgba(255, 255, 255, .5);
+  --border: rgba(255, 255, 255, .16); --border-strong: rgba(255, 255, 255, .26);
+  --bg: transparent; --bg-elev: transparent; --bg-subtle: rgba(255, 255, 255, .08);
+  --bg-hover: rgba(255, 255, 255, .12); --bg-active: rgba(255, 255, 255, .2);
+}
+.image-viewer-stage { flex: 1 1 auto; min-height: 0; display: flex; overflow: auto; }
+.image-viewer-stage::-webkit-scrollbar { display: none; }
+/* Auto margins centre a small picture and collapse for a large one, which
+   justify-content would push out of reach on the left. */
+.image-viewer-stage .image-viewer-img { flex: none; width: auto; max-width: 100%; max-height: 100%; margin: auto; }
+.image-viewer-stage.sized .image-viewer-img { max-width: none; max-height: none; }
+.image-viewer-stage.pannable, .image-viewer-stage.pannable .image-viewer-img { cursor: grab; }
+.image-viewer-stage.panning, .image-viewer-stage.panning .image-viewer-img { cursor: grabbing; }

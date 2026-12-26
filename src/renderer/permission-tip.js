@@ -6,8 +6,8 @@
  * The pill sits between the model picker (right) and the new-project button
  * (sidebar), and new users do not know that it controls file edits, commands
  * and network access. The bubble is anchored to the composer and points at the
- * pill, so it reads as the middle step between the two. It also names the place
- * where screen control is switched on.
+ * pill, so it reads as the middle step between the two. Screen control has its
+ * own pill under 完全访问, so this hint only mentions outbound network here.
  *
  * Shown once ever: the localStorage flag is written when the bubble appears,
  * and opening the permission menu, pressing Esc, clicking 知道了 or waiting
@@ -107,7 +107,7 @@
     const title = document.createElement('strong');
     title.textContent = tr('在这里管理对话权限');
     const sub = document.createElement('span');
-    sub.textContent = tr('选择只读、默认或完全访问；它决定智能体能改哪些文件、能否运行命令。联网和屏幕操作在「设置 › 安全」里单独设置。');
+    sub.textContent = tr('选择只读、默认或完全访问；它决定智能体能改哪些文件、能否运行命令。联网在「设置 › 安全」里单独设置。');
     text.append(title, sub);
     tip.append(text, close);
     document.body.appendChild(tip);

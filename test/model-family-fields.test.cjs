@@ -51,10 +51,10 @@ async function main() {
   for (const id of ['gpt-6', 'claude-opus-5.5', 'grok-4.7', 'muse-spark']) assert.strictEqual(allowsSilentCompaction(id), true, id);
   assert.strictEqual(nativeLevelsFor('unknown-model'), null);
   const gpt6 = {
-    'GPT-6-Astra': ['low', 'medium', 'high', 'xhigh', 'max'],
-    'GPT-6.1-Sol': ['low', 'medium', 'high', 'xhigh', 'max'],
-    'GPT-6-Sol': ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
-    'GPT-6.1-Terra': ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
+    'GPT-6-Astra': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+    'GPT-6.1-Sol': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+    'GPT-6-Sol': ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+    'GPT-6.1-Terra': ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
     'GPT-6-Luna': ['none', 'low', 'medium', 'high', 'xhigh', 'max']
   };
   for (const [id, efforts] of Object.entries(gpt6)) {
@@ -65,7 +65,7 @@ async function main() {
   assert.deepStrictEqual(nativeLevelsFor('codex/GPT-6-Astra-2026-10-01').map((l) => l.effort), gpt6['GPT-6-Astra']);
   assert.deepStrictEqual(nativeLevelsFor('gateway:provider/gpt-6.1-terra-2026-11-01').map((l) => l.effort), gpt6['GPT-6.1-Terra']);
   const gpt62 = ['GPT-6.2-Astra', 'GPT-6.2-Sol'];
-  const gpt62Efforts = ['low', 'medium', 'high', 'xhigh', 'max'];
+  const gpt62Efforts = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
   for (const name of gpt62) {
     for (const id of [name, `codex/${name}`, `gateway:codex/${name}-2026-11-17`]) {
       assert.deepStrictEqual(nativeLevelsFor(id).map((l) => l.effort), gpt62Efforts, id);
@@ -78,7 +78,8 @@ async function main() {
   // None of the current GPT-5.x/6.x models accept `minimal`; only older
   // generic GPT entries keep it.
   assert.ok(!gpt6['GPT-6.1-Terra'].includes('minimal'));
-  assert.deepStrictEqual(nativeLevelsFor('gpt-5.6-sol').map((l) => l.effort), ['none', 'low', 'medium', 'high', 'xhigh', 'max']);
+  assert.deepStrictEqual(nativeLevelsFor('gpt-5.6-sol').map((l) => l.effort), ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+  assert.deepStrictEqual(nativeLevelsFor('gpt-5.6-luna').map((l) => l.effort), ['none', 'low', 'medium', 'high', 'xhigh', 'max']);
   assert.deepStrictEqual(nativeLevelsFor('gpt-5.5').map((l) => l.effort), ['none', 'low', 'medium', 'high', 'xhigh']);
   assert.deepStrictEqual(nativeLevelsFor('gpt-5.4-mini').map((l) => l.effort), ['none', 'low', 'medium', 'high', 'xhigh']);
 

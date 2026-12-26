@@ -1,6 +1,6 @@
 'use strict';
 
-const fs = require('fs');
+const fs = require('node:fs/promises');
 const path = require('path');
 const { sameName } = require('../shared/file-paths.js');
 
@@ -19,18 +19,17 @@ const MAX_DEPTH = 6;
 const MAX_ENTRIES = 20000;
 
 /** Files named `base` under `dir`; stops after two hits (the answer is ambiguous). */
-function findByBasename(dir, base, depth = 0, hits = [], budget = { left: MAX_ENTRIES }) {
+async function findByBasename(dir, base, depth = 0, hits = [], budget = { left: MAX_ENTRIES }) {
   if (hits.length > 1 || depth > MAX_DEPTH || budget.left <= 0) return hits;
   let entries;
-  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return hits; }
+  try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch (_) { return hits; }
   for (const entry of entries) {
-    if (hits.length > 1 || --budget.left <= 0) break;
-    const full = path.join(dir, entry.name);
+    if (hits.length > 1 || budget.left-- <= 0) break;
     if (entry.isDirectory()) {
       if (SKIP_DIRS.has(entry.name) || entry.name.startsWith('.')) continue;
-      findByBasename(full, base, depth + 1, hits, budget);
-    } else if (sameName(entry.name, base, process.platform)) {
-      hits.push(full);
+      await findByBasename(path.join(dir, entry.name), base, depth + 1, hits, budget);
+    } else if (entry.isFile() && sameName(entry.name, base, process.platform)) {
+      hits.push(path.join(dir, entry.name));
     }
   }
   return hits;
@@ -40,7 +39,7 @@ function findByBasename(dir, base, depth = 0, hits = [], budget = { left: MAX_EN
  * Every distinct file under `roots` with the requested name. Stops at the
  * second distinct hit: the caller only accepts a single answer.
  */
-function findAll(target, roots, { platform = process.platform } = {}) {
+async function findAll(target, roots, { platform = process.platform } = {}) {
   const base = path.basename(String(target == null ? '' : target));
   if (!base) return [];
   const all = [];
@@ -49,9 +48,9 @@ function findAll(target, roots, { platform = process.platform } = {}) {
     const abs = path.resolve(p);
     return platform === 'win32' ? abs.toLowerCase() : abs;
   };
-  for (const root of roots || []) {
-    if (!root || !fs.existsSync(root)) continue;
-    for (const hit of findByBasename(root, base, 0, [], { left: MAX_ENTRIES })) {
+  for (const root of new Set(roots)) {
+    if (!root) continue;
+    for (const hit of await findByBasename(root, base)) {
       // A project inside the home folder is scanned twice; the same file must
       // not count as two candidates.
       const id = key(hit);
@@ -65,8 +64,8 @@ function findAll(target, roots, { platform = process.platform } = {}) {
 }
 
 /** The one real file named like `target`, or '' when absent or ambiguous. */
-function findOne(target, roots) {
-  const hits = findAll(target, roots);
+async function findOne(target, roots) {
+  const hits = await findAll(target, roots);
   return hits.length === 1 ? hits[0] : '';
 }
 

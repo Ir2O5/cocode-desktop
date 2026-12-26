@@ -1,1 +1,1 @@
-For work involving multiple inputs, identify the authoritative source and preserve identifiers, units and order. Resolve discrepancies before combining results. Check coverage and inspect the output in its intended format; distinguish spot checks from full verification.
+For joins, establish the key and expected relationship before merging. Preserve identifiers, including leading zeros. Check unmatched keys and unexpected row multiplication. Keep the requested order and reconcile totals before reporting coverage.

@@ -39,6 +39,7 @@ async function run() {
   });
   const app = appSource();
   for (const name of ['isFastModel', 'fastModeOn', 'fastTierFor']) vm.runInContext(`${fnBody(app, name)}\n}`, renderer);
+  vm.runInContext(`${fnBody(app, 'isMissingThreadError')}\n}`, renderer);
   for (const name of ['resumeThreadSession', 'startComposerTurn']) vm.runInContext(`async ${fnBody(app, name)}\n}`, renderer);
 
   const requests = [];

@@ -39,6 +39,14 @@ assert.strictEqual(zh(wrapped('请求太频繁，请稍后再试')),
   '请求太频繁被限流了，稍等一会儿再试。');
 assert.strictEqual(zh('unexpected status 429: rate limit exceeded'),
   '请求太频繁被限流了，稍等一会儿再试。');
+const empty502 = 'unexpected status 502 Bad Gateway: Unknown error, url: http://127.0.0.1:61556/v1/responses';
+const empty502Hint = '网关返回 502（Bad Gateway）：请求没有到达 CoCode 服务器，通常是本机代理/VPN 拦截了连接，或本机网关端口被占用。请关闭代理（或让 localhost 直连），完全退出并重启 CoCode 后重试。';
+assert.strictEqual(zh(empty502), empty502Hint);
+assert.strictEqual(zh('unexpected status 502 Bad Gateway: Unknown error'), empty502Hint);
+assert.strictEqual(en(empty502),
+  'Gateway returned 502 (Bad Gateway): the request did not reach CoCode. A local proxy/VPN or an occupied local gateway port is the usual cause. Disable the proxy (or bypass it for localhost), fully quit and restart CoCode, then try again.');
+assert.strictEqual(zh('unexpected status 502 Bad Gateway: {"error":{"message":"upstream failed"}}, url: http://127.0.0.1:61556/v1/responses'),
+  'upstream failed');
 const unavailable = 'unexpected status 503 Service Unavailable: 当前模型所有渠道均不可用，请稍后重试, url: http://127.0.0.1:52872/v1/responses, cf-ray: a6a0c18ffc612f59-LAX';
 assert.strictEqual(zh(unavailable), '当前模型暂时不可用，请稍后重试。');
 assert.strictEqual(en(unavailable), 'This model is temporarily unavailable. Please try again later.');

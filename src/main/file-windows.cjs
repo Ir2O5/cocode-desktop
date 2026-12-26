@@ -1,23 +1,20 @@
 'use strict';
 
-const fs = require('fs');
 const path = require('path');
 const { attachEditingMenu } = require('./context-menu.cjs');
+const { isWindowMainFrame, reply } = require('./ipc/handler.cjs');
+const { readPreviewPdf } = require('./pdf-preview.cjs');
 
 function registerFileWindows({ ipcMain, BrowserWindow, app, outputs, previewRoots, resourceDir, getMainWindow, loadSettings, browserPreview, showWindow, textPreview, fileApps, shell, Menu, t }) {
   const windows = new Map();
-  const reply = async (fn) => {
-    try { return { ok: true, value: await fn() }; }
-    catch (err) { return { ok: false, error: { message: err.message, code: err.code } }; }
-  };
   const record = (event) => {
     const item = windows.get(event.sender.id);
-    if (!item || event.senderFrame !== event.sender.mainFrame) throw new Error('Invalid file window');
+    if (!item || !isWindowMainFrame(event, item.win)) throw new Error('Invalid file window');
     return item;
   };
   ipcMain.handle('preview:open-window', (event, file) => reply(async () => {
     const main = getMainWindow();
-    if (!main || main.isDestroyed() || event.sender !== main.webContents || event.senderFrame !== main.webContents.mainFrame) throw new Error('Invalid preview sender');
+    if (!isWindowMainFrame(event, main)) throw new Error('Invalid preview sender');
     const data = await outputs.preview(file, previewRoots(), resourceDir(app, 'office-runtime'));
     const win = new BrowserWindow({
       width: 1000, height: 760, minWidth: 480, minHeight: 360, show: false,
@@ -29,7 +26,7 @@ function registerFileWindows({ ipcMain, BrowserWindow, app, outputs, previewRoot
     });
     const id = win.webContents.id;
     const settings = loadSettings();
-    windows.set(id, { win, file, data, language: settings.language, theme: settings.theme });
+    windows.set(id, { win, file, data, language: settings.language, theme: settings.theme, palette: settings.pluginTheme });
     attachEditingMenu(win, Menu, t);
     win.on('closed', () => windows.delete(id));
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
@@ -40,8 +37,8 @@ function registerFileWindows({ ipcMain, BrowserWindow, app, outputs, previewRoot
     return true;
   }));
   ipcMain.handle('file-window:load', (event) => reply(() => {
-    const { file, data, language, theme } = record(event);
-    return { file, data, language, theme };
+    const { file, data, language, theme, palette } = record(event);
+    return { file, data, language, theme, palette };
   }));
   ipcMain.handle('file-window:text', (event) => reply(() => textPreview.read(record(event).file)));
   ipcMain.handle('file-window:save-text', (event, draft) => reply(() => textPreview.save(record(event).file, draft)));
@@ -74,10 +71,8 @@ function registerFileWindows({ ipcMain, BrowserWindow, app, outputs, previewRoot
   }));
   ipcMain.handle('file-window:pdf', (event) => reply(() => {
     const { file, data } = record(event);
-    if (data.kind !== 'pdf' || !outputs.isInside(file, previewRoots())) throw new Error('Invalid PDF');
-    const st = fs.statSync(file);
-    if (!st.isFile() || st.size > 200 * 1024 * 1024) throw new Error('PDF 文件不可用或过大');
-    return fs.readFileSync(file);
+    if (data.kind !== 'pdf') throw new Error('Invalid PDF');
+    return readPreviewPdf(file, previewRoots(), outputs.isInside);
   }));
 }
 

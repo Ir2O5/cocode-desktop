@@ -80,6 +80,7 @@ test('bash_output waits with an upper bound, never unbounded', () => {
 test('the prompt routes long work to the background and forbids fixed sleeps', () => {
   assert.ok(/goes through `bash_background`/.test(PROMPT));
   assert.ok(/Never wait with a fixed `sleep`/.test(PROMPT));
+  assert.match(PROMPT, /Check the same shell id before retrying/);
   assert.ok(/fails or times out twice, stop and change approach/.test(PROMPT));
 });
 

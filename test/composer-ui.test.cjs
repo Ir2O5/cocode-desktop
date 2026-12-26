@@ -109,15 +109,10 @@ test('the streaming caret belongs to the last live section only', () => {
   );
 });
 
-test('the thinking block grows with its content and caps at five lines', () => {
-  assert.ok(
-    /\.think-window \{[^}]*max-height: calc\(5 \* var\(--think-line\)\)/.test(CSS),
-    'never grow past five lines'
-  );
-  assert.ok(
-    !/\.think-window \{[^}]*[^-]height: calc\(5 \* var\(--think-line\)\)/.test(CSS),
-    'a short thought must not leave blank reserved rows'
-  );
+test('a live thought shows three lines and the collapsed trail keeps one', () => {
+  assert.match(CSS, /\.think-head > \.think-window\.live \{[^}]*height: calc\(3 \* var\(--think-line\)\)/);
+  assert.match(CSS, /\.think-window \{[^}]*max-height: var\(--think-line\)/);
+  assert.match(CSS, /\.think-text \{[^}]*line-height: var\(--think-line\)/);
 });
 
 console.log('\ncomposer: account balance');

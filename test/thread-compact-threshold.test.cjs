@@ -121,6 +121,47 @@ test('actual compaction accepts lower usage before or after its completion event
   }
 });
 
+test('mid-turn compaction releases the new reading immediately in either event order', () => {
+  for (const usageFirst of [true, false]) {
+    const { ring, store } = load();
+    ring.startUsageTurn('t1', 'active');
+    const total = { totalTokens: 56867352, inputTokens: 56728431, cachedInputTokens: 54959890 };
+    ring.mergeUsage('t1', { last: { inputTokens: 845221 }, total, modelContextWindow: 828400 });
+    const sample = { last: { inputTokens: 0, totalTokens: 26097 }, modelContextWindow: 828400 };
+    if (usageFirst) {
+      assert.strictEqual(ring.mergeUsage('t1', sample).last.inputTokens, 845221);
+      assert.strictEqual(ring.confirmUsageCompaction('t1', 'old'), null);
+      assert.strictEqual(ring.storedUsage('t1').last.inputTokens, 845221);
+    }
+    ring.confirmUsageCompaction('t1', 'active');
+    if (!usageFirst) {
+      ring.mergeUsage('t1', { last: { inputTokens: 0, totalTokens: 0 } });
+      ring.mergeUsage('t1', sample);
+    }
+    const saved = load(store).ring.storedUsage('t1');
+    assert.strictEqual(saved.last.totalTokens, 26097);
+    assert.deepStrictEqual({ ...saved.total }, total);
+    for (const inputTokens of [24011, 30910, 37510]) {
+      assert.strictEqual(ring.mergeUsage('t1', { last: { inputTokens }, modelContextWindow: 828400 }).last.inputTokens, inputTokens);
+    }
+    assert.strictEqual(ring.mergeUsage('t1', { last: { inputTokens: 100 } }).last.inputTokens, 37510);
+    assert.strictEqual(ring.finishUsageTurn('t1', 'interrupted').last.inputTokens, 37510);
+  }
+});
+
+test('the catalog caps global and per-thread limits before the first usage event', () => {
+  const { ring, S } = load();
+  const model = 'GPT-6.3-Astra';
+  S.learnedWindows[model] = 872000;
+  const config = ring.threadConfig(model);
+  assert.strictEqual(config.model_context_window, 872000);
+  assert.strictEqual(config.model_auto_compact_token_limit, 662720);
+  ring.setThreadPercent('t1', 50);
+  assert.strictEqual(ring.threadConfig(model, 't1').model_auto_compact_token_limit, 414200);
+  S.settings.contextWindow = 100000;
+  assert.strictEqual(ring.threadConfig(model).model_auto_compact_token_limit, 76000);
+});
+
 test('ordinary changes and zero samples keep their existing behavior', () => {
   const { ring } = load();
   ring.mergeUsage('t1', { last: { inputTokens: 500000 } });

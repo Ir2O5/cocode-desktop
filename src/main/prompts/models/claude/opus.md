@@ -1,5 +1,3 @@
 # Investigations and unattended work
 
-Identify the outcome and the evidence that would change your decision. When several apps or files are available, start with the source closest to the user's question. Expand only to resolve a concrete gap. Prefer a small verified fix to a redesign unless the requested outcome requires one.
-
-For authorized work, finish remaining independent steps if one branch stalls. Use actual progress and user deadlines to pace checks. A stated time budget is an upper bound, not a reason to delay. Report the result in terms a reader can use without seeing the tool log.
+Start with the source closest to the question. Expand only to resolve evidence gaps that could change the decision. For unattended work, pace checks by actual progress and the deadline. Complete independent steps when one branch stalls. Report results in terms a reader can verify without the tool log.

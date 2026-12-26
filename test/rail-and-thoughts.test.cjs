@@ -51,10 +51,25 @@ test('the collapsed rail takes no pointer outside its strip and ticks', () => {
   const zone = Number(/\.scrub-zone \{[^}]*width: (\d+)px/.exec(CSS)[1]);
   const railRight = Number(/\.scrubber \{[^}]*right: (\d+)px/.exec(CSS)[1]);
   const padding = Number(/\.scrub-pop \{[^}]*padding: \d+px (\d+)px/.exec(CSS)[1]);
-  const tick = Number(/\.scrub-tick \{[^}]*width: (\d+)px/.exec(CSS)[1]);
+  const tick = Number(/\.scrub-row::after \{[^}]*width: (\d+)px/.exec(CSS)[1]);
+  assert.match(CSS, /\.scrub-row::before \{[^}]*content: attr\(title\)/);
   assert.ok(zone >= railRight + padding + tick, `strip reaches ${zone}px from the edge, ticks end at ${railRight + padding + tick}px`);
+  const zoneRight = Number(/\.scrub-zone \{[^}]*right: (-?\d+)px/.exec(CSS)[1]);
+  const clearance = railRight + zoneRight;
+  assert.ok(clearance >= 12, `hit strip stops ${clearance}px from the edge, leaving the 10px scrollbar and a gap clear`);
+  assert.ok(railRight >= 12, `rail sits ${railRight}px from the edge, so the open panel clears the scrollbar`);
   assert.ok(/\.scrubber:not\(\.open\) \.scrub-row\.off \{ height: 0; opacity: 0; \}/.test(CSS), 'rows outside the window fold away');
   assert.ok(/\.scrubber\.open \.scrub-pop \{\s*overflow-y: auto/.test(CSS), 'expanded: scrollable');
+});
+
+test('stream fades stop at the span budget and preserve word boundaries and whitespace', () => {
+  const code = THREAD.slice(THREAD.indexOf('  const FADE_TOKEN_RE'), THREAD.indexOf('  function fadeTail('));
+  const tokens = new Function(code + '\nreturn fadeTokens;')();
+  assert.equal(tokens('中'.repeat(100000), 800), null);
+  assert.equal(tokens('字'.repeat(121), 120), null);
+  assert.deepStrictEqual(tokens(' A 你 😀   ', 3), [' A', ' 你', ' 😀   ']);
+  assert.deepStrictEqual(tokens('a'.repeat(9000), 1), ['a'.repeat(9000)]);
+  assert.equal(tokens('a' + ' '.repeat(20000), 1)[0].length, 20001);
 });
 
 test('thoughts go through the pacer and fade their newest words', () => {

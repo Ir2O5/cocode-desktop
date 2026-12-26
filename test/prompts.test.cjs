@@ -128,7 +128,7 @@ test('the settings page and preload expose the prompt manager', () => {
   assert.match(main, /'promptMounts'/);
   assert.match(main, /prompts:showInFolder/);
   assert.match(preload, /showInFolder: \(id\) => call\('prompts:showInFolder', id\)/);
-  assert.match(settings, /iconAction\('refresh', '恢复默认'/);
+  assert.strictEqual((settings.match(/iconAction\('cornerUpLeft', '恢复默认'/g) || []).length, 2, 'CoBot and model reset actions use the same restore icon');
   assert.match(settings, /iconAction\('folderOpen', '在文件夹中显示'/);
 });
 

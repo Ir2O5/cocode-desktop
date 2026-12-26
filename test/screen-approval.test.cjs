@@ -83,10 +83,14 @@ test('the settings page has a switch, and the two ways of being asked appear onl
   assert.ok(!/\['full', tr\(/.test(sec), 'no "不再询问" button any more: the switch is that');
 });
 
-test('the risk dialog says confirmation is off by default and how to turn it on', () => {
-  assert.ok(read('src/renderer/security.js').includes('默认不会逐一询问你每一步操作'));
+test('the global switch shows no risk dialog; the conversation notice owns the explanation', () => {
+  const security = read('src/renderer/security.js');
+  assert.ok(!security.includes("dialog({ title: tr('开启屏幕操控？')"), 'no dialog on the global switch');
+  assert.ok(!security.includes('默认不会逐一询问你每一步操作'), 'the old long copy is gone');
+  const app = read('src/renderer/app.js');
+  assert.ok(app.includes('智能体会在后台操作单个窗口'), 'the per-conversation notice explains window-level work');
   const en = read('src/renderer/i18n-en.js');
-  for (const s of ['确认方式', '默认不会逐一询问你每一步操作']) assert.ok(en.includes(s), s);
+  assert.ok(en.includes('The agent works on one window in the background'));
 });
 
 console.log(`\n${passed} passed, ${failures.length} failed`);

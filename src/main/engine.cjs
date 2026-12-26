@@ -5,12 +5,12 @@ const { EventEmitter } = require('events');
 const { CodexAppServer } = require('./codex-client.cjs');
 const fs = require('fs');
 const path = require('path');
-const { CODEX_HOME, findCodexBinary, resourceDir } = require('./paths.cjs');
+const { CODEX_HOME, findCodexBinary, codexToolPath, resourceDir } = require('./paths.cjs');
 const { disabledSkillNames } = require('./skills.cjs');
 const { QUEUE_DIR } = require('./render-queue.cjs');
 const { BACKGROUND_DIR } = require('./claude-engine/runtime.cjs');
 const { writeCodexConfig, ENV_API_KEY, ENV_ACCOUNT_KEY } = require('./codex-config.cjs');
-const { loadSettings, updateSettings, resolveSubagentModel, getApiKey } = require('./settings.cjs');
+const { loadSettings, updateSettings, resolveSubagentModel, getApiKey, getSearchKey } = require('./settings.cjs');
 const { listProjects } = require('./projects.cjs');
 const { readCatalogSlugs, readCatalogOptions, writeCatalog, promptSignature } = require('./model-catalog.cjs');
 const screenControl = require('./screen-control.cjs');
@@ -79,6 +79,8 @@ class Engine extends EventEmitter {
     this.repeatBuf = new Map(); // threadId -> last REPEAT_WINDOW chars of streamed text
     this.repeatHits = new Map(); // turnId -> repeat-guard hit that interrupted it
     this.restartPending = false;
+    this.startRequests = 0;
+    this.awaitingTurnStart = new Map();
     this.starting = null;
     this.stderrTail = '';
   }
@@ -144,12 +146,18 @@ class Engine extends EventEmitter {
     await this.setSkillRoots().catch((err) => console.error('[skills] refresh failed:', err.message));
   }
 
-  /** 默认权限 turns carry their own writable roots, which replace config.toml's. */
-  _withSkillWritable(params) {
+  /**
+   * 默认权限 turns carry their own writable roots, which replace config.toml's.
+   * The app's own scratch folders must be in every such turn: `bgjob` keeps its
+   * job store and logs in BACKGROUND_DIR, and auto-background runs every shell
+   * call that is not a quick command through `bgjob run`. Without that root the
+   * detached supervisor dies at its first log write, which the model sees as
+   * "could not confirm startup".
+   */
+  _withWritableRoots(params) {
     const policy = params && params.sandboxPolicy;
     if (!policy || policy.type !== 'workspaceWrite') return params;
-    const extra = skillWritableRoots(loadSettings());
-    if (!extra.length) return params;
+    const extra = [QUEUE_DIR, BACKGROUND_DIR, ...skillWritableRoots(loadSettings())];
     const writableRoots = [...new Set([...(policy.writableRoots || []), ...extra])];
     return { ...params, sandboxPolicy: { ...policy, writableRoots } };
   }
@@ -195,18 +203,18 @@ class Engine extends EventEmitter {
    * them and share the promise when both want the same list so the engine is
    * never restarted twice for one change.
    */
-  syncCatalog(slugs) {
-    const key = (slugs && slugs.length ? slugs : readCatalogSlugs()).join('\0');
+  syncCatalog(slugs, rows = slugs) {
+    const key = JSON.stringify(rows);
     if (this._catalogSync && this._catalogSync.key === key) return this._catalogSync.promise;
     const prev = this._catalogSync ? this._catalogSync.promise.catch(() => {}) : Promise.resolve();
-    const promise = prev.then(() => this._syncCatalog(slugs));
+    const promise = prev.then(() => this._syncCatalog(slugs, rows));
     const entry = { key, promise };
     this._catalogSync = entry;
     promise.finally(() => { if (this._catalogSync === entry) this._catalogSync = null; }).catch(() => {});
     return promise;
   }
 
-  async _syncCatalog(slugs) {
+  async _syncCatalog(slugs, rows) {
     const settings = loadSettings();
     if (!settings.authMode) return;
     const known = readCatalogSlugs();
@@ -216,7 +224,7 @@ class Engine extends EventEmitter {
     // (startup before the first fetch, or an offline launch) keep what we have
     // rather than wiping the catalog to a single entry.
     const base = require('./model-catalog.cjs').prioritizeSpawnModels(slugs && slugs.length ? slugs : known);
-    if (slugs && slugs.length) require('./model-catalog.cjs').writeOfferedSlugs(slugs);
+    if (slugs && slugs.length) require('./model-catalog.cjs').writeOfferedSlugs(slugs, rows);
     // A fresh provider list is the truth for the child model as well. If the
     // saved id is gone, inherit the current model instead of adding the id to the
     // catalog: a catalog entry makes codex treat it as available, so every spawn
@@ -234,12 +242,12 @@ class Engine extends EventEmitter {
     // override to a model the catalog advertises. Tier and custom-role models
     // are added only when the provider actually offered them, so a third-party
     // API is never asked for an id it does not have.
-    const offered = require('./model-catalog.cjs').readOfferedSlugs();
-    const offeredSet = new Set(offered);
+    const offered = require('./model-catalog.cjs').readOfferedModels();
+    const offeredSet = new Set(offered.map((row) => row.id));
     const custom = require('./custom-agents.cjs');
     const roleModels = [
       ...custom.enabledAgents(),
-      ...require('./subagent-tiers.cjs').resolveTierAgents(settings, offered)
+      ...require('./subagent-tiers.cjs').resolveTierAgents(settings, offered, 'codex')
     ].flatMap((a) => [...Object.values(a.models || {}), a.model || ''])
       .filter((m) => m && (!slugs || !slugs.length || offeredSet.has(m)));
     const wanted = [...new Set([...base, settings.model, settings.subagentModel, ...roleModels].filter(Boolean))];
@@ -251,7 +259,7 @@ class Engine extends EventEmitter {
       // Prompt edits only reach the model through the catalog, and codex reads it
       // once at startup — so a changed prompt (or reasoning language) has to
       // rebuild and restart too.
-      || current.promptHash !== promptSignature(settings);
+      || current.promptHash !== promptSignature(settings, wanted);
     if (!changed) return;
     const built = writeCatalog(this.binary || findCodexBinary(this.app), wanted, settings);
     // A catalog that could not be built leaves the old one (or none) in place,
@@ -279,6 +287,10 @@ class Engine extends EventEmitter {
     const pathKey = Object.keys(env).find((k) => k.toUpperCase() === 'PATH') || 'PATH';
     const loginPath = await resolveLoginShellPath();
     if (loginPath) env[pathKey] = loginPath;
+    // codex-path/rg is the ripgrep build the official prompt expects. Put it
+    // first so rg resolves before any older copy the user may have.
+    const codexPath = codexToolPath(this.binary);
+    if (codexPath) env[pathKey] = [codexPath, env[pathKey]].filter(Boolean).join(path.delimiter);
     // Office tools (`office`, `office-node`) run on this app's Electron binary.
     env[pathKey] = [path.join(resourceDir(this.app, 'office-runtime'), 'bin'), env[pathKey]].filter(Boolean).join(path.delimiter);
     // `websearch` lives here: a shell command, so every model can reach it.
@@ -297,12 +309,33 @@ class Engine extends EventEmitter {
     if (!this.app.isPackaged) env.CODEXAGENT_APP_DIR = this.app.getAppPath();
     if (settings.authMode === 'apiKey') env[ENV_API_KEY] = this.apiProxy && this.apiProxy.baseUrl ? this.apiProxy.localKey : (getApiKey() || 'none');
     if (settings.authMode === 'account') env[ENV_ACCOUNT_KEY] = this.gatewayProxy.localKey;
+    // 登录用户的在线搜索：websearch 只连本地回环网关（随时可用、令牌不外流）；
+    // 未登录或非账号模式不提供线上搜索，CLI 会直接回到 Bing。
+    if (settings.authMode === 'account' && this.gatewayProxy && this.gatewayProxy.baseUrl) {
+      env.COCODE_SEARCH_URL = `${this.gatewayProxy.baseUrl}/search`;
+      env.COCODE_SEARCH_TOKEN = this.gatewayProxy.localKey;
+    } else {
+      delete env.COCODE_SEARCH_URL;
+      delete env.COCODE_SEARCH_TOKEN;
+    }
+    // 用户自己的搜索 Key：变量名避开 Claude/Gemini baseEnv 对 *API_KEY 的清理。
+    const searchCfg = settings.search || {};
+    if (searchCfg.mode === 'own' && searchCfg.apiKeyEnc) {
+      const key = getSearchKey(settings);
+      if (key) {
+        env.COCODE_SEARCH_PROVIDER = searchCfg.provider === 'deepseek' ? 'deepseek' : 'exa';
+        env.COCODE_SEARCH_OWN_KEY = key;
+      }
+    } else {
+      delete env.COCODE_SEARCH_PROVIDER;
+      delete env.COCODE_SEARCH_OWN_KEY;
+    }
     return env;
   }
 
   start() {
-    if (this.client && this.client.alive) return Promise.resolve();
     if (this.starting) return this.starting;
+    if (this.client && this.client.alive) return Promise.resolve();
     this.starting = this._start().finally(() => {
       this.starting = null;
     });
@@ -340,7 +373,9 @@ class Engine extends EventEmitter {
     this.healTimer = setInterval(() => { this.heal().catch(() => {}); }, 15000);
     if (this.healTimer.unref) this.healTimer.unref();
 
-    client.on('notification', (method, params) => this._onNotification(method, params));
+    client.on('notification', (method, params) => {
+      if (this.client === client) this._onNotification(method, params);
+    });
     client.on('serverRequest', (id, method, params) => this.emit('serverRequest', id, method, params));
     client.on('stderr', (text) => {
       this.stderrTail = (this.stderrTail + text).slice(-4000);
@@ -348,6 +383,7 @@ class Engine extends EventEmitter {
     client.on('exit', ({ code, signal }) => {
       if (this.client !== client) return;
       this.client = null;
+      this._clearTurnHolds();
       const sessions = this.activeTurns.size;
       this.activeTurns.clear();
       const expected = this.state.status === 'stopping';
@@ -381,8 +417,10 @@ class Engine extends EventEmitter {
   _onNotification(method, params) {
     if (method === 'turn/started' && params.turn) {
       this.activeTurns.set(params.threadId, params.turn.id);
+      this._releaseTurnHold(params.threadId);
     } else if (method === 'turn/completed') {
       this.activeTurns.delete(params.threadId);
+      this._releaseTurnHold(params.threadId);
       this.gatewayProxy.imageTurns?.active.delete(params.threadId);
       this.apiProxy?.imageTurns?.active.delete(params.threadId);
       this.repeatBuf.delete(params.threadId);
@@ -392,10 +430,9 @@ class Engine extends EventEmitter {
         params.turn.repeatLoop = { kind: hit.kind || 'unit', period: hit.period || null, chars: hit.unit.length, count: hit.count };
         this.repeatHits.delete(params.turn.id);
       }
-      if (this.restartPending && this.activeTurns.size === 0) {
-        this.restartPending = false;
-        setImmediate(() => this.restart());
-      }
+      this._drainRestart();
+    } else if (method === 'thread/deleted') {
+      this._releaseTurnHold(params.threadId);
     } else if (
       method === 'item/agentMessage/delta' ||
       method === 'item/reasoning/textDelta' ||
@@ -429,24 +466,63 @@ class Engine extends EventEmitter {
     });
   }
 
+  // Codex doesn't persist a new thread until its first turn. A catalog restart
+  // between thread/start and turn/started would leave nothing to resume.
+  _holdUntilTurnStart(id) {
+    if (!id || this.activeTurns.has(id)) return;
+    clearTimeout(this.awaitingTurnStart.get(id));
+    // A cancelled composer or a thread opened without a prompt must not
+    // block settings changes indefinitely.
+    const timer = setTimeout(() => this._releaseTurnHold(id), 60000);
+    timer.unref();
+    this.awaitingTurnStart.set(id, timer);
+  }
+
+  _releaseTurnHold(id) {
+    clearTimeout(this.awaitingTurnStart.get(id));
+    if (this.awaitingTurnStart.delete(id)) this._drainRestart();
+  }
+
+  _clearTurnHolds() {
+    for (const timer of this.awaitingTurnStart.values()) clearTimeout(timer);
+    this.awaitingTurnStart.clear();
+  }
+
+  _restartBusy() {
+    return this.activeTurns.size || this.startRequests || this.awaitingTurnStart.size;
+  }
+
+  _drainRestart() {
+    if (!this.restartPending || this._restartBusy()) return;
+    this.restartPending = false;
+    setImmediate(() => this.restart().catch((err) => console.error('[engine] deferred restart:', err.message)));
+  }
+
   /** Apply new provider settings. Waits for running turns unless `force`. */
   async restart({ force = false } = {}) {
-    if (!force && this.activeTurns.size > 0) {
+    if (!force && this._restartBusy()) {
       this.restartPending = true;
       return { deferred: true };
     }
     // Several callers (login, catalog sync, settings) may restart at once; run the
     // restarts one after another so none kills a process another is initializing.
-    this.restartChain = (this.restartChain || Promise.resolve()).then(async () => {
+    this.restartChain = (this.restartChain || Promise.resolve()).catch(() => {}).then(async () => {
       if (this.starting) await this.starting.catch(() => {});
+      // A send can begin while this restart is waiting behind another one.
+      if (!force && this._restartBusy()) {
+        this.restartPending = true;
+        return { deferred: true };
+      }
+      this.restartPending = false;
       this.stop();
       await this.start();
+      return { deferred: false };
     });
-    await this.restartChain;
-    return { deferred: false };
+    return this.restartChain;
   }
 
   stop() {
+    this._clearTurnHolds();
     if (this.healTimer) { clearInterval(this.healTimer); this.healTimer = null; }
     if (!this.client) return;
     this._setState({ status: 'stopping' });
@@ -460,12 +536,14 @@ class Engine extends EventEmitter {
   async request(method, params, timeoutMs) {
     if (this.isUpdating?.(method)) throw new Error('正在重启以完成更新，请稍后重试');
     this.requestsInFlight = (this.requestsInFlight || 0) + 1;
+    const starting = method === 'thread/start' || method === 'turn/start';
+    if (starting) this.startRequests = (this.startRequests || 0) + 1;
     let clearImage;
     try {
       // A background catalog refresh may be restarting codex right now; wait
       // for it so this turn talks to the process that loaded the new list.
-      if (method === 'turn/start' && this.restartChain) await this.restartChain.catch(() => {});
-      if (!this.client || !this.client.alive) await this.start();
+      if (starting && this.restartChain) await this.restartChain.catch(() => {});
+      if (this.starting || !this.client || !this.client.alive) await this.start();
       if (!this.client) throw new Error(this.state.error || 'codex 未运行');
       // A new turn must never start against a stale gateway address.
       if (method === 'turn/start') {
@@ -473,7 +551,7 @@ class Engine extends EventEmitter {
         await this.syncCatalog([]);
         // A coordinator may activate skills during the preceding turn.
         await this._refreshSkillsIfChanged();
-        params = this._withSkillWritable(params);
+        params = this._withWritableRoots(params);
         const { imageGeneration, ...clean } = params;
         const proxy = loadSettings().authMode === 'apiKey' ? this.apiProxy : this.gatewayProxy;
         if (imageGeneration && !proxy) throw new Error('生图选项需要通过本地网关发送。');
@@ -481,12 +559,27 @@ class Engine extends EventEmitter {
         params = clean;
       }
       if (this.isUpdating?.(method)) throw new Error('正在重启以完成更新，请稍后重试');
-      return await this.client.request(method, params, timeoutMs);
+      const client = this.client;
+      const result = await client.request(method, params, timeoutMs);
+      if (client === this.client && method === 'thread/start') this._holdUntilTurnStart(result.thread?.id);
+      // A successful start response can precede the turn/started notification
+      // that normally keeps the process alive, including on existing threads.
+      if (client === this.client && method === 'turn/start' && result?.turn?.status === 'inProgress') {
+        this._holdUntilTurnStart(params.threadId);
+      }
+      return result;
     } catch (err) {
       clearImage?.();
+      if (starting) eventLog.log('engine', 'start-failed', {
+        engine: 'codex', method, thread: params?.threadId, code: err.code ?? null
+      });
       throw err;
     } finally {
       this.requestsInFlight--;
+      if (starting) {
+        this.startRequests--;
+        if (this.restartPending) this._drainRestart();
+      }
     }
   }
 

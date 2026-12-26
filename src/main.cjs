@@ -11,7 +11,6 @@ if (process.argv.includes('--render-pdf')) {
 }
 
 const { CONFIG_DIR, ensureAppDirs, resourceDir, CODEX_HOME } = require('./main/paths.cjs');
-const { appendMemory, hasMemory, suggestionStatuses, markSuggestion, listNotes, changeNote, libraryFile } = require('./main/memory.cjs');
 const { publicView: withoutMemory, prepareTurn: prepareMemory, MemoryDelivery } = require('./main/memory-transport.cjs');
 const memoryDelivery = new MemoryDelivery();
 const { SkillsService, disabledSkillNames } = require('./main/skills.cjs');
@@ -19,15 +18,9 @@ const { skillWritableRoots } = require('./main/skill-sources.cjs');
 const { SkillRouter } = require('./main/skill-router.cjs');
 const skillCatalog = require('./main/skill-catalog.cjs');
 const { RenderQueue, QUEUE_DIR } = require('./main/render-queue.cjs');
-const outputs = require('./main/outputs.cjs');
-const looseFiles = require('./main/loose-files.cjs');
 const { observeTurns } = require('./main/turn-log.cjs');
-const { createTextPreview } = require('./main/text-preview.cjs');
-const { createFileApps } = require('./main/file-apps.cjs');
-const previewAnnotations = require('./main/preview-annotations.cjs');
-const filePaths = require('./shared/file-paths.js');
 const { windowHistory, windowNotification } = require('./renderer/tool-result.js');
-const { loadSettings, updateSettings, publicSettings, getApiKey, migrateSecretFormat: migrateApiKeyFormat } = require('./main/settings.cjs');
+const { loadSettings, updateSettings, publicSettings, getApiKey, setSearchConfig, migrateSecretFormat: migrateApiKeyFormat } = require('./main/settings.cjs');
 const projects = require('./main/projects.cjs');
 const sidebarLayout = require('./main/sidebar-layout.cjs');
 const { createWindowDialogs } = require('./main/window-dialogs.cjs');
@@ -39,7 +32,6 @@ const { MobileRelay, accountRelayOrigins } = require('./main/mobile-relay.cjs');
 const { SessionApprovals } = require('./main/session-approvals.cjs');
 const { SubagentApprovals, createParentReviewer, codexApprovalContext } = require('./main/subagent-approvals.cjs');
 const { createCommandRunner, compactItem, compactThread } = require('./main/mobile-commands.cjs');
-const { projectLocation, listProjectDirectory } = require('./main/mobile-files.cjs');
 const { createDocumentPreview, createPageRenderer } = require('./main/mobile-document-preview.cjs');
 const { nativeLiveTurn } = require('./main/mobile-live.cjs');
 const { Engine } = require('./main/engine.cjs');
@@ -70,7 +62,11 @@ const { CoBotSystem } = require('./main/cobot-system.cjs');
 const { instructionsFor: cobotInstructions } = require('./main/cobot.cjs');
 const { effectivePolicy: cobotEffectivePolicy } = require('./main/cobot-policy.cjs');
 const { ScreenIndicator } = require('./main/screen-indicator.cjs');
+const ColorThemes = require('./shared/color-themes.js');
+const { createTakeoverHotkey } = require('./main/takeover-hotkey.cjs');
 const { registerConnectorIpc } = require('./main/ipc/connectors.cjs');
+const { createIpcHandler } = require('./main/ipc/handler.cjs');
+const { registerWorkspaceIpc } = require('./main/ipc/workspace.cjs');
 const { registerSubagentIpc } = require('./main/ipc/subagents.cjs');
 const mcpServers = require('./main/mcp/servers.cjs');
 const { PluginInstaller } = require('./main/plugin-installer.cjs');
@@ -85,12 +81,20 @@ const { PluginCredentials } = require('./main/plugin-credentials.cjs');
 const { PluginQuestions } = require('./main/plugin-questions.cjs');
 const pluginProtocol = require('./main/plugin-protocol.cjs');
 const { voiceScheme, registerVoiceProtocol } = require('./main/voice-protocol.cjs');
-const { createMicrophonePermission } = require('./main/voice-permission.cjs');
+const { createMicrophonePermission, createMicrophoneGuidance } = require('./main/voice-permission.cjs');
 const { createWindowsVoice } = require('./main/voice-windows.cjs');
+const { createVoiceAuth } = require('./main/voice-auth.cjs');
+const { createTencentStream } = require('./main/voice-stream.cjs');
+const { createVoiceRuntime, removeLegacyVoiceRuntime } = require('./main/voice-runtime.cjs');
+const { voiceAvailable } = require('./main/voice-status.cjs');
 const requestMicrophone = createMicrophonePermission(process.platform, systemPreferences);
+const showMicrophoneHelp = createMicrophoneGuidance({
+  platform: process.platform, dialog, shell, getWindow: () => mainWindow, t
+});
 const windowsVoice = createWindowsVoice();
 const { PluginHost } = require('./main/plugin-host.cjs');
 const { BrowserAgent } = require('./main/browser-agent.cjs');
+const { browserToolDecision } = require('./shared/browser-tools.js');
 
 // cocode-plugin:// (the sandboxed plugin stage) must be declared before 'ready'.
 pluginProtocol.registerScheme(protocol, [voiceScheme]);
@@ -108,13 +112,21 @@ const { readCatalogSlugs } = require('./main/model-catalog.cjs');
 const promptStore = require('./main/prompt-store.cjs');
 const { forCodex } = require('./main/effort.cjs');
 const shortcuts = require('./shared/shortcuts.js');
+const ScreenRules = require('./shared/screen-rules.js');
 const { attachEditingMenu, popupActionMenu, attachBrowserMenu } = require('./main/context-menu.cjs');
 const { configureBrowserPermissions, protectBrowserGuests, openGuestDevTools, LOCAL_BROWSER_PARTITION, WEB_BROWSER_PARTITION } = require('./main/browser-guest.cjs');
 const { registerFileWindows } = require('./main/file-windows.cjs');
+const { registerBrowserWindows } = require('./main/browser-windows.cjs');
 const { createLocalPreviewServer } = require('./main/local-preview-server.cjs');
 const localPreviewServer = createLocalPreviewServer();
 const threadSearch = require('./main/thread-search-service.cjs').createThreadSearch();
-app.on('will-quit', () => localPreviewServer.close());
+const { createSideChats } = require('./main/side-chat.cjs');
+const { prepareThreadQuery, collectCodexThreads, mergeThreadSources } = require('./main/thread-list.cjs');
+
+// Right-panel side chats (main/side-chat.cjs); created in registerIpc so it can
+// use the same engine router as the window and stay null-safe before startup.
+let sideChats = null;
+app.on('will-quit', () => { screenControl.stopDaemon(); localPreviewServer.close(); });
 
 // An isolated profile (CODEX_AGENT_HOME) also gets its own Chromium profile and
 // single-instance lock, so it can run next to the normal app.
@@ -136,6 +148,9 @@ let mainWindow = null;
 let mainWindowRecovery = null;
 let windowInitialized = false;
 let mainWindowHasLoaded = false;
+let voiceStream = null;
+let voiceAuth = null;
+let voiceRuntime = null;
 // Every native dialog on the main window goes through this queue (window-dialogs.cjs).
 const windowDialogs = createWindowDialogs({ dialog, getWindow: () => mainWindow });
 let engine = null;
@@ -687,6 +702,34 @@ function cobotQuickOpenStatus() {
     shortcut: process.platform === 'darwin' ? '⌘⇧Space' : 'Ctrl+Shift+Space' };
 }
 
+// The page decides what the key means (start, or end the running session). An
+// open window is left where it is: takeover works beside whatever is in front.
+const takeoverHotkey = createTakeoverHotkey({
+  globalShortcut,
+  onPress: () => {
+    if (!mainWindow || mainWindow.isDestroyed()) showWindow();
+    const contents = mainWindow?.webContents;
+    if (!contents || contents.isDestroyed()) return;
+    const toggle = () => send('screen:takeover-toggle');
+    if (contents.isLoading()) contents.once('did-finish-load', () => setTimeout(toggle, 800));
+    else toggle();
+  }
+});
+
+function applyTakeoverHotkey() {
+  const sc = loadSettings().screenControl || {};
+  return takeoverHotkey.apply({ enabled: sc.enabled !== false, accelerator: sc.takeoverShortcut });
+}
+
+/** Step aside while takeover drives the desktop, and come back for a question. */
+function takeoverWindow(action) {
+  if (action === 'show') { showWindow(); return true; }
+  if (action !== 'minimize' || !mainWindow || mainWindow.isDestroyed()) return false;
+  if (!mainWindow.isVisible() || mainWindow.isMinimized() || mainWindow.isFullScreen()) return false;
+  mainWindow.minimize();
+  return true;
+}
+
 /** System notification; clicking it opens the conversation. */
 function notify(title, body, threadId) {
   if (notifications) return notifications.notify(title, body, threadId);
@@ -1039,7 +1082,7 @@ function createWindow() {
     title: 'CoCode',
     show: false,
     icon: appIcon() || undefined,
-    backgroundColor: nativeTheme.shouldUseDarkColors ? '#181818' : '#ffffff',
+    backgroundColor: ColorThemes.windowBackground(settings.pluginTheme, nativeTheme.shouldUseDarkColors),
     titleBarStyle: isMac ? 'hiddenInset' : 'hidden',
     trafficLightPosition: isMac ? { x: 16, y: 16 } : undefined,
     titleBarOverlay: isMac ? undefined : { color: '#00000000', symbolColor: nativeTheme.shouldUseDarkColors ? '#e6e6e6' : '#333333', height: 44 },
@@ -1067,6 +1110,8 @@ function createWindow() {
     attachBrowserMenu(mainWindow, guest, Menu, t, clipboard, () => openGuestDevTools(guest, BrowserWindow, t('网页开发者工具')));
   });
   win.once('ready-to-show', () => { if (!quitting && !win.isDestroyed()) win.show(); });
+  // Checked once the window is visible; the renderer draws the guide.
+  win.once('show', () => { permissionHealth?.promptIfNeeded({ parent: win }).catch(() => {}); });
   mainWindowRecovery = installWindowRecovery(win, {
     file: path.join(__dirname, 'renderer', 'index.html'),
     isQuitting: () => quitting,
@@ -1164,6 +1209,7 @@ function buildMenu() {
         { role: 'about', label: t('关于 CoCode') },
         { type: 'separator' },
         { label: t('设置…'), ...bind('settings'), click: menuSend('settings') },
+        { label: t('修复系统权限…'), click: () => { showWindow(); permissionHealth?.start().catch(() => {}); } },
         { type: 'separator' },
         { role: 'hide', label: t('隐藏') },
         { role: 'hideOthers', label: t('隐藏其他') },
@@ -1246,6 +1292,11 @@ function handleSessionApproval(id, method, params) {
 }
 
 function publishServerRequest(channel, id, method, params) {
+  const browserDecision = browserToolDecision(method, params);
+  if (browserDecision) {
+    respondServerRequest(id, browserDecision, 'browser');
+    return;
+  }
   // User session grants belong to the real child, not its display parent.
   const origin = params.childThreadId ? { ...params, threadId: params.childThreadId } : params;
   if (handleSessionApproval(id, method, origin)) return;
@@ -1266,24 +1317,46 @@ function rejectServerRequest(id, message) {
   return engine.respondError(id, -32000, message || 'rejected');
 }
 
-function handle(channel, fn, { mainFrameOnly = false } = {}) {
-  ipcMain.handle(channel, async (event, ...args) => {
-    try {
-      if (mainFrameOnly && (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame)) {
-        throw new Error(t('此运行没有 CoBot 工具权限'));
-      }
-      return { ok: true, value: await fn(...args) };
-    } catch (err) {
-      return { ok: false, error: { message: err.message, code: err.code } };
-    }
-  });
-}
-
 function registerIpc() {
+  const getMainWindow = () => mainWindow;
+  const handle = createIpcHandler({ ipcMain, getMainWindow });
+
   handle('voice:microphone', requestMicrophone, { mainFrameOnly: true });
+  handle('voice:microphone-help', showMicrophoneHelp, { mainFrameOnly: true });
   handle('voice:windows-available', windowsVoice.available, { mainFrameOnly: true });
   handle('voice:windows-transcribe', windowsVoice.transcribe, { mainFrameOnly: true });
   handle('voice:windows-cancel', windowsVoice.cancel, { mainFrameOnly: true });
+  handle('voice:status', () => {
+    const loggedIn = Boolean(auth?.accountManager && auth.accountManager.status().loggedIn);
+    return { available: voiceAvailable({ authMode: loadSettings().authMode, loggedIn }), engine: 'tencent',
+      hasLocal: Boolean(voiceRuntime && fs.existsSync(path.join(voiceRuntime.dir, 'version.txt'))) };
+  }, { mainFrameOnly: true });
+  handle('voice:model-status', () => voiceRuntime ? voiceRuntime.status() : { ready: false }, { mainFrameOnly: true });
+  handle('voice:model-cancel', () => voiceRuntime?.cancel(), { mainFrameOnly: true });
+  handle('voice:model-download', () => {
+    if (!voiceRuntime) throw new Error('语音模型服务尚未就绪');
+    return voiceRuntime.ensure((progress) => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('voice:model-progress', progress);
+    });
+  }, { mainFrameOnly: true });
+  handle('voice:region', async () => {
+    if (!voiceAuth) throw new Error('语音服务尚未就绪');
+    if (loadSettings().authMode !== 'account' || !auth?.accountManager?.status().loggedIn) return voiceAuth.getPublicRegion();
+    return voiceAuth.getRegion();
+  }, { mainFrameOnly: true });
+  handle('voice:stream-start', (opts) => {
+    const loggedIn = Boolean(auth?.accountManager && auth.accountManager.status().loggedIn);
+    if (loadSettings().authMode === 'apiKey') throw new Error('语音服务仅对 CoCode 注册用户开放，API Key 模式请使用本地识别');
+    if (!voiceAvailable({ authMode: loadSettings().authMode, loggedIn })) throw new Error('请先登录 CoCode 账号后再使用腾讯云实时转写');
+    if (!voiceStream) throw new Error('语音服务尚未就绪');
+    return voiceStream.start(opts || {});
+  }, { mainFrameOnly: true });
+  handle('voice:stream-stop', () => voiceStream ? voiceStream.stop() : { ok: true }, { mainFrameOnly: true });
+  handle('voice:stream-cancel', () => voiceStream ? voiceStream.cancel() : { ok: true }, { mainFrameOnly: true });
+  ipcMain.on('voice:stream-push', (event, samples, rate) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) return;
+    voiceStream?.push(samples, rate);
+  });
   ipcMain.handle('browser:inspect', (event, id) => {
     if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) {
       return { ok: false, error: { message: 'Invalid browser sender' } };
@@ -1375,18 +1448,25 @@ function registerIpc() {
     app,
     systemPreferences,
     shell,
-    dialog,
-    t,
     configDir: CONFIG_DIR,
+    onChange: (state) => send('permissions:guide', state),
     expected: () => {
       const enabled = Boolean(loadSettings().screenControl && loadSettings().screenControl.enabled);
       return { screen: enabled, accessibility: enabled };
     },
+    // quit, not exit: before-quit still has to save finished replies.
     restart: () => {
       app.relaunch();
-      app.exit(0);
+      app.quit();
     }
   });
+  handle('permissions:state', () => permissionHealth.guideState(), { mainFrameOnly: true });
+  handle('permissions:authorize', (key) => permissionHealth.authorize(key), { mainFrameOnly: true });
+  handle('permissions:open-settings', (key) => permissionHealth.openSettings(key), { mainFrameOnly: true });
+  handle('permissions:confirm', (key) => permissionHealth.confirm(key), { mainFrameOnly: true });
+  handle('permissions:skip', (key) => permissionHealth.skip(key), { mainFrameOnly: true });
+  handle('permissions:dismiss', () => permissionHealth.dismiss(), { mainFrameOnly: true });
+  handle('permissions:restart', () => permissionHealth.restart(), { mainFrameOnly: true });
   updater = new Updater({
     app,
     // A custom account service is not a software publisher.
@@ -1416,33 +1496,30 @@ function registerIpc() {
     return true;
   });
 
+  handle('settings:set-search', (patch) => publicSettings(setSearchConfig(patch || {})));
   handle('settings:update', (patch) => {    // Provider/auth fields are owned by the auth:* handlers.
-    const allowed = ['theme', 'motionPreference', 'powerSaving', 'limitRefreshRate', 'powerSavingRefreshLimit', 'profile', 'contextWindow', 'autoCompactPercent', 'multiAgent', 'subagentModel', 'subagentEffort', 'subagentConcurrency', 'subagentLimitEnabled', 'subagentAutoApprove', 'allowNetwork', 'allowPrivateRequests', 'fullDiskAccessRequested', 'claudeNative', 'claudeCacheTtl', 'promptMounts', 'followUpMode', 'thinkingDisplayMode', 'autoTitle', 'sendKey', 'shortcuts', 'threadSort', 'linkOpenMode', 'fileOpenMode', 'pipHidden', 'pipCorner', 'model', 'reasoningEffort', 'permissionMode', 'developerInstructions', 'lastProjectId', 'hooks', 'language', 'notifications', 'closeToTray', 'preventDisplaySleepDuringRequests', 'keepRemoteAwakeOnAC', 'retry', 'skillsTipSeen', 'skillsDir', 'autoUpdate', 'lastSeenUpdate', 'pluginCode', 'pluginTheme', 'pet'];
+    const allowed = ['theme', 'motionPreference', 'fontSize', 'powerSaving', 'limitRefreshRate', 'powerSavingRefreshLimit', 'profile', 'contextWindow', 'autoCompactPercent', 'multiAgent', 'subagentTiers', 'subagentModel', 'subagentEffort', 'subagentConcurrency', 'subagentLimitEnabled', 'subagentAutoApprove', 'allowNetwork', 'allowPrivateRequests', 'fullDiskAccessRequested', 'claudeNative', 'claudeCacheTtl', 'promptMounts', 'followUpMode', 'thinkingDisplayMode', 'autoTitle', 'sendKey', 'shortcuts', 'threadSort', 'linkOpenMode', 'fileOpenMode', 'pipHidden', 'pipCorner', 'model', 'reasoningEffort', 'takeoverModel', 'takeoverEffort', 'permissionMode', 'developerInstructions', 'lastProjectId', 'hooks', 'language', 'notifications', 'closeToTray', 'preventDisplaySleepDuringRequests', 'keepRemoteAwakeOnAC', 'retry', 'skillsTipSeen', 'skillsDir', 'autoUpdate', 'lastSeenUpdate', 'lastSeenReleaseVersion', 'pluginCode', 'pluginTheme', 'pet'];
     const clean = {};
     for (const k of allowed) if (k in patch) clean[k] = patch[k];
     const before = loadSettings();
     let next = updateSettings(clean);
     if ('theme' in clean) applyTheme(next.theme);
+    if ('pluginTheme' in clean) screenIndicator?.refreshPalette();
     if ('preventDisplaySleepDuringRequests' in clean) requestPower.sync();
     if ('keepRemoteAwakeOnAC' in clean) remotePower.sync();
-    // Screen control lives under full access; leaving it switches screen control off.
-    if (before.screenControl.enabled && next.permissionMode !== 'fullAccess') {
-      next = updateSettings({ screenControl: { ...next.screenControl, enabled: false } });
-      reloadMcp();
-    }
     // A model outside the catalog, or a new window size, needs a catalog rewrite.
     // `thinkingLang` does too: the reasoning-language directive is baked into the
     // catalog's system prompt, and `auto` resolves through the interface language.
     // Custom instructions are part of the system prompt, so they need the same
     // catalog rebuild as a model or language change.
-    if ('model' in clean || 'contextWindow' in clean || 'multiAgent' in clean || 'subagentModel' in clean || 'subagentEffort' in clean || 'subagentConcurrency' in clean || 'subagentLimitEnabled' in clean || 'thinkingLang' in clean || 'language' in clean || 'developerInstructions' in clean || 'promptMounts' in clean) {
+    if ('model' in clean || 'contextWindow' in clean || 'multiAgent' in clean || 'subagentTiers' in clean || 'subagentModel' in clean || 'subagentEffort' in clean || 'subagentConcurrency' in clean || 'subagentLimitEnabled' in clean || 'thinkingLang' in clean || 'language' in clean || 'developerInstructions' in clean || 'promptMounts' in clean) {
       engine.syncCatalog([]).catch((err) => console.error('[catalog]', err.message));
       // The Claude engine builds its prompt from the same settings and caches the
       // connection by hash; dropping the cache makes a persona edit take effect on
       // the next turn instead of after a restart. Child-model and on/off changes
       // reach the Claude and Gemini engines through their own config files, so
       // they need the same treatment.
-      const routingChanged = ['multiAgent', 'subagentModel', 'subagentEffort', 'subagentConcurrency', 'subagentLimitEnabled'].some((key) => key in clean);
+      const routingChanged = ['multiAgent', 'subagentTiers', 'subagentModel', 'subagentEffort', 'subagentConcurrency', 'subagentLimitEnabled'].some((key) => key in clean);
       if (routingChanged || 'developerInstructions' in clean || 'promptMounts' in clean) {
         if (claude && typeof claude.invalidate === 'function') claude.invalidate();
         if (gemini && typeof gemini.invalidate === 'function') gemini.invalidate();
@@ -1489,8 +1566,8 @@ function registerIpc() {
   });
 
   handle('engine:state', () => engine.state);
-  // Context windows learned from provider rejections: { model: tokens }.
-  handle('context:windows', () => contextWindows.all());
+  // Catalog and provider window caps: { model: tokens }.
+  handle('context:windows', () => contextWindows.limits());
   handle('engine:restart', () => engine.restart({ force: true }));
 
   // The renderer needs the language before its first paint, so the preload asks
@@ -1566,7 +1643,12 @@ function registerIpc() {
   handle('feedback:send', (payload) => auth.feedback(payload));
   handle('models:list', (opts) => auth.listModels(opts || {}));
   // Sidebar search: messages inside conversations, not only titles.
-  handle('threads:search', threadSearch.search);
+  handle('threads:search', async (query) => {
+    const hits = await threadSearch.search(query);
+    return sideChats ? hits.filter((hit) => !sideChats.owns(hit.threadId)) : hits;
+  });
+  // Called when the search box opens: load the message index while the user types.
+  handle('threads:search-warm', () => threadSearch.warm());
   handle('threads:suggest-title', (input) => {
     if (!threadTitles) throw new Error(t('标题服务还没有准备好'));
     return threadTitles.suggest(input);
@@ -1717,21 +1799,21 @@ function registerIpc() {
       return engine.request(method, clean);
     }
     if (method === 'thread/list') {
+      const query = prepareThreadQuery(params);
       const [a, b, c] = await Promise.all([
-        engine.request(method, params),
-        claude.request(method, params),
-        gemini.request(method, params)
+        collectCodexThreads((name, args) => engine.request(name, args), query.engineParams, query.need),
+        claude.request(method, query.engineParams),
+        gemini.request(method, query.engineParams)
       ]);
-      // Same id can arrive twice: the session index appends a row per rename, and
-      // the engines may both know a thread. Collapse here so no caller has to.
-      const byId = new Map();
-      for (const t of [...(a.data || []), ...(b.data || []), ...(c.data || [])]) {
-        if (!t || !t.id) continue;
-        const prev = byId.get(t.id);
-        if (!prev || (t.updatedAt || 0) >= (prev.updatedAt || 0)) byId.set(t.id, t);
+      const groups = [a.data, b.data, c.data];
+      for (const thread of groups.flat()) {
+        if (thread && thread.id && !sideChats?.owns(thread.id) && sideChats?.orphan(thread)) sideChats.archiveOrphan(thread.id);
       }
-      const data = [...byId.values()].sort((x, y) => (y.updatedAt || 0) - (x.updatedAt || 0));
-      return { ...a, data };
+      // Same id can arrive twice: the session index appends a row per rename, and
+      // the engines may both know a thread. mergeThreadSources keeps one row per
+      // id, orders all engines on the same clock and pages the merged timeline.
+      // Takeover sessions are not history: leave them out of every thread list (sidebar, trays, mobile, archive).
+      return mergeThreadSources(groups, query, (thread) => !sideChats?.owns(thread.id) && !sideChats?.orphan(thread) && !ScreenRules.isTakeoverThread(thread));
     }
     if (method === 'turn/start') {
       // Preserve the model's native effort, normalizing only legacy UI aliases.
@@ -1796,6 +1878,18 @@ function registerIpc() {
     if (mobileBridge) mobileBridge.markResolved(id, 'desktop');
     return rejectServerRequest(id, message);
   });
+
+  // Side chats live beside the open conversation. Their engine notifications
+  // never reach the conversation plumbing above; the service forwards only the
+  // reply deltas to the window's side-panel channel.
+  sideChats = createSideChats({
+    rpc: (method, params) => routeRpc(method, params, true),
+    notify: (channel, payload) => send(channel, payload),
+    translate: t
+  });
+  handle('side-chat:ask', (input) => sideChats.ask(input || {}), { mainFrameOnly: true });
+  handle('side-chat:interrupt', (id) => sideChats.interrupt(id), { mainFrameOnly: true });
+  handle('side-chat:dispose', (id) => sideChats.dispose(id), { mainFrameOnly: true });
 
   // The panel shows the jobs of the open conversation only; no conversation, no jobs.
   handle('bg:list', (threadId) => (backgroundShells && typeof threadId === 'string' && threadId ? backgroundShells.list(threadId) : []));
@@ -1893,7 +1987,7 @@ function registerIpc() {
 
   // Connectors (MCP servers) and screen control: mcp:save, mcp:prepare, mcp:test,
   // mcp:oauth, mcp:oauth-refresh, mcp:status, screen:* — see ipc/connectors.cjs.
-  connectorIpc = registerConnectorIpc({ handle, engine, send, nativeTools: () => nativeTools });
+  connectorIpc = registerConnectorIpc({ handle, engine, send, nativeTools: () => nativeTools, permissionGuide: () => permissionHealth, takeoverHotkey: applyTakeoverHotkey, takeoverWindow });
   // Custom sub-agents: subagents:* — see ipc/subagents.cjs. Codex reads its
   // agent roles only when it starts (measured: a config.toml rewrite does not
   // reach a running app-server), so the change rewrites config.toml and
@@ -2012,244 +2106,16 @@ function registerIpc() {
   });
   handle('skills:open-external', () => skills.openExternalFolder());
 
-  // One dated line into the user's cross-session memory. The result separates
-  // "written" from "already there" and "could not write", so the card never
-  // claims a failed write was remembered.
-  const cardHome = (projectId) => !projectId ? CODEX_HOME : path.dirname(libraryFile(CODEX_HOME, memoryScope(projectId)));
-  handle('memory:add', (text, projectId, threadId, replaces) => {
-    const home = cardHome(projectId);
-    const note = String(text || '');
-    if (!note.trim()) return 'empty';
-    if (appendMemory(home, note, { threadId, replaces: typeof replaces === 'string' ? replaces : '' })) {
-      markSuggestion(home, note, 'accepted');
-      return 'written';
-    }
-    if (hasMemory(home, note)) {
-      markSuggestion(home, note, 'accepted');
-      return 'present';
-    }
-    return 'failed';
-  }, { mainFrameOnly: true });
-  // Which suggestions are already in MEMORY.md. The card asks once when it is
-  // rendered, so reopening a conversation shows "已记住" instead of a live
-  // "记住" button for something the user accepted days ago.
-  handle('memory:check', (list) => (Array.isArray(list) ? list : [list])
-    .filter((t) => typeof t === 'string' && t.trim())
-    .map((t) => hasMemory(CODEX_HOME, t)));
-  // Accepted/dismissed decisions survive both a thread switch and an app
-  // restart; without this a dismissed card was rebuilt from the message text.
-  handle('memory:status', (list, projectId) => {
-    const all = suggestionStatuses(CODEX_HOME, list);
-    if (!projectId) return all;
-    return suggestionStatuses(cardHome(projectId), list).map((local, i) => local === 'new' ? all[i] : local);
-  }, { mainFrameOnly: true });
-  handle('memory:dismiss', (text) => markSuggestion(CODEX_HOME, String(text || ''), 'dismissed'));
-  function memoryScope(scope) {
-    if (scope === 'global' || scope === 'global-local' || projects.getProject(scope)) return scope;
-    throw new Error('Unknown memory scope');
-  }
-  handle('memory:list', (scope) => listNotes(CODEX_HOME, memoryScope(scope)), { mainFrameOnly: true });
-  handle('memory:change', (scope, edit) => changeNote(CODEX_HOME, memoryScope(scope), edit), { mainFrameOnly: true });
+  const preview = registerWorkspaceIpc({
+    handle, getMainWindow, app, dialog, shell, clipboard, windowDialogs, localPreviewServer,
+    writeConfig: () => engine.writeConfig()
+  });
+  registerFileWindows({ ipcMain, BrowserWindow, app, resourceDir, getMainWindow, loadSettings, showWindow, shell, Menu, t, ...preview });
+  registerBrowserWindows({ ipcMain, BrowserWindow, getMainWindow, loadSettings, screen: require('electron').screen, shell, t });
 
-  // Outputs are only ever read from registered workspace folders.
-  const projectRoots = () => projects.listProjects().flatMap((p) => [p.path, ...(p.folders || [])]);
-// Previews may read from the OS temp dir too: agents routinely render images
-// and reports there, and refusing them made "已查看图片" rows dead.
-// The home folder is a legitimate source too: agents link files such as
-// `~/.codex-agent/...` that live outside the project, and clicking one used to
-// be refused with 只能预览工作文件夹中的文件.
-const previewRoots = () => [...projectRoots(), app.getPath('home'), require('os').tmpdir(), '/tmp', '/private/tmp'];
-  const browserPreview = async (file) => {
-    if (typeof file !== 'string' || !path.isAbsolute(file) || !/\.(html?|svg)$/i.test(file) || !outputs.isInside(file, previewRoots())) throw new Error('无效的预览文件');
-    const home = path.resolve(app.getPath('home'));
-    const root = projectRoots().filter((r) => path.resolve(r) !== home && outputs.isInside(file, [r]))
-      .sort((a, b) => b.length - a.length)[0] || path.dirname(file);
-    if (path.resolve(root) === home) throw new Error('请将 HTML 或 SVG 放在独立项目目录内再运行');
-    return localPreviewServer.open(file, root);
-  };
-  const textPreview = createTextPreview(previewRoots);
-  const fileApps = createFileApps({ app, shell, dialog, roots: previewRoots });
-  registerFileWindows({ ipcMain, BrowserWindow, app, outputs, previewRoots, resourceDir, getMainWindow: () => mainWindow, loadSettings, browserPreview, showWindow, textPreview, fileApps, shell, Menu, t });
-  const previewAction = (channel, fn) => ipcMain.handle(channel, async (event, ...args) => {
-    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents || event.senderFrame !== event.sender.mainFrame) {
-      return { ok: false, error: { message: 'Invalid preview sender' } };
-    }
-    try { return { ok: true, value: await fn(...args) }; }
-    catch (err) { return { ok: false, error: { message: err.message } }; }
-  });
-  previewAction('preview:text', (file) => textPreview.read(file));
-  previewAction('preview:save-text', (file, draft) => textPreview.save(file, draft));
-  previewAction('preview:apps', (file) => fileApps.list(file));
-  previewAction('preview:open-app', (file, id) => fileApps.open(file, id));
-  previewAction('preview:choose-app', (file) => fileApps.choose(file, mainWindow));
-  previewAction('projects:files', async ({ projectId, root, parts, after }) => {
-    const location = await projectLocation(projects.listProjects, { projectId, root, parts });
-    const page = await listProjectDirectory(location, typeof after === 'string' ? after : '');
-    return { ...page, items: page.items.map((entry) => ({ ...entry, path: path.join(location.path, entry.name) })) };
-  });
-  const inWorkspace = (p) => projectRoots().some((r) => path.resolve(p) === path.resolve(r)) || outputs.isInside(p, projectRoots());
-  handle('outputs:scan', (cwd, sinceMs, opts) => {
-    if (typeof cwd !== 'string' || !inWorkspace(cwd)) return [];
-    const include = opts && Array.isArray(opts.include) ? opts.include.filter((p) => typeof p === 'string' && path.isAbsolute(p) && inWorkspace(p)).slice(0, 500) : [];
-    const threadId = opts && typeof opts.threadId === 'string' ? opts.threadId : null;
-    return outputs.scan(cwd, Number(sinceMs) || 0, { include, threadId, onlyAgent: !(opts && opts.onlyAgent === false) });
-  });
-  handle('outputs:load', (threadId) => outputs.load(threadId));
-  handle('outputs:save', (threadId, list) => outputs.save(threadId, Array.isArray(list) ? list : []));
-  handle('outputs:preview', (file) => {
-    const home = app.getPath('home');
-    let target = filePaths.expandHome(filePaths.toPlatformPath(typeof file === 'string' ? file : '', '', home), home);
-    const roots = [...projectRoots(), home];
-    // Only recover a path that is supposed to be local. A missing `/root/...`
-    // link from a remote server must not silently open a same-named local file.
-    if (target && path.isAbsolute(target) && !fs.existsSync(target) && outputs.isInside(target, roots)) {
-      const hits = looseFiles.findAll(target, roots);
-      if (hits.length === 1) {
-        recordEvent('files', 'preview-recovered', { path: target, matches: 1 });
-        target = hits[0];
-      } else {
-        recordEvent('files', 'preview-missing', { path: target, matches: hits.length });
-      }
-    }
-    return outputs.preview(target, previewRoots(), resourceDir(app, 'office-runtime'));
-  });
-  handle('outputs:browser-preview', browserPreview);
-
-  // Bytes for the renderer's pdf.js viewer. The same roots as `outputs:preview`
-  // apply, so the preview cannot be used to read files outside that set.
-  handle('outputs:pdf-data', (file) => {
-    if (typeof file !== 'string' || !path.isAbsolute(file)) throw new Error('无效的 PDF 路径');
-    if (!outputs.isInside(file, previewRoots())) throw new Error('只能预览工作区、家目录或临时目录中的文件');
-    const st = fs.statSync(file);
-    if (!st.isFile()) throw new Error('不是文件');
-    if (st.size > 200 * 1024 * 1024) throw new Error('PDF 文件过大（超过 200 MB）');
-    return fs.readFileSync(file);
-  });
-
-  // Ctrl+drag on a preview: the renderer sends client coordinates, main grabs
-  // exactly that part of its own window and writes it where the agent can read
-  // it. No screen-recording permission is involved — capturePage reads the
-  // app's compositor, not the display.
-  handle('preview:capture', async (rect, opts = {}) => {
-    if (!mainWindow || mainWindow.isDestroyed()) throw new Error('窗口不可用，无法截图');
-    const bounds = mainWindow.getContentBounds();
-    const area = previewAnnotations.clampRect(rect, { width: bounds.width, height: bounds.height }, opts && opts.pad);
-    // A window that is partly covered (or was just reloaded) may still have an
-    // older compositor frame: capturePage would then return pixels of a page the
-    // user is not looking at. Marking the view dirty and giving the compositor a
-    // frame makes the crop match what the preview shows.
-    mainWindow.webContents.invalidate();
-    await new Promise((resolve) => setTimeout(resolve, 80));
-    const image = await mainWindow.webContents.capturePage(area);
-    if (!image || image.isEmpty()) throw new Error('截取预览区域失败，请确认窗口没有被最小化');
-    const size = image.getSize();
-    return previewAnnotations.saveCapture(image.toPNG(), {
-      threadId: opts && typeof opts.threadId === 'string' ? opts.threadId : '',
-      width: size.width,
-      height: size.height,
-      rect: area,
-      file: opts && typeof opts.file === 'string' ? opts.file.slice(0, 500) : ''
-    });
-  });
-
-  handle('projects:list', () => {
-    // First run: an empty 「Cocode新项目」 folder on the Desktop, opened as a
-    // project of the same name, so a new user has somewhere to start at once.
-    const settings = loadSettings();
-    const list = projects.listProjects({ strict: true });
-    if (!settings.defaultWorkspaceCreated && list.length === 0) {
-      const base = process.env.CODEX_AGENT_HOME || app.getPath('desktop'); // isolated profiles stay self-contained
-      try {
-        const dir = projects.firstRunFolder(base, t('Cocode新项目'));
-        projects.addProject(dir);
-        engine.writeConfig();
-      } catch (err) {
-        console.error('[projects] could not create default workspace:', err.message);
-      }
-      updateSettings({ defaultWorkspaceCreated: true });
-      return projects.listProjects({ strict: true });
-    }
-    return list;
-  });
-  handle('projects:add', async (dir) => {
-    let target = dir;
-    let more = [];
-    if (!target) {
-      // Several folders may be picked at once: the first is the project's main
-      // folder, the others come along as its extra folders.
-      const res = await windowDialogs.open({ title: t('选择文件夹，可多选；第一个是主文件夹'), properties: ['openDirectory', 'createDirectory', 'multiSelections'] }, 'projects:add');
-      if (res.canceled || !res.filePaths.length) return null;
-      target = res.filePaths[0];
-      more = res.filePaths.slice(1);
-    }
-    if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) throw new Error(t('文件夹不存在'));
-    const project = projects.addProject(target, more.filter((d) => fs.existsSync(d) && fs.statSync(d).isDirectory()));
-    engine.writeConfig();
-    return project;
-  });
-  // A new, empty workspace folder under Documents (name chosen in the app).
-  handle('projects:create', (name) => {
-    const clean = String(name || '').trim().replace(/[\\/:*?"<>|]/g, '').slice(0, 60);
-    if (!clean) throw new Error(t('请输入文件夹名称'));
-    const base = process.env.CODEX_AGENT_HOME || app.getPath('documents');
-    const dir = path.join(base, clean);
-    if (fs.existsSync(dir)) throw new Error(t('文稿中已经有同名的文件夹，可以直接选择它'));
-    fs.mkdirSync(dir, { recursive: true });
-    const project = projects.addProject(dir);
-    engine.writeConfig();
-    return project;
-  });
-  handle('fs:stat-paths', (paths) => (Array.isArray(paths) ? paths : []).slice(0, 50).map((p) => {
-    try {
-      const st = fs.statSync(p);
-      return { path: p, isDir: st.isDirectory(), size: st.size };
-    } catch (_) {
-      return { path: p, missing: true };
-    }
-  }));
-  handle('clipboard:save-file', (name, bytes) =>
-    require('./main/pasted-files.cjs').savePastedFile(path.join(app.getPath('userData'), 'pasted-files'), name, bytes));
-  handle('projects:remove', (id) => projects.removeProject(id));
-  handle('projects:set-folders', (id, folders) => projects.setFolders(id, (folders || []).filter((d) => typeof d === 'string' && fs.existsSync(d) && fs.statSync(d).isDirectory())));
-  handle('dialog:pick-folders', async () => {
-    const res = await windowDialogs.open({ title: t('选择要添加的文件夹'), properties: ['openDirectory', 'multiSelections'] }, 'dialog:pick-folders');
-    return res.canceled ? [] : res.filePaths;
-  });
-  handle('projects:rename', (id, name) => projects.renameProject(id, name));
   // Sidebar arrangement: pins, project nesting and the order rows were dropped in.
   handle('sidebar-layout:get', () => sidebarLayout.getLayout());
   handle('sidebar-layout:save', (patch) => sidebarLayout.saveLayout(patch));
-
-  // A folder the agent may also use, without turning it into a project.
-  handle('dialog:pick-folder', async () => {
-    const res = await windowDialogs.open({ title: t('选择一个文件夹，智能体可以一起访问它'), properties: ['openDirectory'] }, 'dialog:pick-folder');
-    return res.canceled || !res.filePaths.length ? null : res.filePaths[0];
-  });
-
-  // The SQLite connector's database file.
-  handle('dialog:pick-database', async () => {
-    const res = await windowDialogs.open({
-      title: t('选择 SQLite 数据库文件'),
-      properties: ['openFile'],
-      filters: [
-        { name: t('SQLite 数据库'), extensions: ['db', 'sqlite', 'sqlite3', 'db3'] },
-        { name: t('所有文件'), extensions: ['*'] }
-      ]
-    }, 'dialog:pick-database');
-    return res.canceled || !res.filePaths.length ? null : res.filePaths[0];
-  });
-
-  handle('dialog:pick-images', async () => {
-    const res = await windowDialogs.open({
-      title: t('添加文件或图片'),
-      properties: ['openFile', 'multiSelections'],
-      filters: [
-        { name: t('所有文件'), extensions: ['*'] },
-        { name: t('图片'), extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp'] }
-      ]
-    }, 'dialog:pick-images');
-    return res.canceled ? [] : res.filePaths;
-  });
 
   handle('shell:open-external', (url) => {
     if (!/^https?:\/\//i.test(url)) throw new Error('only http(s) links can be opened');
@@ -2259,85 +2125,6 @@ const previewRoots = () => [...projectRoots(), app.getPath('home'), require('os'
     if (process.platform !== 'darwin') throw new Error(t('仅 macOS 支持此设置'));
     return shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles');
   });
-
-  // Generated images arrive as base64 data URLs inside the message text, so
-  // there is no file on disk to "show in folder" or drag out of the window.
-  // Decode and write one wherever the user picks.
-  handle('image:save', async (dataUrl) => {
-    const raw = String(dataUrl || '');
-    const m = /^data:image\/(png|jpe?g|gif|webp|avif);base64,(.+)$/is.exec(raw);
-    // A picture the user attached is a file:// URL, not a data URL. Copying the
-    // bytes from disk keeps one save button working for both kinds of image
-    // instead of failing with "not an image data URL" on every attachment.
-    const fileUrl = /^file:\/\/(.+)$/i.exec(raw);
-    const ext = m ? (m[1].toLowerCase() === 'jpeg' ? 'jpg' : m[1].toLowerCase()) : (fileUrl ? (path.extname(decodeURIComponent(fileUrl[1])).slice(1).toLowerCase() || 'png') : '');
-    if (!m && !fileUrl) throw new Error('not an image');
-    const res = await windowDialogs.save({
-      title: t('保存图片'),
-      defaultPath: path.join(app.getPath('downloads'), `cocode-${Date.now()}.${ext}`),
-      filters: [{ name: t('图片'), extensions: [ext] }]
-    }, 'image:save');
-    if (res.canceled || !res.filePath) return null;
-    if (m) await fs.promises.writeFile(res.filePath, Buffer.from(m[2].replace(/\s+/g, ''), 'base64'));
-    else await fs.promises.copyFile(decodeURIComponent(fileUrl[1]), res.filePath);
-    return res.filePath;
-  });
-  handle('shell:show-in-folder', (p) => {
-    if (typeof p !== 'string') return;
-    const home = app.getPath('home');
-    const expanded = filePaths.expandHome(p, home);
-    const target = path.normalize(filePaths.toPlatformPath(expanded, '', home));
-    if (!path.isAbsolute(target)) return;
-    // showItemInFolder silently does nothing for a missing file. Recover the
-    // same way `shell:open-path` does: a transcript often names a bare file or
-    // a path the shell wrote differently (`/c/Users/...`, a subfolder), and the
-    // file itself is right there. Reveal only an unambiguous match.
-    if (fs.existsSync(target)) {
-      shell.showItemInFolder(target);
-      return;
-    }
-    const roots = [...projectRoots(), home];
-    const hits = outputs.isInside(target, roots) ? looseFiles.findAll(target, roots) : [];
-    if (hits.length !== 1) {
-      // The next feedback from this path carries the redacted path and how
-      // many same-named files were found, which separates a wrong path from a
-      // file that was never written.
-      recordEvent('files', 'reveal-missing', { path: target, matches: hits.length });
-      throw new Error(t('本地未找到该文件'));
-    }
-    recordEvent('files', 'reveal-recovered', { path: target, matches: 1 });
-    shell.showItemInFolder(hits[0]);
-  });
-  // Paths can come from agent output; never launch programs or scripts with them,
-  // only reveal those in the file manager.
-  const LAUNCHABLE = /\.(app|command|tool|sh|zsh|bash|exe|bat|cmd|com|ps1|vbs|js|jse|wsf|msi|scr|pkg|dmg|jar|scpt|applescript|workflow|desktop|appimage|run|bin)$/i;
-  handle('shell:open-path', (p) => {
-    if (typeof p !== 'string') return '';
-    // `~` is how the transcript writes home-folder paths; expanding it here
-    // keeps the system-open path working when the renderer could not do it.
-    const home = app.getPath('home');
-    p = filePaths.expandHome(p, home);
-    p = filePaths.toPlatformPath(p, '', home);
-    if (!path.isAbsolute(p)) return '';
-    let target = path.normalize(p);
-    if (!fs.existsSync(target)) {
-      // A link written as `deepseek.md` resolves to <cwd>/deepseek.md, which is
-      // wrong whenever the file actually lives deeper in the project — the user
-      // then sees "已被移动或删除" for a file that is right there. Look for a
-      // unique file with that name inside the workspace; refuse when ambiguous.
-      const alt = looseFiles.findOne(target);
-      if (!alt) throw new Error(t('文件不存在'));
-      target = alt;
-    }
-    const st = fs.statSync(target);
-    const executable = st.isFile() && process.platform !== 'win32' && (st.mode & 0o111) !== 0;
-    if (LAUNCHABLE.test(target) || executable) {
-      shell.showItemInFolder(target);
-      return '';
-    }
-    return shell.openPath(target);
-  });
-  handle('clipboard:write', (text) => clipboard.writeText(String(text || '')));
 }
 
 /**
@@ -2373,6 +2160,7 @@ function wireEngine() {
   automations.on('changed', requestPower.sync);
   backgroundShells.on('changed', requestPower.sync);
   engine.on('state', (state) => {
+    if (state.status === 'ready' && wireEngine.lastStatus !== 'ready') send('context:windows', contextWindows.limits());
     send('engine:state', state);
     if (state.status === 'error' && notifications && wireEngine.lastStatus !== 'error') {
       notifications.engineError(state.error);
@@ -2382,6 +2170,7 @@ function wireEngine() {
     if (state.status !== 'ready') screenIndicator.reset();
   });
   engine.on('notification', (method, params) => {
+    if (sideChats?.handleNotification(method, params)) return;
     params = withoutMemory(params);
     if (params?.item?.type === 'contextCompaction') memoryDelivery.reset(params.threadId);
     params = subagentApprovals?.notification(method, params) || params;
@@ -2407,6 +2196,11 @@ function wireEngine() {
     if (mobileBridge) mobileBridge.onNotification(method, params);
   });
   engine.on('serverRequest', (id, method, params) => {
+    const browserDecision = browserToolDecision(method, params);
+    if (browserDecision) {
+      engine.respond(id, browserDecision);
+      return;
+    }
     if (method === 'item/tool/call' && automations?.bots.ownsTool(params)) {
       const respond = (success, text) => engine.respond(id, { success, contentItems: [{ type: 'inputText', text }] });
       automations.bots.runTool(params).then((text) => respond(true, text), (err) => respond(false, err.message))
@@ -2434,6 +2228,7 @@ function wireEngine() {
     send('auth:changed');
   });
   claude.on('notification', (method, params) => {
+    if (sideChats?.handleNotification(method, params)) return;
     params = withoutMemory(params);
     if (params?.item?.type === 'contextCompaction') memoryDelivery.reset(params.threadId);
     params = subagentApprovals?.notification(method, params) || params;
@@ -2456,6 +2251,7 @@ function wireEngine() {
   // Config failures used to be swallowed by a bare .catch(); surface them instead.
   claude.on('notice', (payload) => send('claude:notice', payload));
   gemini.on('notification', (method, params) => {
+    if (sideChats?.handleNotification(method, params)) return;
     params = withoutMemory(params);
     if (params?.item?.type === 'contextCompaction') memoryDelivery.reset(params.threadId);
     params = subagentApprovals?.notification(method, params) || params;
@@ -2575,7 +2371,7 @@ app.whenReady().then(async () => {
   // A provider that rejects a request as too long often states the model's real
   // window; remember it so compaction happens in time (context-windows.cjs).
   const onContextOverflow = ({ model, limit }) => {
-    if (limit && contextWindows.learn(model, limit)) send('context:windows', contextWindows.all());
+    if (limit && contextWindows.learn(model, limit)) send('context:windows', contextWindows.limits());
   };
   const onToolProgress = (params) => send('codex:notification', { method: 'turn/toolProgress', params });
   turnCosts = new TurnCosts({
@@ -2586,6 +2382,7 @@ app.whenReady().then(async () => {
   const gatewayProxy = new GatewayProxy({
     getUpstream: () => accountManager.gatewayUpstream(),
     getAccessToken: (force) => accountManager.getGatewayKey(force),
+    search: (body) => accountManager.search(body),
     claudeStreamGuard: 'upstream',
     geminiPayloadLimit: COCODE_GEMINI_REQUEST_LIMIT,
     onGeminiPayload: (sessionId, bytes, limit) => gemini?.notePayloadSize(sessionId, bytes, limit),
@@ -2605,7 +2402,35 @@ app.whenReady().then(async () => {
   });
   engine = new Engine({ app, accountManager, gatewayProxy, apiProxy, nativeTools, extraServers: pluginToolServers,
     isUpdating: (method) => updater?.blocksRpc(method) });
-  auth = new AuthService({ engine, accountManager, gatewayProxy });
+  const { feed: promptFeed, INTERVAL_MS: promptInterval } = require('./main/prompt-feed.cjs');
+  auth = new AuthService({ engine, accountManager, gatewayProxy, promptFeed });
+  // No background restarts. All three engines pick up changed notes at a turn boundary.
+  const promptTimer = setInterval(() => {
+    if (loadSettings().authMode) void promptFeed.refresh(undefined, { force: true });
+  }, promptInterval);
+  promptTimer.unref();
+  app.once('will-quit', () => clearInterval(promptTimer));
+  // Tencent realtime ASR is only for signed-in CoCode accounts: the account
+  // server returns a short-lived signed wss URL, and the SecretKey stays there.
+  const voiceData = app.getPath('userData');
+  voiceRuntime = createVoiceRuntime({ cacheDir: path.join(voiceData, 'voice-runtime-local') });
+  if (app.isPackaged) {
+    void removeLegacyVoiceRuntime(voiceData).catch((err) => console.warn('[voice] legacy cleanup:', err.code));
+  }
+  voiceAuth = createVoiceAuth({
+    getAccessToken: () => accountManager.getAccessToken(),
+    getServerUrl: () => accountManager.serverUrl || (auth && typeof auth.defaultServerUrl === 'function' ? auth.defaultServerUrl() : '')
+  });
+  voiceStream = createTencentStream({
+    getUrl: (language, scene) => voiceAuth.getTencentUrl(language, scene),
+    onUsage: (voiceId, seconds) => voiceAuth.reportUsage(voiceId, seconds),
+    sendEvent: (payload) => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('voice:stream-event', payload);
+    }
+  });
+  accountManager.on('changed', () => {
+    if (!accountManager.status().loggedIn) voiceStream?.cancel();
+  });
   // A refreshed list can add or retire Claude/Gemini sub-agent models; drop
   // their idle engine configs so the next turn rebuilds from the new list.
   auth.on('modelsChanged', () => {
@@ -2641,9 +2466,10 @@ app.whenReady().then(async () => {
   // Engine was constructed before the downloader existed; hand it over now so
   // installed native tools reach the agent's PATH.
   engine.nativeTools = nativeTools;
-  screenIndicator = new ScreenIndicator({ electron: require('electron'), getSettings: loadSettings, send, t });
+  screenIndicator = new ScreenIndicator({ electron: require('electron'), getSettings: loadSettings, send, t, escBypassFile: screenControl.escBypassFile(), guideFile: screenControl.guideFile(), yieldFile: screenControl.yieldFile(), fallbackFile: screenControl.fallbackFile() });
   const claudeDeps = {
     app,
+    backgroundPersistence: true,
     resolveBinary: claudeBinary,
     endpoint: async () => {
       const s = loadSettings();
@@ -2667,6 +2493,7 @@ app.whenReady().then(async () => {
   claude = new ClaudeEngine(claudeDeps);
   const geminiDeps = {
     app,
+    backgroundPersistence: true,
     resolveBinary: geminiBinary,
     endpoint: async () => {
       const s = loadSettings();
@@ -2774,6 +2601,7 @@ app.whenReady().then(async () => {
 
   // Desktop tasks are controlled directly on the local network.
   const mobileRunner = createCommandRunner({
+    suggestTitle: (input) => threadTitles.suggest(input),
     onUploaded: (event) => send('projects:file-received', event),
     bots: automations.bots,
     filePreview: createDocumentPreview({
@@ -2867,30 +2695,51 @@ app.whenReady().then(async () => {
   }
 
   pluginProtocol.handleScheme(protocol, () => stagePlugins().map((p) => p.dir), pluginHost);
-  registerVoiceProtocol(protocol, net);
+  registerVoiceProtocol(protocol, net, { runtimeDir: voiceRuntime ? voiceRuntime.dir : undefined });
   configureBrowserPermissions(session.fromPartition(LOCAL_BROWSER_PARTITION));
   configureBrowserPermissions(session.fromPartition(WEB_BROWSER_PARTITION), true);
   createWindow();
   windowInitialized = true;
   // An ad-hoc update changes the cdhash, so macOS may drop Screen Recording /
   // Accessibility without any visible error. permissionHealth was prepared
-  // before the updater so it can snapshot the pre-update grants; compare with
-  // that snapshot and walk the user back through System Settings instead of
-  // letting the feature fail silently.
-  setTimeout(() => { permissionHealth?.promptIfNeeded({ parent: mainWindow }).catch(() => {}); }, 2500).unref?.();
+  // before the updater so it can snapshot the pre-update grants; the window's
+  // first show event triggers the comparison once sheets can be displayed.
   configureCoBotQuickOpen(loadSettings().cobotQuickOpen);
+  applyTakeoverHotkey();
   accountNoticeInbox.start();
   renderQueue.start();
   agentMessages.start();
   pluginInstaller.start();
   pluginHost.sync();
-  // Screen control installs its driver when the switch is turned on. An app
-  // update must also move an already-enabled install to the bundled version;
-  // otherwise the old driver keeps running until the switch is cycled.
-  if (loadSettings().screenControl && loadSettings().screenControl.enabled) {
-    await screenControl.install(nativeTools).catch((err) => console.error('[screen-control] update:', err.message));
-  }
-  engine.start();
+  // Screen control is on by default. When this build ships the component, unpack
+  // or update it in the background: never block startup, never download in a
+  // build without a bundle, never raise OS permission prompts.
+  const screenPrepared = screenControl.ensureInstalled(nativeTools, loadSettings())
+    .then(async (res) => {
+      // One resident service for every conversation; the embedded path stays
+      // the fallback when the socket cannot be started.
+      const ready = await screenControl.ensureDaemon().catch((err) => {
+        console.error('[cua-daemon] start:', err.message);
+        return false;
+      });
+      if (ready) console.log('[cua-daemon] resident service ready');
+      return res;
+    })
+    .catch((err) => { console.error('[screen-control] prepare:', err.message); return null; });
+  const engineStarted = engine.start();
+  // Once both the engine and the component are ready, rewrite config.toml and
+  // reload MCP so `cocode-cua` really enters the running config (the engine may
+  // not have been ready when the background unpack finished).
+  Promise.all([screenPrepared, engineStarted]).then(([res]) => {
+    if ((res && res.changed) || screenControl.daemonStatus().ready) return reloadMcp();
+  }).catch((err) => console.error('[screen-control] prepare:', err.message));
+  // Idle/RSS guard rails. A running turn keeps the service; when it stops, the
+  // config is rewritten so the next connection takes the embedded fallback or a
+  // fresh socket path.
+  screenControl.startDaemonSweep({
+    isBusy: () => Boolean(screenIndicator && screenIndicator.tracker && screenIndicator.tracker.active),
+    onStop: () => { reloadMcp().catch((err) => console.error('[cua-daemon] reload:', err.message)); }
+  });
   // Connectors added earlier (or by an older build) may be waiting for a runtime.
   ensureConnectorRuntime().then((prep) => {
     if (prep.needed && !prep.wasReady && !prep.error) reloadMcp();
@@ -2982,4 +2831,17 @@ app.on('before-quit', () => {
   pluginBridge.close();
   if (browserAgent) browserAgent.close();
   if (engine) engine.stop();
+});
+
+// The first before-quit listener above queues interrupted turns and closes the
+// engines. Wait for those history writes before the process leaves, so a normal
+// quit cannot drop a reply that was already finished.
+let historyQuitDrained = false;
+app.on('before-quit', (event) => {
+  if (historyQuitDrained) return;
+  const owners = [claude, gemini].filter((owner) => owner && owner._writer);
+  if (!owners.length) return;
+  event.preventDefault();
+  historyQuitDrained = true;
+  Promise.allSettled(owners.map((owner) => owner.closePersistence())).finally(() => app.quit());
 });

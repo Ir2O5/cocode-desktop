@@ -16,7 +16,7 @@ const TIER_NAMES = ['quick', 'standard', 'deep'];
 const TIERS = [
   {
     name: 'quick',
-    description: 'Fast, low-cost executor for bounded mechanical work: searching, reading many files, bulk summaries, format conversion, and simple verification. Use when the task is well-specified and easy to check.',
+    description: 'For bounded mechanical work: searching, reading many files, bulk summaries, format conversion, and simple verification. Use when the task is well-specified and easy to check.',
     prompt: 'You are the quick execution tier. Handle only the assigned, well-specified subtask. Work efficiently, use the parent conversation\'s tools and permissions, and do not expand the scope or make product decisions. Return the result, the evidence you checked, and any blocker to the lead.'
   },
   {
@@ -31,12 +31,50 @@ const TIERS = [
   }
 ];
 
-const QUICK_RE = /(flash[\s._-]?lite|haiku|\beco\b|\bfree\b|\bmini\b|\bair\b|\blight\b)/i;
-// Google has announced this one for retirement; keep it usable when selected
-// explicitly, but never auto-recommend it for a tier.
-const RETIRED_RE = /gemini-3\.8-flash/i;
-const DEEP_RE = /(opus|\bpro\b|\bmax\b|ultra|neon|hydrogen)/i;
-const STANDARD_RE = /(sonnet|flash|carbon|argon)/i;
+const SECTIONS = ['value', 'mainstream', 'flagship'];
+// These remain available for explicit selection, even on older server lists.
+const MANUAL_ONLY = /(?:^|\/)gemini-3\.(?:8-flash|5-flash-lite)$/i;
+const NON_CHAT = /(?:^|[-_./\s:])(?:images?|img|banana|videos?|veo|sora|seedance|kling|vidu|runway|pika|t2v|i2v|imagine|embed(?:ding)?s?|whisper|tts|moderation|rerank(?:er)?|transcribe|transcription|bge)(?=$|[-_./\s:\d])/i;
+
+// Keep only routing metadata. Legacy id-only caches have no recommendations.
+function routingModels(models) {
+  const rows = new Map();
+  for (const model of Array.isArray(models) ? models : []) {
+    const id = typeof model === 'string' ? model : model?.id || model?.slug;
+    if (typeof id !== 'string' || !id || rows.has(id)) continue;
+    const tags = Array.isArray(model.sections) ? model.sections : [model.section];
+    const excluded = model.isImage || model.isVideo || model.imageOptions || model.videoOptions
+      || NON_CHAT.test(id + ' ' + (model.displayName || '')) || MANUAL_ONLY.test(id);
+    rows.set(id, { id, sections: excluded ? [] : SECTIONS.filter((tag) => tags.includes(tag)) });
+  }
+  return [...rows.values()];
+}
+
+// Transient provider errors affect automatic picks only, never manual pins.
+const unavailableUntil = new Map();
+function recordChildFailure(id, status) {
+  if (typeof id !== 'string' || !id || id === '-' || ![404, 429, 502, 503, 504].includes(status)) return;
+  unavailableUntil.set(id.toLowerCase(), Date.now() + 5 * 60_000);
+}
+
+function pruneFailures() {
+  const now = Date.now();
+  for (const [id, until] of unavailableUntil) if (until <= now) unavailableUntil.delete(id);
+}
+
+function coolingModels() {
+  pruneFailures();
+  return [...unavailableUntil.keys()];
+}
+
+function candidates(rows, tier) {
+  pruneFailures();
+  for (const section of SECTIONS.slice(TIER_NAMES.indexOf(tier))) {
+    const pool = rows.filter((m) => m.sections.includes(section) && !unavailableUntil.has(m.id.toLowerCase()));
+    if (pool.length) return pool.map((m) => m.id);
+  }
+  return [];
+}
 
 const isClaudeModel = (id) => /claude|anthropic/i.test(String(id || ''));
 const isGeminiModel = (id) => /gemini/i.test(String(id || ''));
@@ -67,19 +105,7 @@ function modelsForChannel(models, channel) {
 }
 
 function autoPick(models, tier) {
-  const list = slugs(models).filter((model) => !RETIRED_RE.test(model));
-  if (!list.length) return '';
-  if (tier === 'quick') {
-    return list.find((m) => QUICK_RE.test(m)) || list[0];
-  }
-  if (tier === 'deep') {
-    const deep = list.filter((m) => DEEP_RE.test(m));
-    return deep.length ? deep[deep.length - 1] : list[list.length - 1];
-  }
-  const standard = list.filter((m) => /(sonnet|flash)/i.test(m) && !QUICK_RE.test(m) && !DEEP_RE.test(m));
-  if (standard.length) return standard[0];
-  const rest = list.filter((m) => !QUICK_RE.test(m) && !DEEP_RE.test(m));
-  return rest.length ? rest[Math.min(1, rest.length - 1)] : list[0];
+  return candidates(routingModels(models), tier)[0] || '';
 }
 
 function allowedModel(channel, model, list) {
@@ -98,60 +124,63 @@ function allowedModel(channel, model, list) {
   return canonical;
 }
 
-/** Resolve every tier to one model per channel. Configured values win; blanks are auto-picked. */
-function resolveTierModels(settings, models) {
-  const configured = settings && settings.subagentTiers && typeof settings.subagentTiers === 'object'
-    ? settings.subagentTiers
-    : {};
-  const list = slugs(models);
-  const out = {};
+function resolvePools(settings, models) {
+  const rows = routingModels(models);
+  const ids = slugs(rows);
+  const pools = {};
   for (const tier of TIER_NAMES) {
-    const row = configured[tier] && typeof configured[tier] === 'object' ? configured[tier] : {};
-    out[tier] = {};
+    pools[tier] = {};
     for (const channel of CHANNELS) {
-      out[tier][channel] = allowedModel(channel, row[channel], list)
-        || autoPick(modelsForChannel(list, channel), tier);
+      const pin = allowedModel(channel, settings?.subagentTiers?.[tier]?.[channel], ids);
+      const local = rows.filter(({ id }) => channel === 'codex' || channelOfModel(id) === channel);
+      pools[tier][channel] = pin ? [pin] : candidates(local, tier);
     }
   }
-  return out;
+  return pools;
 }
 
-/** Built-in role objects, ready for the shared renderers. Empty when the user turned tiers off. */
-function resolveTierAgents(settings, models) {
-  const configured = settings && settings.subagentTiers;
-  if (configured && configured.enabled === false) return [];
-  if (settings && settings.multiAgent === false) return [];
-  const resolved = resolveTierModels(settings, models);
-  return TIERS.map((tier) => ({
-    name: tier.name,
-    description: tier.description,
-    prompt: tier.prompt,
-    access: 'inherit',
-    model: '',
-    models: { ...resolved[tier.name] },
-    enabled: true,
-    builtin: true
-  }));
+function resolveTierModels(settings, models) {
+  const pools = resolvePools(settings, models);
+  return Object.fromEntries(TIER_NAMES.map((tier) => [
+    tier, Object.fromEntries(CHANNELS.map((ch) => [ch, pools[tier][ch][0] || '']))
+  ]));
 }
 
-/** Prompt section for the main model. Lists only the current channel's resolved ids. */
-function tierPrompt(settings, models) {
-  const configured = settings && settings.subagentTiers;
-  if (configured && configured.enabled === false) return '';
-  if (settings && settings.multiAgent === false) return '';
-  const channel = channelOfMain(settings && settings.model);
-  const resolved = resolveTierModels(settings, models);
-  const rows = TIERS.map((tier) => {
-    const model = resolved[tier.name][channel];
-    return `- \`${tier.name}\`${model ? ` (model \`${model}\`)` : ' (inherits your model)'}: ${tier.description}`;
+// Model-specific role names also work on native engines without a model override.
+function resolveTierAgents(settings, models, channel = channelOfMain(settings?.model)) {
+  if (settings?.subagentTiers?.enabled === false || settings?.multiAgent === false) return [];
+  const pools = resolvePools(settings, models);
+  return TIERS.flatMap((tier) => {
+    const pool = pools[tier.name];
+    return Array.from({ length: Math.max(1, pool[channel].length) }, (_, index) => {
+      const model = pool[channel][index];
+      const description = index ? 'Alternative for ' + tier.name + ' tasks.' : tier.description;
+      return {
+        name: index ? tier.name + '_' + (index + 1) : tier.name,
+        description: model ? description + ' Model: ' + model + '.' : description,
+        prompt: tier.prompt,
+        access: 'inherit',
+        model: '',
+        models: Object.fromEntries(CHANNELS.map((ch) => [ch, pool[ch][index] || ''])),
+        enabled: true,
+        builtin: true
+      };
+    });
   });
+}
+
+function tierPrompt(settings, models, channel = channelOfMain(settings?.model)) {
+  const agents = resolveTierAgents(settings, models, channel);
+  if (!agents.length) return '';
+  const rows = agents.map((agent) => '- `' + agent.name + '`: ' + agent.description
+    + (agent.models[channel] ? '' : ' No model override.'));
   return `## Sub-agent model tiers
 
-The runtime exposes three sub-agent tiers. Choose by task difficulty and pass the tier as the sub-agent type (\`agent_type\` on Codex, \`subagent_type\` on Claude, \`agent_name\` on Gemini). Never name a model from another channel: each tier is mapped to a model this channel actually offers.
+Choose by task difficulty. Pass the role name as the sub-agent type (\`agent_type\` on Codex, \`subagent_type\` on Claude, \`agent_name\` on Gemini). Numbered roles are same-tier alternatives. Choose the best fit for the task, respecting user choices. Use only these roles for automatic model selection. An empty tier uses the conversation default.
 
 ${rows.join('\n')}
 
-If a tier shows no model, it inherits your model. If the tier tool is not available on this channel, use the default sub-agent model.`;
+If a model fails, avoid it for the rest of this task. Check for partial work before retrying. Prefer a different same-tier role, then a stronger tier, then the parent. Never repeat a completed side effect.`;
 }
 
 module.exports = {
@@ -163,6 +192,10 @@ module.exports = {
   channelOfModel,
   channelOfMain,
   modelsForChannel,
+  routingModels,
+  recordChildFailure,
+  coolingModels,
+  clearFailures: () => unavailableUntil.clear(),
   autoPick,
   resolveTierModels,
   resolveTierAgents,

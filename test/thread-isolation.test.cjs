@@ -24,8 +24,12 @@ function setup() {
     runningThreads: new Set(['opus', 'deepseek']), readyWaiters: [],
     models: [], engineGeneration: 1, booted: false
   };
+  const recent = [];
   const context = vm.createContext({
+    takeover: { owns: () => false, turnStarted() {}, turnEnded() {}, needsAnswer() {} },
     S, TURN_MODEL_KEY: 'cocode:turn-models', THREAD_PREFS_KEY: 'cocode:thread-prefs',
+    recent,
+    rememberRecentModel: (id) => { if (id) recent.push(id); },
     PERMISSIONS: { readOnly: { label: '只读' }, default: { label: '默认' }, fullAccess: { label: '完全访问' } },
     localStorage: { getItem: (k) => storage.get(k) || null, setItem: (k, v) => storage.set(k, v) },
     refreshAuth: async () => {}, renderSidebar() {}, scheduleTurnRender() {}, findThreadMeta: () => null,
@@ -38,21 +42,34 @@ function setup() {
     },
     renderModelPill() {}, preferredEffortForModel: () => null, clampEffort: (_levels, effort) => effort,
     pluginNotification() {},
-    window: { ThreadRender: { commitSwitch() {} } }, console
+    window: { ThreadRender: { commitSwitch() {} }, UI: { applyFontSize() {} } }, console
   });
   load(context, ['loadThreadPrefs', 'threadPref', 'writeThreadPrefs', 'rememberThreadPref', 'permissionModeFor', 'rememberThreadPermission', 'setCurrentPermission', 'pinThreadPermission', 'recordTurnModel', 'onNotification', 'onEngineReady', 'knownModelId', 'syncModelToThread', 'isFastModel', 'fastModeOn', 'setFastMode', 'rememberThreadFastMode', 'fastTierFor']);
-  return { context, S, storage, opus, deepseek };
+  return { context, S, storage, opus, deepseek, recent };
 }
 
 (async () => {
   {
-    const { context, storage, opus } = setup();
+    const { context, storage, opus, recent } = setup();
     opus.turns.push({ id: 'background-turn', _model: 'claude-opus-5.5', items: [] });
     context.onNotification('turn/started', { threadId: 'opus', turn: { id: 'background-turn', startedAt: 1 } });
     const recorded = JSON.parse(storage.get('cocode:turn-models'));
     assert.strictEqual(recorded.opus['background-turn'], 'claude-opus-5.5');
     assert.strictEqual(opus.turns[0]._model, 'claude-opus-5.5');
+    assert.deepStrictEqual(recent, ['claude-opus-5.5'], 'a turn that really started records the model as recently used');
     console.log('ok: background Opus turn is not labelled with the foreground DeepSeek model');
+  }
+  {
+    const { context, S, recent } = setup();
+    S.views.set('child', { id: 'child', meta: { parentThreadId: 'opus', model: 'kimi-k3' }, turns: [], resumed: true, loaded: true });
+    // A sub-agent thread (opened from 查看对话) and compaction turns are not the user's own messages.
+    context.onNotification('turn/started', { threadId: 'child', turn: { id: 'child-turn', model: 'kimi-k3', startedAt: 1 } });
+    assert.deepStrictEqual(recent, [], 'sub-agent turns never enter the recent list');
+    context.onNotification('turn/started', { threadId: 'opus', turn: { id: 'compact-99', startedAt: 1 } });
+    assert.deepStrictEqual(recent, [], 'compaction turns record no model');
+    context.onNotification('turn/started', { threadId: 'opus', turn: { id: 'opus-turn-2', model: 'claude-opus-5.6', startedAt: 2 } });
+    assert.deepStrictEqual(recent, ['claude-opus-5.6'], 'a real turn in the user conversation does');
+    console.log('ok: only real turns in the user’s own conversations make a model recently used');
   }
   {
     const { context, S, opus, deepseek } = setup();
@@ -128,7 +145,7 @@ function setup() {
       toast: (message) => { throw new Error(message); }, tr: (message, args = []) => message.replace(/\{(\d+)\}/g, (_, i) => args[i]),
       window: { ThreadRender: { rerenderTurn(view) { painted.push(view.id); }, scrollToBottom() {} } }
     });
-    load(context, ['permissionModeFor', 'rememberThreadPermission', 'startComposerTurn', 'submit']);
+    load(context, ['permissionModeFor', 'rememberThreadPermission', 'isMissingThreadError', 'startComposerTurn', 'submit']);
     const sending = context.submit();
     assert.strictEqual(gpt.turns[0]._model, 'gpt-6-astra');
     S.activeThreadId = 'deepseek';
@@ -175,17 +192,31 @@ function setup() {
   }
   {
     const { context } = setup();
-    load(context, ['startComposerTurn']);
+    load(context, ['isMissingThreadError', 'startComposerTurn']);
     const params = { threadId: 'original', clientUserMessageId: 'message-1' };
     const missing = Object.assign(new Error('thread not found: original'), { code: -32600 });
     let sends, resumes, stop;
     for (const err of [new Error('turn/start timed out'), new Error('unexpected EOF'),
-      new Error(missing.message), Object.assign(new Error('thread not found: other'), { code: -32600 })]) {
+      new Error(missing.message), Object.assign(new Error('thread not found: other'), { code: -32600 }),
+      Object.assign(new Error('thread not loaded: other'), { code: -32600 })]) {
       sends = resumes = 0;
       context.api = { rpc: async () => { sends++; throw err; } };
       context.resumeThreadSession = async () => { resumes++; };
       await assert.rejects(context.startComposerTurn(params, () => false), (e) => e === err);
       assert.deepStrictEqual([sends, resumes], [1, 0]);
+    }
+    for (const err of [
+      Object.assign(new Error('thread not loaded: original'), { code: -32600 }),
+      Object.assign(new Error('thread/read failed: thread not loaded: original'), { code: -32600 }),
+      Object.assign(new Error('thread is not loaded'), { code: -32600 }),
+      Object.assign(new Error('no active thread'), { code: -32600 })
+    ]) {
+      sends = resumes = 0;
+      context.api = { rpc: async () => { sends++; if (sends === 1) throw err; return { turn: { id: 'ok' } }; } };
+      context.resumeThreadSession = async (id) => { resumes++; assert.equal(id, params.threadId); };
+      const res = await context.startComposerTurn(params, () => false);
+      assert.deepStrictEqual(res, { turn: { id: 'ok' } });
+      assert.deepStrictEqual([sends, resumes], [2, 1], err.message);
     }
     for (const outcome of ['still missing', 'no history', 'stopped']) {
       sends = resumes = 0;
@@ -257,10 +288,11 @@ function setup() {
     const { context, S, storage } = setup();
     S.settings.model = 'claude-opus-5.5';
     let finish;
+    const recent = [];
     Object.assign(context, {
       $: () => null, draftKey: () => `t:${S.activeThreadId}`,
       drafts: {}, persistDrafts() {}, rememberModelEffort() {},
-      renderEfforts() {}, renderTuning() {}, renderList() {}, syncFast() {}, currentModel: () => null,
+      renderTuning() {}, markCurrent() {}, renderDetail() {}, rememberRecentModel: (id) => recent.push(id), currentModel: () => null,
       api: { updateSettings: () => new Promise((resolve) => { finish = resolve; }) }
     });
     load(context, ['adoptSettings', 'choose']);
@@ -273,6 +305,42 @@ function setup() {
     const prefs = JSON.parse(storage.get('cocode:thread-prefs'));
     assert.strictEqual(prefs.deepseek.model, 'deepseek-v4.1-flash');
     assert.strictEqual(prefs.opus.model, 'claude-opus-5.5');
+    assert.deepStrictEqual(recent, [], 'picking a model without sending a message does not count as recently used');
     console.log('ok: a delayed DeepSeek picker save cannot overwrite the reopened Opus conversation');
+  }
+  {
+    // A repeat-loop recovery turn takes the same replay path; otherwise an
+    // engine restart leaves the automatic follow-up unsent.
+    const sourceTurn = { id: 'turn-1', status: 'failed', _model: 'm', items: [] };
+    const view = { id: 't1', meta: { model: 'm' }, turns: [sourceTurn] };
+    const S = {
+      activeThreadId: 't1', views: new Map([['t1', view]]),
+      runningThreads: new Set(), queues: new Map(), engine: { status: 'ready' },
+      models: [{ id: 'm', efforts: [{ effort: 'high' }], defaultEffort: 'high' }],
+      settings: { reasoningEffort: 'high' }, tokenUsage: {}
+    };
+    let attempts = 0, resumes = 0, notified = 0;
+    const context = vm.createContext({
+      takeover: { owns: () => false, turnStarted() {}, turnEnded() {}, needsAnswer() {} },
+      S, console: { warn() {} },
+      window: { AutoContinue: { REPEAT_PROMPT: 'repeat', CONTINUE_PROMPT: 'continue' } },
+      api: { rpc: async (method) => {
+        assert.strictEqual(method, 'turn/start');
+        attempts++;
+        if (attempts === 1) throw Object.assign(new Error('thread not found: t1'), { code: -32600 });
+        return { turn: { id: 'turn-2' } };
+      } },
+      threadPref: () => ({}), clampEffort: () => 'high',
+      pinThreadPermission() {}, permissionModeFor: () => 'default', permissionFor: () => ({}),
+      fastTierFor: () => ({}), approvalPolicyFor: () => 'never',
+      applyExtraRoots() {}, renderSidebar() {}, updateComposerState() {},
+      resumeThreadSession: async (id) => { assert.strictEqual(id, 't1'); resumes++; },
+      notifyTurnFinished: () => { notified++; }
+    });
+    load(context, ['isMissingThreadError', 'resumeAndReplay', 'continueRepeat']);
+    await context.continueRepeat('t1', sourceTurn);
+    assert.deepStrictEqual([attempts, resumes, notified], [2, 1, 0]);
+    assert.ok(S.runningThreads.has('t1'));
+    console.log('ok: repeat-loop recovery resumes a missing thread and retries turn/start once');
   }
 })().catch((err) => { console.error(err); process.exitCode = 1; });

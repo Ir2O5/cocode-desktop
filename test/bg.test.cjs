@@ -79,6 +79,68 @@ function run(args) {
     assert.strictEqual(bg.hasMarker(file, 'old marker'), false);
     assert.strictEqual(bg.hasMarker(file, '测试完成'), true);
   });
+  await test('listing and waiting read one snapshot, while log growth and registry replacements stay visible', async () => {
+    const dir = fs.mkdtempSync(path.join(temp, 'history-'));
+    const store = path.join(dir, 'jobs.json');
+    const log = path.join(dir, 'job.log');
+    const jobs = Array.from({ length: 100 }, (_, i) => ({
+      id: 'job-' + i, pid: process.pid, started: i + 1, sessionID: 'thread-test', log, command: 'fixture'
+    }));
+    const write = () => {
+      fs.writeFileSync(store + '.tmp', JSON.stringify({ jobs }));
+      fs.renameSync(store + '.tmp', store);
+    };
+    write();
+    fs.writeFileSync(log, '');
+    const read = fs.readFileSync;
+    let reads = 0;
+    process.env.COCODE_BG_DIR = dir;
+    fs.readFileSync = function (file, ...args) {
+      if (file === store) reads++;
+      return read.call(this, file, ...args);
+    };
+    try {
+      const rows = bg.list().split('\n');
+      assert.equal(reads, 1);
+      assert.equal(rows.length, 20);
+      assert.match(rows[0], /^job-99  running/);
+      assert.match(rows.at(-1), /^job-80  running/);
+      const waiting = bg.output({ id: 'job-99', waitFor: 'ready', timeout: 3 });
+      fs.appendFileSync(log, 'ready');
+      assert.match(await waiting, /pattern matched/);
+      assert.equal(reads, 2, 'log changes do not require reparsing the registry');
+      const ending = bg.output({ id: 'job-99', untilExit: true, timeout: 3 });
+      jobs.at(-1).exitCode = 7;
+      write();
+      assert.match(await ending, /exited with code 7/);
+      assert.equal(reads, 4, 'a replace must invalidate the held record');
+    } finally {
+      process.env.COCODE_BG_DIR = bgDir;
+      fs.readFileSync = read;
+    }
+  });
+  await test('a supervisor exiting during the PID check keeps its actual exit code', async () => {
+    const dir = fs.mkdtempSync(path.join(temp, 'exit-race-'));
+    const store = path.join(dir, 'jobs.json');
+    const job = { id: 'racing', pid: 10001, supervisor: 10002, log: path.join(dir, 'empty.log'), started: 1 };
+    fs.writeFileSync(store, JSON.stringify({ jobs: [job] }));
+    const kill = process.kill;
+    process.env.COCODE_BG_DIR = dir;
+    process.kill = (pid, signal) => {
+      assert.equal(signal, 0);
+      if (pid === job.pid) {
+        fs.writeFileSync(store + '.tmp', JSON.stringify({ jobs: [{ ...job, exitCode: 7, ended: 2 }] }));
+        fs.renameSync(store + '.tmp', store);
+      }
+      throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+    };
+    try {
+      assert.match(await bg.output({ id: job.id, untilExit: true, timeout: 2 }), /exited with code 7/);
+    } finally {
+      process.kill = kill;
+      process.env.COCODE_BG_DIR = bgDir;
+    }
+  });
   await test('background service returns before exit and keeps writing to its log', async () => {
     const fixture = path.join(temp, 'child with spaces.cjs');
     const log = path.join(temp, 'service log.txt');

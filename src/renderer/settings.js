@@ -10,7 +10,8 @@
     [tr('通用'), [
       ['general', tr('常规')],
       ['appearance', tr('外观')],
-      ['shortcuts', tr('快捷键')]
+      ['shortcuts', tr('快捷键')],
+      ['screen', tr('屏幕操作')]
     ]],
     [tr('账号与模型'), [
       ['account', tr('账号与用量')],
@@ -100,7 +101,8 @@
     const connectors = (el) => window.Connectors.render(el, ui);
     const native = (el) => window.NativeToolsPage.render(el, ui);
     const security = (el) => window.SecurityPage.render(el, ui);
-    ({ general, appearance, shortcuts, security, account, provider, prompts, personalization, skills, connectors, plugins, capabilities, native, mobile, archived, about })[current](inner);
+    const screen = (el) => window.ScreenControlPage.render(el, ui);
+    ({ general, appearance, shortcuts, screen, security, account, provider, prompts, personalization, skills, connectors, plugins, capabilities, native, mobile, archived, about })[current](inner);
   }
 
   /**
@@ -139,6 +141,27 @@
 
   // ---- Plugins: colour theme, desktop pet, installed DSH plugins ----------
 
+  /** The built-in colour themes as cards; the art shows each theme in the current scheme. */
+  function paletteCards(settings, choose) {
+    const { THEMES, STOCK } = window.ColorThemes;
+    const stock = { bg: 'light-dark(#ffffff, #1e1e1e)', side: 'light-dark(#f7f7f8, #171717)', user: 'light-dark(#f1f1f2, #2c2c2c)', accent: 'light-dark(#0d0d0d, #ececec)' };
+    const pair = (t, name) => `light-dark(${t.light[name]}, ${t.dark[name]})`;
+    const cards = h('div.palette-grid', { role: 'radiogroup', 'aria-label': tr('配色主题') });
+    for (const t of [STOCK, ...THEMES]) {
+      const c = t.light ? { bg: pair(t, '--bg'), side: pair(t, '--bg-sidebar'), user: pair(t, '--bg-user'), accent: pair(t, '--accent') } : stock;
+      const art = h('span.palette-art', { 'aria-hidden': 'true' }, h('i'), h('b'), h('em'));
+      for (const [k, v] of Object.entries(c)) art.style.setProperty(`--p-${k}`, v);
+      cards.appendChild(h('button.palette-card', {
+        type: 'button', role: 'radio', 'data-key': t.key, 'data-theme-id': t.id, onclick: () => choose(t.id)
+      }, art, h('span.palette-name', { html: `<span>${tr(t.name)}</span>${icon('check')}` })));
+    }
+    const syncCards = () => {
+      for (const card of cards.children) card.setAttribute('aria-checked', String(card.dataset.themeId === (settings.pluginTheme || '')));
+    };
+    syncCards();
+    return { cards, syncCards };
+  }
+
   /**
    * Rows under 界面. Lists come from the main process (main/plugins.cjs); a
    * package that failed validation is shown disabled with the reason, so a pet
@@ -157,6 +180,14 @@
         toast(err.message, { kind: 'error' });
       }
     };
+    // Built-in and plugin themes share one setting: choosing either clears the other.
+    const chooseTheme = (id) => {
+      settings.pluginTheme = id;
+      syncCards();
+      themeSel.value = window.ColorThemes.find(id) ? '' : id;
+      return apply({ pluginTheme: id });
+    };
+    const { cards, syncCards } = paletteCards(settings, chooseTheme);
     const folderBtn = (kind) => h('button.btn.small', {
       type: 'button',
       text: tr('打开文件夹'),
@@ -165,7 +196,7 @@
     const option = (value, text, selected, error) => h('option', { value, text: error ? `${text}（${tr('无法使用')}：${error}）` : text, selected, disabled: Boolean(error) });
 
     const themeSel = h('select.text-input.compact-select', null);
-    themeSel.appendChild(option('', tr('默认'), !settings.pluginTheme));
+    themeSel.appendChild(option('', tr('不使用'), !settings.pluginTheme || Boolean(window.ColorThemes.find(settings.pluginTheme))));
     const byAuthor = (label, author) => (author ? `${label} · ${tr('作者')} ${author}` : label);
     for (const th of themes) themeSel.appendChild(option(th.id, byAuthor(th.name, th.author), th.id === settings.pluginTheme, th.error));
     // Themes a running plugin offered (e.g. a theme kit's presets), unless already listed.
@@ -186,8 +217,11 @@
       const id = `plugin:${m.dir}`;
       themeSel.appendChild(option(id, `${m.name} · ${tr('界面主题')}`, settings.pluginTheme === id));
     }
-    themeSel.addEventListener('change', () => apply({ pluginTheme: themeSel.value }));
-    ui.appendChild(settingRow(tr('配色主题'), tr('来自已安装的 DeepSeek Harness 主题插件，或主题文件夹里的 JSON 配色文件。'), h('div.row', null, themeSel, folderBtn('themes'))));
+    themeSel.addEventListener('change', () => chooseTheme(themeSel.value));
+    const themeRow = settingRow(tr('配色主题'), tr('每套都有浅色和深色两版，跟随上面的深浅色设置。'), cards);
+    themeRow.classList.add('stacked');
+    ui.appendChild(themeRow);
+    ui.appendChild(settingRow(tr('插件主题'), tr('来自已安装的 DeepSeek Harness 主题插件，或主题文件夹里的 JSON 配色文件。选用后会代替上面的配色主题。'), h('div.row', null, themeSel, folderBtn('themes'))));
 
     const pet = settings.pet || {};
     const petSel = h('select.text-input.compact-select', null);
@@ -674,6 +708,79 @@
     // The reasoning language is not a user setting: it always follows the
     // interface language (see main/thinking-language.cjs).
     ui.appendChild(settingRow(tr('界面语言'), tr('切换后窗口会重新加载，正在运行的任务不受影响。'), langSeg));
+    // Conversation font size. The preview below reuses the transcript classes,
+    // so dragging the slider shows the real result before the value is saved.
+    const fontLimits = window.UI.fontSizeLimits;
+    const fontSizeLabel = tr('字体大小');
+    const fontSizeRange = h('input.slider', {
+      type: 'range',
+      min: String(fontLimits.min),
+      max: String(fontLimits.max),
+      step: '1',
+      value: String(window.UI.normalizeFontSize(settings.fontSize)),
+      'aria-label': fontSizeLabel
+    });
+    const fontSizeValue = h('span.slider-value');
+    const defaultFontSize = fontLimits.defaultValue;
+    const defaultFontPercent = ((defaultFontSize - fontLimits.min) / (fontLimits.max - fontLimits.min)) * 100;
+    const fontSizeDefault = h('button.font-size-default', {
+      type: 'button',
+      title: tr('恢复默认字号 {0} px', [defaultFontSize]),
+      'aria-label': tr('恢复默认字号 {0} px', [defaultFontSize]),
+      style: `left:${defaultFontPercent}%`
+    });
+    const fontSizeRail = h('div.font-size-rail', null, fontSizeDefault);
+    const fontSizeTrack = h('div.font-size-track', null, fontSizeRange, fontSizeRail);
+    const previewThread = h('div.font-preview-thread', null,
+      h('div.user-msg', null, h('div.user-bubble', { text: tr('帮我总结一下这次更新的重点。') })),
+      h('div.agent-msg', null, h('div.md', null,
+        h('p', null, h('strong', { text: tr('这次更新主要改进了阅读体验。') })),
+        h('p', { text: tr('正文、标题和代码会按同一比例缩放，调整后立即生效。') }),
+        h('ul', null,
+          h('li', { text: tr('拖动滑块可以实时预览效果') }),
+          h('li', { text: tr('重启 CoCode 后设置仍会保留') })))));
+    const sampleCodeLine = h('p');
+    sampleCodeLine.innerHTML = tr('输入 <code>npm test</code> 后，所有检查都会重新运行。');
+    previewThread.querySelector('.md').appendChild(sampleCodeLine);
+    const fontPreview = h('div.font-preview', { role: 'group', 'aria-label': tr('字体大小预览') },
+      h('div.font-preview-label', { text: tr('预览') }),
+      previewThread);
+    const paintFontSize = (value) => {
+      const size = window.UI.normalizeFontSize(value);
+      fontSizeValue.textContent = `${size} px`;
+      fontSizeRange.style.setProperty('--fill', `${((size - fontLimits.min) / (fontLimits.max - fontLimits.min)) * 100}%`);
+      previewThread.style.setProperty('--chat-font-size', `${size}px`);
+    };
+    fontSizeRange.addEventListener('input', () => paintFontSize(fontSizeRange.value));
+    fontSizeDefault.addEventListener('click', () => {
+      if (fontSizeRange.disabled) return;
+      fontSizeRange.value = String(defaultFontSize);
+      paintFontSize(defaultFontSize);
+      fontSizeRange.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    fontSizeRange.addEventListener('change', async () => {
+      const wanted = window.UI.normalizeFontSize(fontSizeRange.value);
+      fontSizeRange.disabled = true;
+      try {
+        const next = await api.updateSettings({ fontSize: wanted });
+        settings.fontSize = next.fontSize;
+        window.App.applyTheme(next);
+        paintFontSize(next.fontSize);
+      } catch (err) {
+        toast(err.message, { kind: 'error' });
+        paintFontSize(settings.fontSize);
+      } finally {
+        fontSizeRange.value = String(window.UI.normalizeFontSize(settings.fontSize));
+        fontSizeRange.disabled = false;
+      }
+    });
+    paintFontSize(settings.fontSize);
+    ui.appendChild(h('div.setting-row.stacked', null,
+      h('div.setting-text', null,
+        h('div.setting-label', { text: fontSizeLabel }),
+        h('div.setting-desc', { text: tr('调整对话中消息正文、代码和输入框的字号，拖动时可在下方实时预览。') })),
+      h('div.slider-row', null, fontSizeTrack, fontSizeValue),
+      fontPreview));
     const motionLabel = tr('界面动画');
     const motion = h('select.text-input.compact-select', { 'aria-label': motionLabel },
       h('option', { value: 'system', text: tr('跟随系统') }),
@@ -1483,6 +1590,45 @@
     })));
     root.appendChild(s);
 
+    // ---- Web search: CoCode account service (default) or a personal key ----
+    const sc = settings.search || {};
+    const searchSection = section(tr('联网搜索'), tr('默认使用 CoCode 账户提供的在线搜索（需登录，有每日免费额度）。也可以改用自己的搜索 Key，不经过 CoCode 账户服务。'));
+    const searchProvider = h('select.text-input.compact-select', null, [
+      h('option', { value: 'exa', text: 'Exa', selected: (sc.provider || 'exa') !== 'deepseek' }),
+      h('option', { value: 'deepseek', text: 'DeepSeek', selected: sc.provider === 'deepseek' })
+    ]);
+    const searchKeyInput = h('input.text-input', {
+      type: 'password', autocomplete: 'off',
+      placeholder: sc.hasSearchKey ? tr('已保存（留空则不修改）') : 'sk-…'
+    });
+    const searchMode = h('select.text-input.compact-select', {
+      onchange: () => {
+        searchProvider.disabled = searchMode.value !== 'own';
+        searchKeyInput.disabled = searchMode.value !== 'own';
+      }
+    }, [
+      h('option', { value: 'cocode', text: tr('CoCode 账户搜索（默认）'), selected: sc.mode !== 'own' }),
+      h('option', { value: 'own', text: tr('使用自己的搜索 Key'), selected: sc.mode === 'own' })
+    ]);
+    searchProvider.disabled = searchMode.value !== 'own';
+    searchKeyInput.disabled = searchMode.value !== 'own';
+    const searchStatus = h('div.field-hint', { text: sc.hasSearchKey ? tr('已保存自己的搜索 Key（本地加密，不发送到 CoCode 服务器）') : '' });
+    const saveSearch = async () => {
+      try {
+        await api.setSearchConfig({ mode: searchMode.value, provider: searchProvider.value, apiKey: searchKeyInput.value.trim() || null });
+        searchKeyInput.value = '';
+        searchStatus.textContent = tr('已保存，重启 CoCode 后生效');
+        toast(tr('已保存，重启 CoCode 后生效'));
+      } catch (err) {
+        toast(err.message, { kind: 'error' });
+      }
+    };
+    searchSection.appendChild(settingRow(tr('搜索来源'), tr('登录后默认使用 CoCode 账户搜索（Exa 不可用时由 DeepSeek 回退）；自己的 Key 只在本地使用。'), searchMode));
+    searchSection.appendChild(settingRow(tr('自己的搜索服务'), null, searchProvider));
+    searchSection.appendChild(settingRow(tr('搜索 API Key'), tr('只保存在本机，加密存储；不会上传到 CoCode 服务器。'), searchKeyInput));
+    searchSection.appendChild(h('div.row', null, h('button.btn.primary', { type: 'button', text: tr('保存搜索设置'), onclick: saveSearch }), searchStatus));
+    root.appendChild(searchSection);
+
     if (st.mode === 'apiKey') {
       const a = section(tr('API 配置'));
       const baseUrl = h('input.text-input', { type: 'text', value: st.api.baseUrl || '' });
@@ -1497,6 +1643,7 @@
           onclick: async () => {
             status.textContent = tr('正在连接…');
             const res = await api.auth.testApi({ baseUrl: baseUrl.value.trim(), apiKey: key.value.trim() || null });
+            if (res.ok && res.baseUrl) baseUrl.value = res.baseUrl;
             status.textContent = res.ok ? tr("连接成功，发现 {0} 个模型", [res.models.length]) : tr("连接失败：{0}", [res.error]);
           }
         }),
@@ -1525,6 +1672,43 @@
       window.App.contextSettingsChanged(next);
       return next;
     };
+
+    // ---- Takeover mode: its own model and thinking level -------------------
+    // Takeover is voice-first whole-screen work, so it starts on a light, quick
+    // model instead of whatever large model the open conversation happens to use.
+    const TAKEOVER_DEFAULT_MODEL = 'Deepseek-v4.1-flash';
+    const TAKEOVER_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh'];
+    const TAKEOVER_EFFORT_LABELS = { minimal: tr('不思考'), low: tr('低'), medium: tr('中'), high: tr('高'), xhigh: tr('极高') };
+    if (window.App && typeof window.App.reloadModels === 'function' && !((window.App.models && window.App.models()) || []).length) {
+      await window.App.reloadModels({ quiet: true }).catch(() => {});
+    }
+    const takeoverModels = ((window.App && typeof window.App.models === 'function' && window.App.models()) || [])
+      .filter((m) => m && m.id && m.isImage !== true && !m.imageOptions && m.isVideo !== true && !m.videoOptions);
+    const savedTakeoverModel = (typeof settings.takeoverModel === 'string' && settings.takeoverModel.trim()) || TAKEOVER_DEFAULT_MODEL;
+    const savedTakeoverEffort = TAKEOVER_EFFORTS.includes(settings.takeoverEffort) ? settings.takeoverEffort : 'medium';
+    const takeoverModelSel = h('select.text-input.compact-select', { title: tr('接管模式默认模型') });
+    if (!takeoverModels.some((m) => m.id === savedTakeoverModel)) {
+      takeoverModelSel.appendChild(h('option', { value: savedTakeoverModel, text: tr('{0}（当前模型服务未提供）', [savedTakeoverModel]), selected: true }));
+    }
+    for (const m of takeoverModels) {
+      takeoverModelSel.appendChild(h('option', { value: m.id, text: m.displayName || m.id, selected: m.id === savedTakeoverModel }));
+    }
+    takeoverModelSel.addEventListener('change', async () => {
+      settings.takeoverModel = takeoverModelSel.value;
+      await save({ takeoverModel: takeoverModelSel.value });
+      toast(tr('已保存，下次开启接管模式时生效'));
+    });
+    const takeoverEffortSel = h('select.text-input.compact-select', { title: tr('接管模式思考等级') });
+    for (const effort of TAKEOVER_EFFORTS) {
+      takeoverEffortSel.appendChild(h('option', { value: effort, text: TAKEOVER_EFFORT_LABELS[effort], selected: effort === savedTakeoverEffort }));
+    }
+    takeoverEffortSel.addEventListener('change', async () => {
+      settings.takeoverEffort = takeoverEffortSel.value;
+      await save({ takeoverEffort: takeoverEffortSel.value });
+      toast(tr('已保存，下次开启接管模式时生效'));
+    });
+    s.appendChild(settingRow(tr('接管模式模型'), tr('接管模式默认使用 DeepSeek V4.1 Flash。请优先选择轻量模型，加快操作速度。'), takeoverModelSel));
+    s.appendChild(settingRow(tr('接管模式思考等级'), tr('接管模式的思考等级，默认「中」。档位越高，模型思考越久、操作越慢；模型没有「中」档时使用它自己的默认档（DeepSeek 为「高」）。'), takeoverEffortSel));
 
     const agents = section(tr('智能体'), tr('主模型负责规划、验收和最终答复；子智能体在自己的上下文里执行被拆出去的任务。每个通道的模型列表只显示该通道实际可用的模型，不会把其他家族的模型或第三方 API 没有的 id 发出去。切换后引擎会自动重启。'));
     agents.appendChild(settingRow(tr('子智能体'), tr('允许将大任务拆分给子智能体执行。适用于调研和批量文件处理，会消耗更多 token。关闭后 Codex、Claude、Gemini 三个通道都会收起子智能体工具。'), toggle(settings.multiAgent, (on) => save({ multiAgent: on }))));
@@ -1604,17 +1788,16 @@
 
     // Built-in quick / standard / deep roles. Only the current channel's list
     // is shown; the other channels keep their own mappings untouched.
-    const tiers = settings.subagentTiers || { enabled: true, quick: {}, standard: {}, deep: {} };
-    const tierLabels = { quick: '快速档', standard: '标准档', deep: '深度档' };
+    let tiers = settings.subagentTiers || { enabled: true, quick: {}, standard: {}, deep: {} };
+    const tierLabels = { quick: tr('快速档'), standard: tr('标准档'), deep: tr('深度档') };
     const tierHints = {
-      quick: '检索、批量整理、格式转换、简单核对。自动优先 flash-lite / haiku 一类低价模型。',
-      standard: '常规实现、分析、初稿。自动优先 flash / sonnet 一类均衡模型。',
-      deep: '架构设计、复杂调试、面向用户的长文和最终审查。自动优先 opus / pro 一类强模型。'
+      quick: tr('检索、整理和简单核对，优先使用性价比推荐。'),
+      standard: tr('常规开发和分析，优先使用主力模型。'),
+      deep: tr('架构设计、复杂调试和审查，使用旗舰模型。')
     };
-    agents.appendChild(settingRow(tr('按任务自动选档'), tr('内置快速 / 标准 / 深度三个档位角色，主模型按任务难度选档，不用记住模型名。每个通道各自映射，这里只显示当前 {0} 通道实际可用的模型。', [channelName]), toggle(tiers.enabled !== false, async (on) => {
-      const next = { ...tiers, enabled: on };
-      settings.subagentTiers = next;
-      await save({ subagentTiers: next });
+    agents.appendChild(settingRow(tr('按任务自动选档'), tr('{0} 通道按推荐分区选模型。缺少候选时向上选档，仍无候选时沿用默认模型。', [channelName]), toggle(tiers.enabled !== false, async (on) => {
+      tiers = { ...tiers, enabled: on };
+      await save({ subagentTiers: tiers });
     })));
     for (const tier of ['quick', 'standard', 'deep']) {
       const sel = h('select.text-input.compact-select', { title: tr('{0}（{1} 通道）', [tierLabels[tier], channelName]) });
@@ -1625,11 +1808,10 @@
       }
       for (const m of currentModels) sel.appendChild(h('option', { value: m.id, text: m.name || m.id, selected: m.id === saved }));
       sel.addEventListener('change', async () => {
-        const next = { ...tiers, [tier]: { ...(tiers[tier] || {}), [mainChannel]: sel.value } };
-        settings.subagentTiers = next;
-        await save({ subagentTiers: next });
+        tiers = { ...tiers, [tier]: { ...(tiers[tier] || {}), [mainChannel]: sel.value } };
+        await save({ subagentTiers: tiers });
       });
-      agents.appendChild(settingRow(tr(tierLabels[tier]), tr(tierHints[tier]), sel));
+      agents.appendChild(settingRow(tierLabels[tier], tierHints[tier], sel));
     }
 
     const concInput = h('input.text-input.compact-select', {
@@ -2001,7 +2183,7 @@
     for (const item of promptList) {
       const actions = h('div.prompt-actions', { style: 'display:flex;gap:4px;align-items:center;flex-wrap:wrap' });
       if (item.kind === 'cobot') {
-        const reset = iconAction('refresh', '恢复默认', async () => {
+        const reset = iconAction('cornerUpLeft', '恢复默认', async () => {
           const ok = await dialog({
             title: tr('恢复「{0}」的默认提示词？', [tr(item.label)]),
             body: tr('这会删除你当前的修改，之后模型会使用随客户端更新的最新内置提示词。此操作不可撤销。'),
@@ -2047,7 +2229,7 @@
           try { await api.prompts.reveal(item.id); }
           catch (err) { toast(err.message, { kind: 'error' }); }
         }));
-        const resetBtn = iconAction('refresh', '恢复默认', async () => {
+        const resetBtn = iconAction('cornerUpLeft', '恢复默认', async () => {
           try {
             await api.prompts.reset(item.id);
             item.exists = false;
@@ -2305,7 +2487,22 @@
 
   const TRASH = api.platform === 'darwin' ? tr('废纸篓') : tr('回收站');
 
-  const SKILL_ICONS = { 'office-pdf': 'file', 'office-word': 'edit', 'office-excel': 'list', 'office-ppt': 'image', 'file-organizer': 'folder', 'skill-creator': 'plus', 'decompile-toolkit': 'terminal' };
+  const SKILL_ICONS = {
+    'office-pdf': 'file',
+    'office-word': 'edit',
+    'office-excel': 'table',
+    'office-ppt': 'slides',
+    'wps-paper-master': 'paragraph',
+    'wps-teacher-suite': 'cap',
+    'wps-jsa-macro': 'sheetRun',
+    'office-govdoc': 'stamp',
+    'invoice-extractor': 'receipt',
+    'mindmap-xmind': 'mindMap',
+    'file-organizer': 'folder',
+    'memory-writer': 'bookmark',
+    'skill-creator': 'plus',
+    'decompile-toolkit': 'terminal'
+  };
 
   function tryPrompt(prompt) {
     close();
@@ -2463,7 +2660,7 @@
         items: [
           { label: tr('从文件夹安装'), sub: tr('选择包含 SKILL.md 的文件夹'), icon: 'folder', onClick: () => installFrom('folder', rerender) },
           { label: tr('从压缩包安装'), sub: tr('选择别人分享给你的 .zip 技能包'), icon: 'archive', onClick: () => installFrom('zip', rerender) },
-          { label: tr('从 GitHub 链接安装'), sub: tr('粘贴技能文件夹的链接'), icon: 'globe', onClick: () => installFrom('github', rerender) }
+          { label: tr('从 GitHub 链接安装'), sub: tr('粘贴技能文件夹的链接'), icon: 'branch', onClick: () => installFrom('github', rerender) }
         ]
       })
     });
@@ -3030,17 +3227,17 @@
     box.appendChild(h('div.setting-row', null, h('div.setting-text', null, stateLine, detail), actions));
     const pairingSection = h('div.mobile-pair-group', { hidden: true },
       h('h4', { text: tr('局域网扫码配对') }),
-      h('div.settings-desc', { text: tr('手机与电脑在同一 Wi-Fi 时，从手机 CoCode 的「任务 → 扫码」配对。配对不会登录账号。') }),
+      h('div.settings-desc', { text: tr('只连接电脑时，在手机「任务」里扫码并在此确认。需要同时登录账号，请用下方的手机账号登录码。') }),
       qrBox, qrFeedback, manualPairing);
     box.appendChild(pairingSection);
     box.appendChild(h('div.mobile-pair-group.mobile-relay-group', null, h('h4', { text: tr('账号中继 · 跨网连接') }),
-      h('div.settings-desc', { text: tr('开启后，用手机登录同一 CoCode 账号，再到「任务 → 跨网连接」选择这台电脑。电脑需保持 CoCode 运行。') }),
+      h('div.settings-desc', { text: tr('开启后，手机登录同一账号即可在「任务」里选择这台电脑。已配对的手机会在直连和跨网间自动切换。') }),
       relayStatus, relayToggle));
     const loginQrBox = h('div.mobile-qr');
     const loginNote = h('div.mobile-app-note', { text: tr('账号登录码有效期 3 分钟，只能使用一次。请勿分享。') });
     const loginSection = h('div.mobile-qr-login.mobile-pair-group', null,
       h('h4', { text: tr('手机账号登录') }),
-      h('div.settings-desc', { text: tr('仅用于在手机上登录 CoCode，不会授予电脑访问权限。') }));
+      h('div.settings-desc', { text: tr('手机扫码后登录账号。已开启手机控制且在同一 Wi-Fi 时，还会授权这台手机连接电脑、查看项目和处理审批。') }));
     let loginTimer = null;
     const loginButton = h('button.btn.small', {
       type: 'button',
@@ -3362,7 +3559,7 @@
     const os = section(tr('开源与致谢'), tr('CoCode 基于 Codex 开源内核构建，智能体的任务执行、沙箱与上下文管理由该内核提供。'));
     os.appendChild(settingRow(tr('Codex 开源项目'), 'Apache License 2.0', link('https://github.com/openai/codex')));
     os.appendChild(settingRow('opencode', tr('Claude 原生通道的内核：让 Claude 以接近原生的方式调用工具，命令仍经 Codex 沙箱执行 · MIT'), link('https://github.com/anomalyco/opencode')));
-    os.appendChild(settingRow('Cua Driver', tr('屏幕操控组件：让智能体在后台识别并操作桌面应用，不占用鼠标和窗口焦点 · MIT'), link('https://github.com/trycua/cua')));
+    os.appendChild(settingRow('Cua Driver', tr('屏幕操作组件 Cocode-cua 的上游开源项目：让智能体在后台识别并操作桌面应用，不占用鼠标和窗口焦点 · MIT'), link('https://github.com/trycua/cua')));
     os.appendChild(settingRow('sherpa-onnx', tr('本地离线语音识别运行时（WebAssembly）· Apache-2.0'), link('https://github.com/k2-fsa/sherpa-onnx')));
     os.appendChild(settingRow('SenseVoice-Small', tr('本地离线语音识别模型：支持中文、英文、日文、韩文、粤语 · FunASR 模型开源协议 v1.1'), link('https://github.com/FunAudioLLM/SenseVoice')));
     os.appendChild(settingRow(tr('企业微信 CLI'), tr('企业微信官方开源命令行：扫码连接，打通日程、会议、文档、表格和待办 · MIT'), link('https://github.com/WecomTeam/wecom-cli')));

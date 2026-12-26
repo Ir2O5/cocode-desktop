@@ -20,6 +20,14 @@ const { CODEX_HOME, ensureDir, findCodexBinary } = require('./paths.cjs');
 
 const WINDOWS_SANDBOX = ['-c', 'windows.sandbox="unelevated"'];
 
+/** Arguments for `codex sandbox`, kept separate from locating the executable. */
+function sandboxArgs(flags = [], extraWritable = []) {
+  const writable = extraWritable.length
+    ? ['-c', `sandbox_workspace_write.writable_roots=[${extraWritable.map((p) => JSON.stringify(p)).join(',')}]`]
+    : [];
+  return ['sandbox', ...flags, ...WINDOWS_SANDBOX, ...writable];
+}
+
 /**
  * `{ executable, args, codexHome }` for wrapping one command as
  * `executable ...args -- <command>`.
@@ -28,10 +36,7 @@ function wrapperFor(app, flags, extraWritable = []) {
   const codex = findCodexBinary(app);
   if (!codex) throw new Error('找不到 codex 沙箱程序');
   ensureDir(CODEX_HOME);
-  const writable = extraWritable.length
-    ? ['-c', `sandbox_workspace_write.writable_roots=[${extraWritable.map((p) => JSON.stringify(p)).join(',')}]`]
-    : [];
-  return { executable: codex, args: ['sandbox', ...flags, ...WINDOWS_SANDBOX, ...writable], codexHome: CODEX_HOME };
+  return { executable: codex, args: sandboxArgs(flags, extraWritable), codexHome: CODEX_HOME };
 }
 
-module.exports = { wrapperFor };
+module.exports = { wrapperFor, sandboxArgs };

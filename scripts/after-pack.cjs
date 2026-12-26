@@ -80,7 +80,12 @@ exports.default = async function afterPack(context, { copyClaude = copyClaudeBun
     throw new Error('[after-pack] no Developer ID Application certificate; refusing to build an un-notarizable release');
   }
   try {
-    execFileSync('codesign', ['--force', '--deep', '--sign', '-', '--identifier', id, appPath], { stdio: 'inherit' });
+    // Ad-hoc builds carry the same entitlements as a signed one: JIT, unsigned
+    // executable memory, library validation off (native modules are not signed
+    // by us), audio input and Apple Events. Without them a hardened or future
+    // signed build would crash or lose microphone access.
+    const entitlements = path.join(__dirname, '..', 'build', 'entitlements.mac.plist');
+    execFileSync('codesign', ['--force', '--deep', '--sign', '-', '--identifier', id, '--entitlements', entitlements, appPath], { stdio: 'inherit' });
     execFileSync('codesign', ['--verify', '--deep', '--strict', appPath], { stdio: 'inherit' });
     console.warn(`[after-pack] ad-hoc signed ${appName} (${id}) — no certificate found, so the keychain will ask again after every rebuild`);
   } catch (err) {
@@ -97,10 +102,16 @@ function pickIdentity() {
     // Lines look like:  1) HASH "iPhone Distribution: Name (TEAM)"
     const names = [...out.matchAll(/\d+\)\s+[0-9A-F]{40}\s+"([^"]+)"/g)].map((m) => m[1]);
     // A Mac app can only be notarized with a Developer ID Application
-    // certificate. An iOS distribution certificate looks valid to codesign but
-    // is rejected by the notary service, so keep looking instead of taking the
-    // first identity in the keychain.
-    return names.find((name) => name.startsWith('Developer ID Application:')) || '';
+    // certificate. Prefer it whenever it exists.
+    const developerId = names.find((name) => name.startsWith('Developer ID Application:'));
+    if (developerId) return developerId;
+    // Without one, a local distribution certificate still beats ad-hoc signing:
+    // an ad-hoc designated requirement is a hash of this exact build, so every
+    // update looks like a new app and macOS drops Screen Recording and
+    // Accessibility. A certificate keeps the requirement stable and the user
+    // grants those once. It cannot notarize, so a release build still refuses
+    // without a Developer ID (COCODE_NOTARY_REQUIRED).
+    return names.find((name) => name.startsWith('iPhone Distribution:')) || '';
   } catch (_) {
     return '';
   }

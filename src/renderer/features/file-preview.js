@@ -14,6 +14,9 @@
  * (webContents.capturePage), so it works for content inside an iframe and needs
  * no screen-recording permission. The overlay hides its own chrome for the two
  * frames before capture, or the marquee would appear in the screenshot.
+ *
+ * Every box is pinned to the content under two of its corners, so scrolling,
+ * zooming and reflowing the document all reposition it the same way.
  */
 (function () {
   const features = (window.Features = window.Features || {});
@@ -41,6 +44,14 @@
     // macOS annotates with Command, Windows/Linux with Ctrl. Control on macOS
     // is still the system's secondary-click modifier, so it would fight the drag.
     const MOD_KEY = api.platform === 'darwin' ? 'Meta' : 'Control';
+    const modifierDown = (e) => (MOD_KEY === 'Meta' ? e.metaKey : e.ctrlKey);
+    const MIN_ZOOM = 0.25;
+    const MAX_ZOOM = 4;
+    const SLIDE_WIDTH = 1080; // Widest slide shown without being asked for.
+    const FITS = [['width', '适应宽度'], ['page', '适应整页']];
+    const PAGE_WIDTHS = [['default', '默认宽度'], ['full', '铺满窗口'], ['a4', 'A4 宽度'], ['phone', '手机宽度']];
+    const BLOCKS = 'h1, h2, h3, h4, h5, h6, p, li, pre, blockquote, tr, hr';
+    const ANCHORS = `.fp-image, .fp-pdf-page, .fp-slide-canvas, .fp-slide, .fp-text, .fp-table tr, .fp-md :is(${BLOCKS})`;
     let boxSeq = 0;
     let state = null; // { path, data, overlay, stage, shield, marquee, annotations, items, drag, onKey }
     let lastClosedAt = 0;
@@ -85,7 +96,7 @@
           h('div.fp-tip-text', { text: tr('按住 {0} 左键拖动，框选要修改的区域', [keyName]) })),
         h('button.fp-tip-ok', { type: 'button', text: tr('知道了'), onclick: () => hideTip(state) }));
       overlay.append(bar, stage, annotations, tip);
-      return { overlay, stage, scroll, shield, marquee, annotations, hint, tip, toolbar };
+      return { overlay, stage, scroll, actions, shield, marquee, annotations, hint, tip, toolbar };
     }
 
     function renderContent(data) {
@@ -106,8 +117,10 @@
           doc.appendChild(h('div.fp-pdf-host'));
           break;
         case 'html': {
-          // Word documents: an isolated, script-free page.
-          const frame = h('iframe.fp-frame.page', { sandbox: '', title: data.name || 'document' });
+          // Word documents: an isolated, script-free page. Same-origin lets this
+          // file measure it and hear its wheel and keys; without allow-scripts,
+          // and under the CSP below, nothing inside can use that access.
+          const frame = h('iframe.fp-frame.page', { sandbox: 'allow-same-origin', title: data.name || 'document' });
           frame.srcdoc = `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'"><style>
             body{font-family:"PingFang SC","Microsoft YaHei","Noto Sans SC","Noto Sans CJK SC","Segoe UI",sans-serif;font-size:15px;line-height:1.8;color:#1a1a1a;margin:0;padding:40px 48px;background:#fff}
             h1{font-size:24px;text-align:center}h2{font-size:19px}h3{font-size:17px}
@@ -169,7 +182,7 @@
       if (state) close({ immediate: true });
       const parts = shell(filePath, null, Boolean(host));
       const { overlay, stage, scroll, shield, marquee, annotations, tip } = parts;
-      const localState = { path: filePath, data: null, overlay, stage, host, shield, marquee, annotations, tip, items: [], drag: null, captureDepth: 0, annotatable: false, scrollFrame: 0 };
+      const localState = { path: filePath, data: null, overlay, stage, scroll, host, shield, marquee, annotations, tip, items: [], drag: null, captureDepth: 0, annotatable: false, scrollFrame: 0 };
       localState.onKey = (e) => onKeyDown(e, localState);
       localState.onKeyUp = (e) => onKeyUp(e, localState);
       localState.onBlur = () => {
@@ -192,15 +205,11 @@
       }
       (host || document.body).appendChild(overlay);
       bindSelection(localState, parts);
-      if (host) {
-        const r = stage.getBoundingClientRect();
-        localState.panelOrigin = { x: r.left, y: r.top };
-        localState.onResize = () => refreshEmbedded(localState);
-        window.addEventListener('resize', localState.onResize);
-        if (window.ResizeObserver) {
-          localState.panelObserver = new ResizeObserver(localState.onResize);
-          localState.panelObserver.observe(stage);
-        }
+      localState.onResize = () => refreshLayout(localState);
+      window.addEventListener('resize', localState.onResize);
+      if (window.ResizeObserver) {
+        localState.stageObserver = new ResizeObserver(localState.onResize);
+        localState.stageObserver.observe(stage);
       }
       const doc = h('div.fp-loading', { text: tr('正在加载预览…') });
       scroll.appendChild(doc);
@@ -234,11 +243,14 @@
                 onClose: () => {
                   localState.editor = null;
                   scroll.hidden = false;
+                  localState.zoom?.setDisabled(false);
+                  refreshLayout(localState);
                   parts.toolbar.mode(localState.textDraft ? '继续编辑' : '编辑文本', edit);
                 }
               });
               if (!localState.editor) return;
               scroll.hidden = true;
+              localState.zoom?.setDisabled(true);
               setSelecting(localState, false);
               parts.toolbar.mode('返回预览', edit);
             } finally { localState.editorOpening = false; }
@@ -247,13 +259,14 @@
         }
         await attachRichView(localState, data);
         if (state !== localState) return;
+        bindScroll(localState, scroll.querySelector('.fp-pdf-scroll, .fp-table-wrap') || scroll);
+        attachZoom(localState, parts, data);
         if (localState.openSlide) {
           const card = scroll.querySelector(`[data-slide="${localState.openSlide}"]`);
           if (card) scroll.scrollTop = card.getBoundingClientRect().top - scroll.getBoundingClientRect().top - 12;
         } else if (host && data.kind === 'text') {
           scroll.scrollTop = localState.hostScroll;
         }
-        bindScroll(localState, localState.overlay.querySelector('.fp-pdf-scroll') || scroll);
         if (localState.annotatable) restoreItems(localState);
         maybeShowTip(localState);
       } catch (err) {
@@ -289,10 +302,11 @@
       s.overlay.querySelector('.file-preview-media')?.pause();
       if (s.view && typeof s.view.destroy === 'function') s.view.destroy();
       if (s.drag && typeof s.drag.cleanup === 'function') s.drag.cleanup();
-      if (s.scroller && s._onScroll) s.scroller.removeEventListener('scroll', s._onScroll);
+      s.stopWaiting?.();
+      s.zoom?.destroy();
       if (s.scrollFrame) cancelAnimationFrame(s.scrollFrame);
-      if (s.panelObserver) s.panelObserver.disconnect();
-      if (s.onResize) window.removeEventListener('resize', s.onResize);
+      if (s.stageObserver) s.stageObserver.disconnect();
+      window.removeEventListener('resize', s.onResize);
       for (const item of s.items || []) if (item._ro) item._ro.disconnect();
       clearTimeout(s.tipTimer);
       state = null;
@@ -315,6 +329,7 @@
 
     function onKeyDown(e, s) {
       if (s.host && (!s.overlay.isConnected || !s.overlay.getClientRects().length)) return;
+      if (zoomKey(e, s)) return;
       if (e.key === MOD_KEY) {
         if (!s.annotatable || s.editor) return;
         const focused = document.activeElement;
@@ -352,18 +367,43 @@
       }
     }
 
+    /** Settles on the element's load, on its error, or when the preview closes first. */
+    function loaded(s, el) {
+      return new Promise((resolve) => {
+        s.stopWaiting = resolve;
+        el.addEventListener('load', resolve, { once: true });
+        el.addEventListener('error', resolve, { once: true });
+      });
+    }
+
     /**
-     * Mount the interactive renderer for a PDF or a laid-out deck. A failure
-     * here must not hide the document: PDFs fall back to Chromium's viewer.
+     * Mount the interactive renderer for a PDF or a laid-out deck, and wait for
+     * content whose size is only known once it has loaded. A failure here must
+     * not hide the document: PDFs fall back to Chromium's viewer.
      */
     async function attachRichView(s, data) {
+      if (data.kind === 'image') {
+        const img = s.scroll.querySelector('.fp-image');
+        if (!img.complete) await loaded(s, img);
+        return;
+      }
+      if (data.kind === 'html') {
+        const frame = s.scroll.querySelector('.fp-frame');
+        await loaded(s, frame);
+        if (state !== s) return;
+        frame.contentDocument.addEventListener('keydown', s.onKey, true);
+        frame.contentDocument.addEventListener('keyup', s.onKeyUp, true);
+        fitFrame(frame);
+        return;
+      }
       if (data.kind === 'pdf') {
         const host = s.overlay.querySelector('.fp-pdf-host');
         if (!host) return;
         try {
           const view = await pdfView.mount(host, {
             file: s.path,
-            read: (file) => api.preview.read(file)
+            read: (file) => api.preview.read(file),
+            externalZoom: canZoom()
           });
           if (state !== s) { view.destroy(); return; }
           s.view = view;
@@ -407,8 +447,7 @@
       // Read the modifier on the actual press as well. A preview opened while
       // Command is already down (or after an iframe had focus) misses keydown.
       stage.addEventListener('pointerdown', (e) => {
-        const modifier = MOD_KEY === 'Meta' ? e.metaKey : e.ctrlKey;
-        if (!s.annotatable || s.editor || s.drag || !modifier || e.button !== 0) return;
+        if (!s.annotatable || s.editor || s.drag || !modifierDown(e) || e.button !== 0) return;
         e.preventDefault();
         e.stopPropagation();
         hideTip(s);
@@ -456,57 +495,342 @@
       return rect && { ...rect, x: Math.round(rect.x + bounds.left), y: Math.round(rect.y + bounds.top) };
     }
 
-    function refreshEmbedded(s) {
-      if (!s || !s.host || !s.overlay.getClientRects().length) return;
-      const bounds = s.stage.getBoundingClientRect();
-      const old = s.panelOrigin || { x: bounds.left, y: bounds.top };
-      const dx = bounds.left - old.x;
-      const dy = bounds.top - old.y;
-      s.panelOrigin = { x: bounds.left, y: bounds.top };
-      for (const item of s.items) {
-        item.rect = clampBox({ ...item.rect, x: item.rect.x + dx, y: item.rect.y + dy });
-        positionItem(item);
-        const saved = (S.annotations || []).find((a) => a.id === item.id);
-        if (saved) {
-          saved.rect = { ...item.rect };
-          saved.panelOrigin = { ...s.panelOrigin };
-        }
-      }
+    const visible = (el) => el.getClientRects().length > 0;
+
+    /** The document was resized, moved or re-rendered around the boxes. */
+    function refreshLayout(s) {
+      if (!s.scroller || !visible(s.scroller)) return;
+      s.zoom?.refit();
+      followItems(s);
     }
 
-    /**
-     * Boxes are fixed to the viewport; moving the document must move them with
-     * it. A scroll delta on the active container is applied to every box, so
-     * the box and its bubble stay on the paragraph they were drawn around.
-     */
     function bindScroll(s, scroller) {
-      if (!scroller || s.scroller === scroller) return;
-      if (s.scroller && s._onScroll) s.scroller.removeEventListener('scroll', s._onScroll);
-      if (s.scrollFrame) cancelAnimationFrame(s.scrollFrame);
       s.scroller = scroller;
-      s._scroll = { left: scroller.scrollLeft, top: scroller.scrollTop };
-      s._onScroll = () => {
+      // Captured on the stage because a table or a code block scrolls on its own
+      // inside the document, and scroll events do not bubble.
+      s.stage.addEventListener('scroll', () => {
         if (s.scrollFrame) return;
         s.scrollFrame = requestAnimationFrame(() => {
           s.scrollFrame = 0;
-          const dx = scroller.scrollLeft - s._scroll.left;
-          const dy = scroller.scrollTop - s._scroll.top;
-          if (!dx && !dy) return;
-          s._scroll = { left: scroller.scrollLeft, top: scroller.scrollTop };
-          for (const item of s.items) {
-            item.rect = {
-              x: item.rect.x - dx,
-              y: item.rect.y - dy,
-              width: item.rect.width,
-              height: item.rect.height
-            };
-            positionItem(item);
-            const saved = (S.annotations || []).find((a) => a.id === item.id);
-            if (saved) saved.rect = { ...item.rect };
-          }
+          followItems(s);
         });
+      }, { capture: true, passive: true });
+    }
+
+    // ---- pins: a point of the document that survives scroll, zoom and reflow
+
+    /** Client rectangle in this window, also for an element inside the Word page. */
+    function clientBox(el) {
+      const r = el.getBoundingClientRect();
+      const frame = el.ownerDocument === document ? null : el.ownerDocument.defaultView.frameElement;
+      if (!frame) return r;
+      const f = frame.getBoundingClientRect();
+      const scale = f.width / frame.offsetWidth;
+      return { left: f.left + r.left * scale, top: f.top + r.top * scale, width: r.width * scale, height: r.height * scale };
+    }
+
+    function anchorsOf(s) {
+      const page = s.scroll.querySelector('.fp-frame.page');
+      const found = page ? page.contentDocument.querySelectorAll(BLOCKS) : s.scroll.querySelectorAll(ANCHORS);
+      return found.length ? [...found] : [s.scroll.firstElementChild];
+    }
+
+    // A text file is one <pre>. A share of its height would drift as soon as
+    // lines wrap differently, so points in it are pinned to their own line.
+    function textBox(node, start, end) {
+      const range = document.createRange();
+      range.setStart(node, start);
+      range.setEnd(node, end);
+      return range.getBoundingClientRect();
+    }
+
+    function lineBox(node, start) {
+      const from = Math.min(start, node.length - 1);
+      const end = node.data.indexOf('\n', from);
+      return textBox(node, from, end < 0 ? node.length : Math.max(end, from + 1));
+    }
+
+    function lineAt(node, y) {
+      let lo = 0;
+      let hi = node.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (textBox(node, mid, mid + 1).bottom <= y) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo && node.data.lastIndexOf('\n', lo - 1) + 1;
+    }
+
+    /** Pin a client point to the closest anchor, as a share of that anchor's box. */
+    function pin(s, x, y) {
+      const gap = (v, from, size) => Math.max(from - v, 0, v - from - size);
+      let best = null;
+      anchorsOf(s).forEach((el, index) => {
+        const box = clientBox(el);
+        if (!box.width || !box.height) return;
+        const distance = Math.hypot(gap(x, box.left, box.width), gap(y, box.top, box.height));
+        // On a tie the later element is the nested, more precise one.
+        if (!best || distance <= best.distance) best = { el, index, box, distance };
+      });
+      if (!best) return null;
+      const { el, index, box } = best;
+      const text = el.matches('.fp-text') && el.firstChild;
+      const line = text ? lineAt(text, y) : null;
+      const row = text ? lineBox(text, line) : box;
+      return { el, index, line, x: (x - box.left) / box.width, y: (y - row.top) / row.height };
+    }
+
+    function pinned({ el, line, x, y }) {
+      const box = clientBox(el);
+      const row = line === null || !el.firstChild ? box : lineBox(el.firstChild, line);
+      return { x: box.left + x * box.width, y: row.top + y * row.height };
+    }
+
+    const savedAnnotation = (item) => (S.annotations || []).find((a) => a.id === item.id);
+    const savedPins = (item) => item.pins.map(({ index, line, x, y }) => ({ index, line, x, y }));
+
+    function pinItem(s, item) {
+      const { x, y, width, height } = item.rect;
+      item.pins = [pin(s, x, y), pin(s, x + width, y + height)].filter(Boolean);
+      const saved = savedAnnotation(item);
+      if (saved) saved.pins = savedPins(item);
+    }
+
+    function pinnedRect(pins) {
+      const [from, to] = pins.map(pinned);
+      return {
+        x: Math.round(from.x), y: Math.round(from.y),
+        width: Math.max(8, Math.round(to.x - from.x)), height: Math.max(8, Math.round(to.y - from.y))
       };
-      scroller.addEventListener('scroll', s._onScroll, { passive: true });
+    }
+
+    /** Boxes are drawn above the document; put each one back over its content. */
+    function followItems(s) {
+      if (!s.items.length || !visible(s.scroller)) return;
+      const origin = s.host && s.stage.getBoundingClientRect();
+      for (const item of s.items) {
+        if (s.drag?.item === item) continue;
+        // Saved text or another sheet replaced the content: stay in place.
+        if (item.pins.length < 2 || !item.pins.every(({ el }) => el.isConnected)) pinItem(s, item);
+        else item.rect = pinnedRect(item.pins);
+        positionItem(item);
+        const saved = savedAnnotation(item);
+        if (!saved) continue;
+        saved.rect = { ...item.rect };
+        if (origin) saved.panelOrigin = { x: origin.left, y: origin.top };
+      }
+    }
+
+    // ---- zoom, page width and panning
+
+    const canZoom = () => Boolean(window.PanZoom && window.ViewportMath);
+
+    /** The Word page is as tall as its text, so the document has one scrollbar. */
+    function fitFrame(frame) {
+      const { documentElement: page, body } = frame.contentDocument;
+      const scrollbar = frame.offsetHeight - page.clientHeight;
+      frame.style.height = `${body.offsetHeight + scrollbar}px`;
+    }
+
+    /** Room for the document inside the scroller, whether or not a scrollbar shows below it. */
+    function roomIn(scroller) {
+      const css = getComputedStyle(scroller);
+      return {
+        width: scroller.clientWidth - parseFloat(css.paddingLeft) - parseFloat(css.paddingRight),
+        height: scroller.offsetHeight - parseFloat(css.paddingTop) - parseFloat(css.paddingBottom)
+      };
+    }
+
+    /** Scroll offsets in client pixels: a scroller inside the zoomed document counts in its own. */
+    function clientScroll(el) {
+      return {
+        get scrollLeft() { return el.scrollLeft * el.currentCSSZoom; },
+        set scrollLeft(v) { el.scrollLeft = v / el.currentCSSZoom; },
+        get scrollTop() { return el.scrollTop * el.currentCSSZoom; },
+        set scrollTop(v) { el.scrollTop = v / el.currentCSSZoom; }
+      };
+    }
+
+    /**
+     * Zoom models. `set()` takes a scale or a named size, `choice` is the name in
+     * effect ('' after a manual zoom), `reset` is what the percentage button and
+     * Command/Ctrl+0 return to, and `refit()` follows a resized window.
+     */
+    function sheetModel(s, { width, height, options, sizes, show }) {
+      s.scroll.firstElementChild.classList.add('fp-sized');
+      return {
+        options, reset: 'auto', choice: 'auto', scale: 1,
+        set(value) {
+          this.choice = typeof value === 'string' ? value : '';
+          if (this.choice) {
+            const room = roomIn(s.scroller);
+            const fit = { width: room.width / width, page: window.ViewportMath.fitScale({ width, height }, room) };
+            this.scale = Math.min(MAX_ZOOM, { ...fit, ...sizes(fit) }[value]);
+          } else this.scale = value;
+          show(this.scale);
+        },
+        refit() { if (this.choice) this.set(this.choice); }
+      };
+    }
+
+    function pdfModel(view) {
+      return {
+        options: FITS, reset: 'auto', choice: 'auto',
+        get scale() { return view.zoom(); },
+        set(value) {
+          this.choice = typeof value === 'string' ? value : '';
+          view.setZoom(value);
+        },
+        refit() {}
+      };
+    }
+
+    function textModel(s) {
+      const doc = s.scroll.firstElementChild;
+      const frame = doc.querySelector('.fp-frame');
+      return {
+        options: PAGE_WIDTHS, reset: 1, choice: 'default', scale: 1,
+        set(value) {
+          if (typeof value === 'number') {
+            this.scale = value;
+            doc.style.setProperty('--fp-zoom', String(value));
+          } else {
+            this.choice = value;
+            doc.dataset.width = value;
+          }
+          this.refit();
+        },
+        refit() { if (frame) fitFrame(frame); }
+      };
+    }
+
+    function zoomModel(s, data) {
+      if (data.kind === 'pdf') return s.view ? pdfModel(s.view) : null;
+      if (data.kind === 'image') {
+        const img = s.scroll.querySelector('.fp-image');
+        const { naturalWidth: width, naturalHeight: height } = img;
+        if (!width || !height) return null;
+        return sheetModel(s, {
+          width, height, options: [...FITS, ['actual', '原始大小']],
+          sizes: (fit) => ({ auto: Math.min(1, s.host ? fit.width : fit.page), page: Math.min(1, fit.page), actual: 1 }),
+          show: (scale) => { img.style.width = `${width * scale}px`; }
+        });
+      }
+      if (data.kind === 'slides' && data.layout === 'v2') {
+        const slides = s.scroll.querySelector('.fp-slides-host');
+        const { pageWidth: width, pageHeight } = s.view;
+        return sheetModel(s, {
+          width, height: pageHeight, options: FITS,
+          sizes: (fit) => ({ auto: Math.min(SLIDE_WIDTH / width, fit.width) }),
+          show: (scale) => { slides.style.width = `${width * scale}px`; }
+        });
+      }
+      return ['html', 'markdown', 'text', 'table', 'slides'].includes(data.kind) ? textModel(s) : null;
+    }
+
+    function attachZoom(s, parts, data) {
+      const model = canZoom() && zoomModel(s, data);
+      if (!model) return;
+      const { PanZoom, ViewportMath } = window;
+      const { stage, scroll, scroller } = s;
+      const scrollers = [...new Set([scroller, scroll])].map(clientScroll); // Innermost first.
+      const select = h('select.fp-width', { title: tr('页面宽度'), 'aria-label': tr('页面宽度'), onchange: () => change(select.value) },
+        // Shown while a manual zoom or the automatic size matches no preset.
+        h('option', { value: '', hidden: true, text: tr('页面宽度') }),
+        ...model.options.map(([value, label]) => h('option', { value, text: tr(label) })));
+      const controls = PanZoom.controls({
+        h, tr, onStep: step, onReset: reset, onHand: setHand, resetTitle: model.reset === 1 ? '恢复 100%' : '适应窗口'
+      });
+      let hand = false;
+      let frame = 0;
+      let wheel = null;
+
+      const overflows = () => scroller.scrollWidth > scroller.clientWidth + 1 || scroller.scrollHeight > scroller.clientHeight + 1;
+
+      function sync() {
+        controls.setZoom(model.scale);
+        select.value = model.choice;
+        if (select.selectedIndex < 0) select.value = '';
+        stage.classList.toggle('pannable', hand || (data.kind === 'image' && overflows()));
+      }
+
+      /** Resize the document while the content under `at` stays under it. */
+      function change(value, at) {
+        if (s.editor || !visible(scroller)) return;
+        const view = stage.getBoundingClientRect();
+        const point = at || { x: view.left + view.width / 2, y: view.top + view.height / 2 };
+        const held = pin(s, point.x, point.y);
+        model.set(value);
+        for (const offset of held ? scrollers : []) {
+          const now = pinned(held);
+          offset.scrollLeft += now.x - point.x;
+          offset.scrollTop += now.y - point.y;
+        }
+        followItems(s);
+        sync();
+      }
+
+      // A document fitted below the minimum may still be stepped up from there.
+      const least = () => Math.min(MIN_ZOOM, model.scale);
+      function step(dir) { change(ViewportMath.stepZoom(model.scale, dir, least(), MAX_ZOOM)); }
+      function reset() { change(model.reset); }
+      function setHand(active) {
+        hand = active;
+        stage.classList.toggle('hand', active);
+        controls.setHand(active);
+        sync();
+      }
+
+      /** A pinch sends several events per frame; reflow the document once. */
+      function onWheel(factor, point) {
+        wheel = { factor: (wheel?.factor || 1) * factor, point };
+        if (frame) return;
+        frame = requestAnimationFrame(() => {
+          const { factor: total, point: at } = wheel;
+          frame = 0;
+          wheel = null;
+          change(ViewportMath.clampZoom(model.scale * total, least(), MAX_ZOOM), at);
+        });
+      }
+
+      PanZoom.bindWheel(stage, onWheel);
+      PanZoom.bindWheel(s.annotations, onWheel);
+      const word = scroll.querySelector('.fp-frame');
+      if (word) {
+        PanZoom.bindWheel(word.contentDocument, (factor, { x, y }) => {
+          const box = word.getBoundingClientRect();
+          const scale = box.width / word.offsetWidth;
+          onWheel(factor, { x: box.left + x * scale, y: box.top + y * scale });
+        });
+      }
+      PanZoom.bindPan(scroll, scrollers[0], {
+        when: (e) => !modifierDown(e) && !e.target.closest('button, a, input, .fp-pdf-bar') &&
+          (hand || (data.kind === 'image' && overflows()))
+      });
+      s.view?.onZoom?.(() => { followItems(s); sync(); });
+
+      s.zoom = {
+        step, reset,
+        refit() { model.refit(); sync(); },
+        setDisabled(off) { controls.setDisabled(off); select.disabled = off; },
+        destroy() { cancelAnimationFrame(frame); }
+      };
+      parts.actions.prepend(h('div.fp-view', null, controls.element, select));
+      model.set(model.reset);
+      sync();
+    }
+
+    function zoomKey(e, s) {
+      if (!s.zoom || s.editor || e.altKey || !modifierDown(e)) return false;
+      const dir = { '=': 1, '+': 1, '-': -1, _: -1, 0: 0 }[e.key];
+      if (dir === undefined || document.querySelector('.image-viewer:not(.leaving)')) return false;
+      const field = document.activeElement;
+      if (field && (field.isContentEditable || field.matches('input, textarea'))) return false;
+      e.preventDefault();
+      e.stopPropagation();
+      if (dir) s.zoom.step(dir);
+      else s.zoom.reset();
+      return true;
     }
 
     function placeMarquee(s, rect) {
@@ -568,7 +892,8 @@
           imagePath: item.imagePath || '',
           pad: item.pad ?? PAD,
           panelOrigin: s.host ? { x: s.stage.getBoundingClientRect().left, y: s.stage.getBoundingClientRect().top } : null,
-          loc: item.loc || null
+          loc: item.loc || null,
+          pins: savedPins(item)
         };
         if (at >= 0) list[at] = entry;
         else list.push(entry);
@@ -596,7 +921,7 @@
       const bh = item.bubble.offsetHeight || 120;
       const bounds = state.stage.getBoundingClientRect();
       const { left, top } = PA.placeBubble(r, bw, bh, bounds);
-      const origin = state.annotations.getBoundingClientRect();
+      const origin = state.overlay.getBoundingClientRect(); // The box layer itself is hidden during a capture.
       item.bubble.style.transform = `translate3d(${left - origin.left}px, ${top - origin.top}px, 0)`;
     }
 
@@ -611,7 +936,7 @@
       const outside = clip[0] + clip[2] >= r.height || clip[1] + clip[3] >= r.width;
       item.box.style.visibility = item.bubble.style.visibility = outside ? 'hidden' : '';
       item.box.style.clipPath = clip.some(Boolean) ? `inset(${clip.map((n) => `${n}px`).join(' ')})` : '';
-      const origin = state.annotations.getBoundingClientRect();
+      const origin = state.overlay.getBoundingClientRect();
       item.box.style.transform = `translate3d(${r.x - origin.left}px, ${r.y - origin.top}px, 0)`;
       item.box.style.width = `${item.rect.width}px`;
       item.box.style.height = `${item.rect.height}px`;
@@ -731,6 +1056,7 @@
         cleanup();
         s.drag = null;
         setSelecting(s, false);
+        pinItem(s, item);
         // A box that crossed a page boundary now belongs to another page.
         const loc = locate(s, item.rect);
         if (loc) item.loc = loc;
@@ -756,7 +1082,8 @@
       }
       const item = {
         id: opts.id || `a_${Date.now()}_${(boxSeq += 1)}`,
-        rect: clampBox(rect),
+        rect: opts.pins ? pinnedRect(opts.pins) : clampBox(rect),
+        pins: opts.pins || [],
         note: opts.note || '',
         imagePath: opts.imagePath || '',
         pad: opts.pad ?? PAD,
@@ -766,6 +1093,7 @@
       // Which page/slide the box sits on, in the document's own coordinates.
       // Drawn before the note is typed so the bubble can show it right away.
       if (!item.loc) item.loc = locate(s, item.rect);
+      if (!opts.pins) pinItem(s, item);
 
       const box = h('div.fp-annot-box');
       const remove = h('button.fp-annot-remove', { type: 'button', title: tr('删除批注'), text: '×' });
@@ -859,7 +1187,11 @@
     function restoreItems(s) {
       if (state !== s) return;
       const saved = (S.annotations || []).filter((a) => a && a.file === s.path && a.note && a.rect);
+      const anchors = saved.length ? anchorsOf(s) : [];
       for (const a of saved) {
+        // Without pins (a reloaded draft) the box returns to its old place in the panel.
+        const pins = a.pins?.length === 2 && a.pins.every(({ index }) => anchors[index])
+          ? a.pins.map((p) => ({ ...p, el: anchors[p.index] })) : null;
         const bounds = s.host && s.stage.getBoundingClientRect();
         const rect = bounds && a.panelOrigin ? { ...a.rect, x: a.rect.x + bounds.left - a.panelOrigin.x, y: a.rect.y + bounds.top - a.panelOrigin.y } : a.rect;
         const item = createBox(s, rect, {
@@ -868,6 +1200,7 @@
           imagePath: a.imagePath,
           pad: a.pad,
           loc: a.loc || null,
+          pins,
           restore: true
         });
         if (item && !item.imagePath) scheduleCapture(s, item);
@@ -902,7 +1235,7 @@
     }
 
     function refreshIn(host) {
-      if (state && state.host && host && host.contains(state.host)) refreshEmbedded(state);
+      if (state && state.host && host && host.contains(state.host)) refreshLayout(state);
     }
 
     return { open, close, requestClose, dirty: () => Boolean(state?.textDraft), closeIn, refreshIn, isOpen, closedAt: () => lastClosedAt, removeAnnotation, clearAnnotations };

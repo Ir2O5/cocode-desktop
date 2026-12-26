@@ -61,13 +61,71 @@
     }
 
     /** Inherited files are visible, but only this conversation's own files are saved. */
+    function outputsByTurn(list) {
+      const out = new Map();
+      for (const o of list || []) {
+        let bucket = out.get(o.turnId);
+        if (!bucket) out.set(o.turnId, (bucket = []));
+        bucket.push(o);
+      }
+      return out;
+    }
     function attachOutputs(view) {
       const own = view.outputs || [];
       const inherited = view.inheritedOutputs || [];
       const visible = new Map(inherited.map((o) => [normPath(o.path), o]));
       for (const o of own) visible.set(normPath(o.path), o);
       view.displayOutputs = [...visible.values()].sort((a, b) => b.mtimeMs - a.mtimeMs);
-      for (const t of view.turns) t.outputs = (t._inherited ? inherited : own).filter((o) => o.turnId === t.id);
+      const ownIndex = outputsByTurn(own);
+      const inheritedIndex = outputsByTurn(inherited);
+      for (const t of view.turns) t.outputs = (t._inherited ? inheritedIndex : ownIndex).get(t.id) || [];
+      view.outputsIncomplete = (view.turns || []).some((t) => t && !t._inherited && t._outputsIncomplete === true);
+    }
+
+    function rerenderAfterOutputsRemoved(view, turnIds) {
+      if (view.id !== S.activeThreadId) return;
+      renderDiffToggle();
+      for (const id of turnIds) scheduleTurnRender(view.id, id);
+      window.Panel?.refresh?.(view);
+    }
+
+    const pruning = new WeakMap();
+
+    /**
+     * Drop saved outputs whose file is gone. A file can be removed by a later
+     * turn or by the user in Finder while the conversation stays open; neither
+     * the saved list nor the panel should keep showing it.
+     */
+    function pruneOutputs(view) {
+      if (!view || typeof api.outputs.existing !== 'function') return Promise.resolve(false);
+      const pending = pruning.get(view);
+      if (pending) return pending;
+      const run = (async () => {
+        const ownBefore = view.outputs || [];
+        const inheritedBefore = view.inheritedOutputs || [];
+        const paths = [...new Set([...ownBefore, ...inheritedBefore].map((o) => o && o.path).filter((p) => typeof p === 'string' && p))];
+        if (!paths.length) return false;
+        let alive;
+        try { alive = await api.outputs.existing(paths); } catch (_) { return false; }
+        if (!Array.isArray(alive)) return false;
+        if (S.views.has(view.id) && S.views.get(view.id) !== view) return false;
+        const live = new Set(alive);
+        const own = ownBefore.filter((o) => o && live.has(o.path));
+        const inherited = inheritedBefore.filter((o) => o && live.has(o.path));
+        if (own.length === ownBefore.length && inherited.length === inheritedBefore.length) return false;
+        const affected = new Set();
+        for (const o of [...ownBefore, ...inheritedBefore]) {
+          if (o && o.turnId && !live.has(o.path)) affected.add(o.turnId);
+        }
+        view.outputs = own;
+        view.inheritedOutputs = inherited;
+        attachOutputs(view);
+        api.outputs.save?.(view.id, own)?.catch?.(() => {});
+        rerenderAfterOutputsRemoved(view, affected);
+        return true;
+      })().finally(() => { if (pruning.get(view) === run) pruning.delete(view); });
+      pruning.set(view, run);
+      return run;
     }
 
     /** `bgjob run --b64 …` hides the real command; decode it before looking for paths. */
@@ -187,12 +245,20 @@
       if (!view.cwd) return;
       const since = (turn.startedAt ? turn.startedAt * 1000 : turn._localStart || Date.now()) - 1500;
       const mine = agentTouchedPaths(view, turn);
-      let found = [];
+      const scanToken = {};
+      turn._outputScan = scanToken;
+      const cwd = view.cwd;
+      let result = null;
       try {
-        found = await api.outputs.scan(view.cwd, since, { include: mine, threadId: view.id });
+        result = await api.outputs.scan(cwd, since, { include: mine, threadId: view.id, turnId: turn.id });
       } catch (_) {
         return;
       }
+      if (S.views.get(view.id) !== view || view.cwd !== cwd || !view.turns.includes(turn) || turn._outputScan !== scanToken) return;
+      const foundList = Array.isArray(result) ? result : (Array.isArray(result?.items) ? result.items : []);
+      const complete = Array.isArray(result) ? result.complete !== false : result?.complete !== false;
+      turn._outputsIncomplete = !complete;
+      view.outputsIncomplete = (view.turns || []).some((t) => t && !t._inherited && t._outputsIncomplete === true);
       // "Born during this turn" is only a guess about who made a file. Another
       // conversation working in the same folder at the same time creates files
       // too, and without this check every one of them was listed as this
@@ -208,7 +274,9 @@
         return claims.get(key);
       };
       const own = new Set(agentTouchedPaths(view, turn, { commands: true, diff: false }).map(normPath));
-      found = found.filter((f) => own.has(normPath(f.path)) || !othersFor(turn).has(normPath(f.path)));
+      const found = foundList.filter((f) => own.has(normPath(f.path)) || !othersFor(turn).has(normPath(f.path)));
+      await pruneOutputs(view);
+      if (S.views.get(view.id) !== view || view.cwd !== cwd || !view.turns.includes(turn) || turn._outputScan !== scanToken) return;
       if (!found.length) return;
       const strong = new Map();
       const strongFor = (t) => {
@@ -222,10 +290,12 @@
         const t = (view.turns || []).find((x) => x.id === o.turnId);
         if (!t || t._inherited) return true;
         return !othersFor(t).has(normPath(o.path)) || strongFor(t).has(normPath(o.path));
-      }).map((o) => [o.path, o]));
+      }).map((o) => [normPath(o.path), o]));
       for (const f of found) {
-        const prev = byPath.get(f.path);
-        byPath.set(f.path, { ...f, created: prev ? prev.created : f.created, turnId: turn.id });
+        const key = normPath(f.path);
+        const prev = byPath.get(key);
+        if (prev && Number(prev.mtimeMs) > Number(f.mtimeMs)) continue;
+        byPath.set(key, { ...f, created: prev ? prev.created : f.created, turnId: turn.id });
       }
       view.outputs = [...byPath.values()].sort((a, b) => b.mtimeMs - a.mtimeMs);
       attachOutputs(view);
@@ -237,6 +307,6 @@
       }
     }
 
-    return { attachOutputs, collectOutputs, openDiffPanel, renderDiffToggle, toggleDiffPanel, toggleOutputsPanel };
+    return { attachOutputs, collectOutputs, pruneOutputs, openDiffPanel, renderDiffToggle, toggleDiffPanel, toggleOutputsPanel };
   };
 })();

@@ -19,6 +19,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
+const { isReleaseCheckout } = require('./artifact-policy.cjs');
 
 const ROOT = path.join(__dirname, '..');
 const TOOLS = path.join(ROOT, 'tools');
@@ -46,24 +47,29 @@ test('dispatcher and both wrappers exist', () => {
   assert.ok(mode & 0o111, 'sh wrapper must be executable');
 });
 
-test('every platform has a backend', () => {
-  assert.ok(fs.existsSync(path.join(TOOLS, 'bin/office-pdf-windows.exe')), 'Windows backend missing');
+test('every platform has a backend source and dispatcher path', () => {
   assert.ok(fs.existsSync(path.join(TOOLS, 'src/ocr-macos.swift')), 'macOS source missing');
+  assert.ok(fs.existsSync(path.join(TOOLS, 'src/office-pdf-windows.cs')), 'Windows backend source missing');
   // Linux intentionally has none: it shells out to tesseract.
   const dispatcher = fs.readFileSync(path.join(TOOLS, 'lib/ocr.cjs'), 'utf-8');
   assert.ok(/tesseract/.test(dispatcher), 'Linux path must reference tesseract');
   assert.ok(/office-pdf-windows\.exe/.test(dispatcher), 'Windows path must use the native helper');
 });
 
-test('macOS binaries are committed for both architectures', () => {
-  // Rebuilding needs swiftc, which a stock Mac does not have. If these are
-  // missing the feature is broken for every user, so the test insists on them.
-  for (const name of ['ocr-macos', 'ocr-macos-x64']) {
-    const p = path.join(TOOLS, 'bin', name);
-    assert.ok(fs.existsSync(p), `${name} missing — see tools/README.md to rebuild`);
-    assert.ok(fs.statSync(p).size > 20000, `${name} looks truncated`);
-  }
-});
+if (!isReleaseCheckout()) {
+  process.stdout.write('  skip shipped OCR binaries (public snapshots do not contain build products; release checks require them)\n');
+} else {
+  test('shipped OCR binaries exist for every platform and both macOS architectures', () => {
+    // Rebuilding needs swiftc, which a stock Mac does not have. If these are
+    // missing in a release checkout the feature is broken for every user.
+    assert.ok(fs.existsSync(path.join(TOOLS, 'bin/office-pdf-windows.exe')), 'Windows backend missing');
+    for (const name of ['ocr-macos', 'ocr-macos-x64']) {
+      const p = path.join(TOOLS, 'bin', name);
+      assert.ok(fs.existsSync(p), `${name} missing — see tools/README.md to rebuild`);
+      assert.ok(fs.statSync(p).size > 20000, `${name} looks truncated`);
+    }
+  });
+}
 
 process.stdout.write('\nocr: dispatcher behaviour\n');
 
@@ -94,6 +100,9 @@ test('Windows dispatcher inherits stdio and preserves image name, JSON and langu
     fs.writeFileSync(file, '');
     fs.writeFileSync(mock, `
 Object.defineProperty(process, 'platform', { value: 'win32' });
+const fs = require('node:fs');
+const realExists = fs.existsSync;
+fs.existsSync = (p) => String(p).endsWith('office-pdf-windows.exe') || realExists(p);
 require('node:child_process').spawnSync = (bin, args, options) => {
   const assert = require('node:assert/strict');
   assert.match(bin, /office-pdf-windows\\.exe$/);
@@ -116,9 +125,42 @@ require('node:child_process').spawnSync = (bin, args, options) => {
   }
 });
 
+test('dispatch fails closed when the platform backend is missing', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cocode-ocr-missing-'));
+  const image = path.join(dir, 'image.png');
+  fs.writeFileSync(image, '');
+  const run = (name, source) => {
+    const mock = path.join(dir, `${name}.cjs`);
+    fs.writeFileSync(mock, source);
+    return spawnSync(process.execPath, ['--require', mock, path.join(TOOLS, 'lib/ocr.cjs'), image], {
+      encoding: 'utf8', env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+    });
+  };
+  try {
+    const darwin = run('darwin', `Object.defineProperty(process, 'platform', { value: 'darwin' });
+      const fs = require('node:fs'); const real = fs.existsSync;
+      fs.existsSync = (p) => !String(p).includes('ocr-macos') && real(p);`);
+    assert.notStrictEqual(darwin.status, 0);
+    assert.match(darwin.stderr, /missing ocr-macos(?:-x64)?;/);
+
+    const win = run('win32', `Object.defineProperty(process, 'platform', { value: 'win32' });
+      const fs = require('node:fs'); const real = fs.existsSync;
+      fs.existsSync = (p) => !String(p).endsWith('office-pdf-windows.exe') && real(p);`);
+    assert.notStrictEqual(win.status, 0);
+    assert.match(win.stderr, /missing office-pdf-windows\.exe;/);
+
+    const linux = run('linux', `Object.defineProperty(process, 'platform', { value: 'linux' });
+      require('node:child_process').spawnSync = () => ({ status: 1, stdout: '', stderr: '' });`);
+    assert.notStrictEqual(linux.status, 0);
+    assert.match(linux.stderr, /no OCR engine on this system/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 process.stdout.write('\nocr: macOS backend (this machine only)\n');
 
-if (process.platform === 'darwin') {
+if (process.platform === 'darwin' && isReleaseCheckout()) {
   const png = path.join(os.tmpdir(), 'cocode-ocr-test.png');
   // A 200x60 white PNG with no text: the point is that the binary runs, decodes
   // and exits cleanly. Asserting on recognised words would make the test depend
@@ -175,6 +217,8 @@ if (process.platform === 'darwin') {
   });
 
   fs.rmSync(png, { force: true });
+} else if (!isReleaseCheckout()) {
+  process.stdout.write('  skip macOS backend runtime tests (public snapshots have no prebuilt OCR binaries; release checks run them)\n');
 } else {
   process.stdout.write('  skip macOS backend tests (not on darwin)\n');
 }

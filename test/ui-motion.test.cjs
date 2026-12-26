@@ -104,8 +104,17 @@ test('the thinking tail flows as one paragraph, not one sentence per row', () =>
 });
 
 test('the reasoning font is close to the answer font', () => {
-  assert.ok(/\.think-text \{\n  font-size: 13\.5px/.test(CSS), 'tail');
-  assert.ok(/\.reasoning-body \{ color: var\(--text-2\); font-size: 13\.5px; \}/.test(CSS), 'expanded body');
+  // Editing the conversation font size scales both; the ratio keeps reasoning
+  // just below the answer text instead of pinning either to a fixed px.
+  assert.ok(/\.md \{[^}]*font-size: var\(--chat-font-size\);/.test(CSS), 'the answer follows the setting');
+  const factor = (rule) => {
+    const m = /font-size: calc\(var\(--chat-font-size\) \* ([\d.]+)\);/.exec(rule);
+    return m ? Number(m[1]) : NaN;
+  };
+  const tail = /(\.think-text \{[\s\S]*?\})/.exec(CSS)[1];
+  const body = /(\.reasoning-body \{[^}]*\})/.exec(CSS)[1];
+  assert.ok(factor(tail) >= 0.9 && factor(tail) <= 1, 'tail stays close to the answer size');
+  assert.strictEqual(factor(body), factor(tail), 'expanded body matches the tail');
 });
 
 process.stdout.write('\nmotion: scroll-to-bottom button\n');
@@ -144,7 +153,8 @@ test('a jump to the bottom tracks a growing transcript and yields to the wheel',
 test('streaming follow is frame-rate independent', () => {
   assert.ok(/function easeShare\(perFrame60, dt\)/.test(THREAD), 'helper exists');
   assert.ok(/delta \* easeShare\(0\.25, now - last\)/.test(THREAD), 'transcript follow');
-  assert.ok(/delta \* easeShare\(0\.32, now - last\)/.test(THREAD), 'thinking tail follow');
+  assert.match(THREAD, /const distance = Math\.max\(1, Math\.abs\(delta\) \* easeShare\(0\.32, now - last\)\)/, 'thinking tail follow');
+  assert.match(THREAD, /win\.scrollTop = top \+ Math\.sign\(delta\) \* distance/, 'keep the direction of the eased step');
 });
 
 process.stdout.write('\nmotion: attachments\n');

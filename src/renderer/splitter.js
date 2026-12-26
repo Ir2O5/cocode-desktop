@@ -40,6 +40,32 @@
     }
   }
 
+  let panelGrip = null;
+
+  /**
+   * In the narrow-window layout the panel is an absolute overlay (z-index 30)
+   * and its flex grip sits underneath it. Keep the grip pinned to the panel's
+   * left edge and above the panel/webview whenever that overlay layout is on,
+   * so the panel can still be widened or narrowed by dragging.
+   */
+  function syncPanelGrip() {
+    const panel = document.getElementById('diff-panel');
+    if (!panel || !panelGrip) return;
+    const overlay = !panel.hidden && getComputedStyle(panel).position === 'absolute';
+    panelGrip.classList.toggle('overlay', overlay);
+    if (!overlay) {
+      panelGrip.style.top = '';
+      panelGrip.style.left = '';
+      panelGrip.style.height = '';
+      return;
+    }
+    const r = panel.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1) return;
+    panelGrip.style.top = `${Math.round(r.top)}px`;
+    panelGrip.style.left = `${Math.max(0, Math.round(r.left) - 3)}px`;
+    panelGrip.style.height = `${Math.round(r.height)}px`;
+  }
+
   function apply(side) {
     if (side !== 'panel') {
       const root = document.documentElement;
@@ -57,6 +83,7 @@
         panel.style.maxWidth = '';
       }
     }
+    syncPanelGrip();
   }
 
   /** One boundary. `side` says which column the drag resizes. */
@@ -155,8 +182,13 @@
     const panel = document.getElementById('diff-panel');
     if (!app || !sidebar || !row || !panel) return;
     sidebar.after(grip('sidebar'));
-    panel.before(grip('panel'));
+    panelGrip = grip('panel');
+    panel.before(panelGrip);
     apply();
+    syncPanelGrip();
+    window.addEventListener('resize', syncPanelGrip);
+    panel.addEventListener('animationend', syncPanelGrip);
+    if (window.ResizeObserver) new ResizeObserver(syncPanelGrip).observe(panel);
   }
 
   document.addEventListener('DOMContentLoaded', mount);

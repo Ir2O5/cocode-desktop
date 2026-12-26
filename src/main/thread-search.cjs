@@ -6,6 +6,7 @@ const { CONFIG_DIR, CODEX_HOME } = require('./paths.cjs');
 const { utf8Lines } = require('./utf8-lines.cjs');
 const { parse: parsePeerMessage } = require('../shared/agent-message.js');
 const { strip: stripMemory } = require('./memory-transport.cjs');
+const { createThreadIndexer } = require('./thread-search-index.cjs');
 
 /*
  * Search inside conversations, not just their titles.
@@ -193,9 +194,7 @@ function match(entry, needle) {
  * @returns {{ threadId: string, snippet: string, role: string, count: number }[]}
  *          one entry per conversation, best (most matches) first
  */
-function search(query, { home, limit = MAX_HITS } = {}) {
-  const needle = String(query || '').trim().toLowerCase();
-  if (needle.length < 2) return [];
+function searchFiles(needle, { home, limit = MAX_HITS } = {}) {
   const byThread = new Map();
   const files = sources(home);
   const live = new Set(files.map(([file]) => file));
@@ -226,11 +225,50 @@ function search(query, { home, limit = MAX_HITS } = {}) {
   return [...byThread.values()].sort((a, b) => b.count - a.count).slice(0, limit);
 }
 
-module.exports = { search, readRollout, readTurns, _cache: cache };
+// --- compact index first, rollout scan as fallback --------------------------
+
+const indexes = new Map();
+
+function fastIndex(home) {
+  const key = home ? path.resolve(home) : '';
+  if (indexes.has(key)) return indexes.get(key);
+  let index = null;
+  try {
+    index = createThreadIndexer({
+      codexHome: home ? path.join(home, 'codex_home') : CODEX_HOME,
+      configDir: home || CONFIG_DIR,
+      readRollout, readTurns, clean
+    });
+  } catch (_) {
+    index = null;
+  }
+  if (index) indexes.set(key, index);
+  return index;
+}
+
+function warmSearch(home) {
+  try { fastIndex(home)?.warm(); } catch (_) {}
+}
+
+function search(query, { home, limit = MAX_HITS } = {}) {
+  const needle = String(query || '').trim().toLowerCase();
+  if (needle.length < 2) return [];
+  try {
+    const index = fastIndex(home);
+    if (index) {
+      const hits = index.search(needle, limit);
+      if (hits) return hits;
+    }
+  } catch (_) {}
+  return searchFiles(needle, { home, limit });
+}
+
+module.exports = { search, warmSearch, readRollout, readTurns, _cache: cache };
 
 if (require.main === module && process.parentPort) {
-  process.parentPort.on('message', ({ data: { id, query } }) => {
+  process.parentPort.on('message', ({ data: { id, query, warm } }) => {
     try {
+      if (warm) { warmSearch(); process.parentPort.postMessage({ id, hits: [] }); return; }
       process.parentPort.postMessage({ id, hits: search(query) });
     } catch (err) {
       process.parentPort.postMessage({ id, error: err.message });

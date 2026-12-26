@@ -29,10 +29,12 @@ function attachEditingMenu(window, Menu, t) {
         }
       } catch (_) { /* The document may have navigated or closed while opening. */ }
     }
-    // A selection inside a message bubble gets one extra action: quote it into
-    // the composer. Both the agent's replies and the user's own messages
-    // qualify; tool logs and other transcript chrome do not.
+    // A selection inside a message bubble gets extra actions: quote it into
+    // the composer, or carry it into a side chat in the right panel. Both the
+    // agent's replies and the user's own messages qualify; tool logs and other
+    // transcript chrome do not.
     let quote = '';
+    let messageText = '';
     let sourceQuote = null;
     if (typeof window.webContents.executeJavaScript === 'function') {
       try { sourceQuote = await window.webContents.executeJavaScript('window.PreviewActions?.takeSelection() ?? null'); } catch (_) {}
@@ -41,9 +43,16 @@ function attachEditingMenu(window, Menu, t) {
     if (!sourceQuote && !params.isEditable && String(params.selectionText || '').trim() && typeof window.webContents.executeJavaScript === 'function') {
       try {
         const inReply = await window.webContents.executeJavaScript(
-          "(() => { const s = window.getSelection(); if (!s || s.isCollapsed || !s.rangeCount) return false; const inside = (n) => { const el = n && (n.nodeType === 1 ? n : n.parentElement); return Boolean(el && el.closest && el.closest('.agent-msg, .user-msg')); }; return inside(s.anchorNode) && inside(s.focusNode); })()"
+          "(() => { const s = window.getSelection(); if (!s || s.isCollapsed || !s.rangeCount) return null; const nodeEl = (n) => n && (n.nodeType === 1 ? n : n.parentElement); const inside = (n) => { const el = nodeEl(n); return Boolean(el && el.closest && el.closest('.agent-msg, .user-msg')); }; if (!inside(s.anchorNode) || !inside(s.focusNode)) return null; const host = nodeEl(s.anchorNode).closest('.agent-msg, .user-msg'); return { selected: s.toString(), message: host ? host.innerText : '' }; })()"
         );
-        if (inReply === true) quote = String(params.selectionText).trim();
+        // Older test doubles (and a stale renderer during an update) answer the
+        // probe with a bare boolean; treat that as the old "inside a message"
+        // signal so quoting keeps working without the extra message text.
+        const selected = inReply && typeof inReply === 'object' ? inReply.selected : (inReply === true ? params.selectionText : '');
+        if (typeof selected === 'string' && selected.trim()) {
+          quote = String(params.selectionText).trim();
+          messageText = inReply && typeof inReply.message === 'string' ? inReply.message.trim() : '';
+        }
       } catch (_) { /* The document may have navigated or closed while opening. */ }
     }
     if (window.isDestroyed()) return;
@@ -61,6 +70,18 @@ function attachEditingMenu(window, Menu, t) {
           window.webContents.executeJavaScript(script).catch(() => {});
         }
       });
+      // Only a passage from a message can seed a side chat; a preview selection
+      // already has its own file-scoped comment flow.
+      if (quote && !sourceQuote) {
+        template.push({
+          label: t('在侧边栏提问'),
+          click: () => {
+            if (window.isDestroyed()) return;
+            const payload = JSON.stringify({ text: quote, messageText });
+            window.webContents.executeJavaScript(`window.SideChat && window.SideChat.open(${payload}); true;`).catch(() => {});
+          }
+        });
+      }
     }
     if (template.length && !window.isDestroyed()) {
       Menu.buildFromTemplate(template).popup({ window, x: params.x, y: params.y });

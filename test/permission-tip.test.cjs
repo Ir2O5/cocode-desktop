@@ -3,7 +3,8 @@
 /*
  * One-time hint on the permission pill below the composer. Pins what must not
  * drift: shipped once, anchored to the pill, waits for the earlier tips, names
- * Settings › Security for screen control, and never blocks the menu click.
+ * Settings › Security for network access (screen control now lives on its own
+ * pill under 完全访问), and never blocks the menu click.
  *
  * Run: node test/permission-tip.test.cjs
  */
@@ -69,16 +70,17 @@ test('Esc, the close button and a timeout all close it', () => {
   assert.ok(/setTimeout\(dismiss, AUTO_HIDE_MS\)/.test(TIP));
 });
 
-test('the copy explains the feature and names screen control in Settings', () => {
+test('the copy explains the feature and only names network access in Settings', () => {
   for (const s of [
     '在这里管理对话权限',
-    '选择只读、默认或完全访问；它决定智能体能改哪些文件、能否运行命令。联网和屏幕操作在「设置 › 安全」里单独设置。'
+    '选择只读、默认或完全访问；它决定智能体能改哪些文件、能否运行命令。联网在「设置 › 安全」里单独设置。'
   ]) {
     assert.ok(TIP.includes(s), s);
     assert.ok(I18N.includes(`"${s}"`), s);
   }
-  assert.ok(TIP.includes('屏幕操作'));
   assert.ok(TIP.includes('设置 › 安全'));
+  assert.ok(!TIP.includes('屏幕操作'), 'screen control has its own pill and is no longer described here');
+  assert.ok(!TIP.includes('设置 › 通用'), 'the hint must not point at the screen control settings page');
 });
 
 test('it has a wider bubble style', () => {

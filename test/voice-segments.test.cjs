@@ -24,13 +24,22 @@ assert.equal(push(input, speech, 10).length, 0);
 const [phrase] = push(input, silence, 7);
 assert.ok(phrase && phrase.audio.includes(speech[0]), 'a short pause emits a phrase while still recording');
 assert.equal(input.flush(), null, 'a completed phrase is not sent again at pause');
+assert.equal(phrase.continues, undefined);
 
 const chunks = talk(input, 120);
 assert.equal(chunks.length, 2, 'continuous speech is sent without waiting for a pause');
+assert.ok(chunks.every((chunk) => chunk.continues), 'input limits never turn a prefix into a command');
 assert.ok(chunks.every(({ audio, rate }) => audio.length <= 4.8 * rate + size));
 push(input, speech, 3);
 assert.ok(input.flush()?.audio.includes(speech[0]), 'the last phrase is flushed when the microphone stops');
 assert.equal(input.flush(), null);
+
+const split = new VoiceSegments(SAMPLE_RATE);
+talk(split, 57);
+assert.equal(push(split, silence, 3)[0].continues, true);
+assert.deepEqual(push(split, silence, 3), [{ boundary: true }], 'silence counts on both sides of the limit');
+assert.equal(split.flush(), null);
+assert.deepEqual(push(split, silence, 20), []);
 
 const quiet = frame(.0024);
 assert.equal(push(input, quiet, 6).length, 0);
@@ -51,6 +60,12 @@ assert.equal(cleanTranscript(' Hello world. '), 'Hello world.');
 assert.equal(cleanTranscript('今天下午3點,我們開會'), '今天下午3点,我们开会', 'Whisper Traditional glyphs are normalized');
 assert.equal(cleanTranscript('這個問題我覺得應該再討論一下'), '这个问题我觉得应该再讨论一下');
 assert.equal(cleanTranscript(''), '');
+assert.equal(cleanTranscript('嗯'), '', 'a lone filler from silence is dropped');
+assert.equal(cleanTranscript('嗯，'), '', 'filler plus punctuation is dropped');
+assert.equal(cleanTranscript('啊？'), '', 'a questioning filler is dropped');
+assert.equal(cleanTranscript('哦哦哦'), '', 'repeated fillers are dropped');
+assert.equal(cleanTranscript('停'), '停', 'real one-word commands survive the filter');
+assert.equal(cleanTranscript('回车。'), '回车。', 'a punctuated one-word command survives');
 
 (async () => {
   const quietAudio = await prepare(quietPhrase);

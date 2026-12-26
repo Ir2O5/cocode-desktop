@@ -256,7 +256,7 @@
     const group = activeGroup();
     const visible = owned.filter((task) => filter === 'all' || (filter === 'review' ? needsReview(task) : statusOf(task) === filter)
       || (filter === 'failed' && statusOf(task) === 'interrupted'));
-    const filters = [['all', 'list'], ['running', 'clock'], ['approval', 'shield'], ['review', 'file'], ['completed', 'check'], ['failed', 'alert']];
+    const filters = [['all', 'list'], ['running', 'play'], ['approval', 'shield'], ['review', 'file'], ['completed', 'check'], ['failed', 'alert']];
     const controls = h('div.cobot-filters', { role: 'group', 'aria-label': tr('筛选任务') }, filters.map(([value, glyph]) =>
       iconAction(value === 'all' ? '全部' : label(value), glyph, () => { filter = value; paintBotPanel(); },
         { 'aria-pressed': String(filter === value), 'data-cobot-key': `filter-${value}` })));
@@ -610,7 +610,7 @@
     const navItems = [
       ['createBot', '创建 CoBot', 'plus', () => createBot()],
       ['groups', '创建群聊', 'users', createGroup],
-      ['approvals', '待审批', 'clock', () => selectView('approvals')],
+      ['approvals', '待审批', 'hourglass', () => selectView('approvals')],
       ['permissions', '权限', 'shield', () => selectView('permissions')],
       ['settings', '设置', 'settings', () => selectView('settings')]
     ];
@@ -1953,7 +1953,7 @@
         const available = bots.filter((bot) => !ids.includes(bot.id));
         if (available.length && ids.length < 6) {
           const picker = menuPicker(available.map((bot) => [bot.id, memberLabel(bot)]), available[0].id, { 'aria-label': tr('选择要添加的成员') });
-          section.append(h('div.cobot-group-add', null, picker, iconAction('添加成员', 'plus', async () => {
+          section.append(h('div.cobot-group-add', null, picker, iconAction('添加成员', 'userPlus', async () => {
             const member = available.find(({ id }) => id === picker.value);
             if (member && await dialog({ title: tr('添加成员'), body: tr('确定邀请 {0} 加入群聊？', [memberLabel(member)]), confirmText: tr('添加成员') })) {
               await save({ members: [...ids, member.id] });

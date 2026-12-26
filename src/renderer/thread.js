@@ -12,9 +12,10 @@
   const { h, on, esc, icon, duration, shortenPath, basename, diffStats, renderDiff } = window.UI;
   const { frames } = window.UI;
 
-  // The server arrives as `cua-driver` from codex and as `cua_driver` from the
-  // Claude engines (tool ids cannot carry a hyphen). One test for both.
-  const isScreenServer = (name) => typeof name === 'string' && name.replace(/_/g, '-') === 'cua-driver';
+  // New sessions mount the screen server as `cocode-cua` (cocode_cua from
+  // engines whose tool ids cannot carry a hyphen). Old config.toml entries and
+  // saved transcripts still say cua-driver / cua_driver; accept both.
+  const isScreenServer = (name) => typeof name === 'string' && /^(?:cocode[-_]cua|cua[-_]driver)$/i.test(name);
 
   const ACTIVITY_TYPES = new Set([
     'reasoning', 'commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall', 'webSearch',
@@ -74,6 +75,19 @@
 
   function peerOf(item) {
     return item?.type === 'userMessage' ? window.AgentMessage?.parse(userText(item)) : null;
+  }
+
+  /** Peer message ids already present in any loaded turn (not just the DOM). */
+  function peerDeliveredIds(tview) {
+    const ids = new Set();
+    if (!tview.peerInbox?.size) return ids;
+    for (const turn of tview.turns || []) {
+      for (const item of turn.items || []) {
+        const peer = peerOf(item);
+        if (peer?.id) ids.add(peer.id);
+      }
+    }
+    return ids;
   }
 
   function peerBubble({ id, sourceTitle, text }) {
@@ -198,14 +212,14 @@
     return needsAnswer ? tr('等待你的回答') : null;
   }
 
-  /** Whether an item is a screen-control (cua-driver) call in this turn. */
+  /** Whether an item is a screen-control (Cocode-cua) call in this turn. */
   function isScreenItem(it) {
     if (!it) return false;
     if (it.type === 'mcpToolCall') return isScreenServer(it.server) && !!screenActionPair(it.tool);
     if (it.type === 'commandExecution') {
       const line = prettyCommand(it.command).trim();
       if (!line || /[;&|<>\r\n`$()]/.test(line)) return false;
-      return basename(line.split(/\s+/)[0] || '').replace(/\.(?:exe|cmd)$/i, '') === 'cua-driver';
+      return /^(?:cocode[-_]cua|cua[-_]driver)$/i.test(basename(line.split(/\s+/)[0] || '').replace(/\.(?:exe|cmd)$/i, ''));
     }
     return false;
   }
@@ -268,7 +282,7 @@
     const tool = program(exe);
     const flags = words.slice(1);
     if (flags.some((flag) => /^(?:--(?:help|version|dry-run|collect-only|listTests|list-tests|showConfig)(?:=|$)|-[hVn]$)/.test(flag))) return null;
-    if (tool === 'cua-driver') return screenActivity(sub);
+    if (/^(?:cocode[-_]cua|cua[-_]driver)$/i.test(tool)) return screenActivity(sub);
 
     const script = sub === 'run' ? arg : tool === 'npm' && sub !== 'test' ? null : sub;
     if (['npm', 'pnpm', 'yarn', 'bun'].includes(tool)) {
@@ -349,11 +363,16 @@
 
   // ---- Thinking tail --------------------------------------------------------
 
-  // A reasoning block is either a short tail of its latest sentences (newest at
-  // the bottom, scrolled smoothly — the height lives in style.css) or the full
-  // markdown once expanded. Never a sentence cut in half.
-  const THINK_TAIL = 5; // lines on screen while collapsed
-  const THINK_KEEP = 60; // lines kept around while the block is still streaming
+  // Only the latest sentences need layout. Keep the complete Markdown for opening.
+  function thoughtTail(text, live = false) {
+    if (!live) return thinkLines(text.slice(-512)).slice(-3);
+    // Sliding the start forward on every token rewraps all three visible
+    // lines sideways. Keep a stable start until a whole block is offscreen.
+    const block = 1024;
+    const start = Math.max(0, Math.floor(text.length / block) - 1) * block;
+    const offset = start && /[\uDC00-\uDFFF]/.test(text[start]) ? start - 1 : start;
+    return thinkLines(text.slice(offset));
+  }
 
   /** Split reasoning text into display lines: one per sentence or paragraph. */
   function thinkLines(text) {
@@ -371,18 +390,18 @@
    * short bursts, so per-sentence rows ended mid-line and left the right half of
    * the block empty. Joining them lets the text fill the line and wrap.
    */
-  function thinkWindow(lines, spinning, clipped) {
+  function thinkWindow(lines, spinning) {
     const win = h('div.think-window', { 'data-key': 'think' });
     if (spinning) win.classList.add('live');
-    if (clipped) win.classList.add('scrolls');
     const box = h('div.think-text');
+    if (spinning) box.__heldAttrs = new Set(['style']);
     // While live, the newest sentence is cut into words so each new one can fade
     // in. The text node before it is always present (even empty): morph pairs
     // children by position, and a missing one would make every word look new.
-    const lastTokens = spinning && lines.length && !window.UI.motionReduced() ? fadeTokens(lines[lines.length - 1]) : null;
-    if (lastTokens && lastTokens.length <= 120) {
+    const lastTokens = spinning && lines.length && !window.UI.motionReduced() ? fadeTokens(lines[lines.length - 1], 120) : null;
+    if (lastTokens) {
       box.appendChild(document.createTextNode(lines.length > 1 ? `${lines.slice(0, -1).join(' ')} ` : ''));
-      for (const t of lastTokens) box.appendChild(h('span.tk', { text: t }));
+      window.UI.deferFade(box.appendChild(document.createTextNode(lines.at(-1))), lastTokens, 'tk');
     } else {
       box.textContent = lines.join(' ');
     }
@@ -392,15 +411,9 @@
 
   // ---- Thinking steps ---------------------------------------------------------
   //
-  // A thought is a list of small tasks ("检查需求", "查看渲染代码", ...): models
-  // that write summaries open each one with a bold or heading line. While the
-  // thought is running, the task in progress shows every sentence it has
-  // produced; the moment the next task starts, the finished one folds down to
-  // its title, and the new one takes over. Once the whole thought is over it
-  // folds to a single line (the title of its first task) behind the chevron.
+  // Only completed thoughts need a section summary.
 
   const STEP_HEAD_RE = /^\s*(?:\*\*([^*\n]{2,90}?)\*\*|#{1,4}\s+([^\n]{2,90}?))\s*[:：]?\s*$/;
-  const STEP_LINES_MAX = 200; // sentences kept in one task's list
 
   /** Split reasoning text into tasks: [{ title, text }]. A task without a heading has an empty title. */
   function thinkSections(text) {
@@ -422,60 +435,17 @@
     return secs.map((s) => ({ title: s.title, text: s.body.join('\n').trim() })).filter((s) => s.title || s.text);
   }
 
-  /** Sections of an item, cached by the length of the text they were cut from. */
-  function sectionsOf(item, text) {
-    if (item._secFor !== text.length || !item._secs) {
-      item._secs = thinkSections(text).map((s) => {
-        const lines = thinkLines(s.text);
-        return { title: s.title || truncate(lines[0] || '', 36), lines };
-      });
-      item._secFor = text.length;
+  /** Prefer the most recent task, or the last sentence for unstructured thoughts. */
+  function thinkLead(item, text) {
+    // Final snapshots can replace text without changing its length.
+    if (item._leadFor !== text) {
+      const secs = thinkSections(text);
+      const last = secs.at(-1);
+      const title = last?.title || thoughtTail(text).at(-1) || '';
+      item._lead = last?.title && secs.length > 1 ? `${title} +${secs.length - 1}` : title;
+      item._leadFor = text;
     }
-    return item._secs;
-  }
-
-  /** What a finished thought says in one line: its first task, plus how many more there were. */
-  function thinkLead(secs) {
-    const first = secs.find((s) => s.title);
-    if (!first) return '';
-    return secs.length > 1 ? `${first.title} +${secs.length - 1}` : first.title;
-  }
-
-  /**
-   * The folding list shown under a running thought. Finished tasks are a title
-   * row (click to read them again); the last one, while the thought is live, is
-   * open and lists its sentences. Open/closed is a class, so the transition
-   * between the two is CSS and survives the per-frame morph.
-   */
-  function thinkSteps(item, secs, spinning) {
-    item._stepOpen = item._stepOpen || {};
-    const wrap = h('div.think-steps', { 'data-key': 'think' });
-    secs.forEach((sec, i) => {
-      const live = spinning && i === secs.length - 1;
-      const hasLines = sec.lines.length > 0;
-      const open = live || Boolean(item._stepOpen[i]);
-      const cls = ['think-step', live ? 'live' : 'done', open ? 'open' : '', hasLines ? 'has-lines' : ''].filter(Boolean).join(' ');
-      const step = h('div', { class: cls, 'data-key': `s${i}`, 'data-step': String(i) });
-      const stepHead = h('button.step-head', { type: 'button' });
-      stepHead.innerHTML = `<span class="step-dot"></span><span class="step-title">${esc(sec.title || tr('思考中'))}</span>${hasLines && !live ? icon('chevronRight', 'step-chev') : ''}`;
-      on(stepHead, 'click', (e) => {
-        e.stopPropagation();
-        const el = e.currentTarget.closest('.think-step');
-        if (!el || el.classList.contains('live') || !el.classList.contains('has-lines')) return;
-        const next = !el.classList.contains('open');
-        el.classList.toggle('open', next);
-        item._stepOpen[Number(el.dataset.step)] = next;
-      });
-      step.appendChild(stepHead);
-      const shown = sec.lines.length > STEP_LINES_MAX ? sec.lines.slice(-STEP_LINES_MAX) : sec.lines;
-      // `scrolls` is preset (not only set by followThinkWindows), or the morph
-      // would strip it again on every frame and the top fade would flicker.
-      const inner = h('div.step-inner', { class: live ? `follow${shown.length > 8 ? ' scrolls' : ''}` : '' });
-      for (const line of shown) inner.appendChild(h('div.think-line', { text: line, class: bulkRender ? 'static' : '' }));
-      step.appendChild(h('div.step-lines', null, inner));
-      wrap.appendChild(step);
-    });
-    return wrap;
+    return item._lead;
   }
 
   /**
@@ -488,47 +458,83 @@
     return 1 - (1 - perFrame60) ** frames;
   }
 
-  /**
-   * Ease each thinking tail down to its newest line. Runs after the DOM patch;
-   * scrollTop is a property, so the streaming re-renders do not reset it.
-   */
+  // A live thought needs a new scroll target only when the text wraps or
+  // the box resizes. Reading scrollHeight after every token forces layout
+  // in the middle of the renderer's DOM updates.
+  const thoughtSizes = typeof ResizeObserver === 'function' && new ResizeObserver(entries => {
+    for (const { target } of entries) {
+      const win = target.parentElement;
+      if (!target.isConnected || win?._thinkBox !== target) {
+        thoughtSizes.unobserve(target);
+        if (win?._thinkBox === target) win._thinkBox = null;
+        continue;
+      }
+      followThought(win, window.UI.motionReduced());
+    }
+  });
+
   function followThinkWindows(root, { animate = true } = {}) {
-    const wins = root.querySelectorAll('.think-window, .step-inner.follow');
+    const wins = root.querySelectorAll('.think-window');
     if (!wins.length) return;
     const reduced = !animate || window.UI.motionReduced();
     for (const win of wins) {
-      const target = win.scrollHeight - win.clientHeight;
-      if (target > 0) win.classList.add('scrolls');
-      if (target <= 0) {
-        win._thinkAt = 0;
-        continue;
-      }
-      if (reduced || win._thinkAt === undefined) {
-        win._thinkAt = target;
-        win.scrollTop = target;
-        continue;
-      }
-      if (Math.abs(win._thinkAt - target) < 1) continue;
-      win._thinkAt = target;
-      if (win._thinkRaf) continue;
-      let last = performance.now();
-      const step = (now) => {
-        if (!win.isConnected) {
-          win._thinkRaf = 0;
-          return;
-        }
-        const delta = win._thinkAt - win.scrollTop;
-        if (Math.abs(delta) < 0.5) {
-          win.scrollTop = win._thinkAt;
-          win._thinkRaf = 0;
-          return;
-        }
-        win.scrollTop += delta * easeShare(0.32, now - last);
-        last = now;
-        win._thinkRaf = frames.requestAnimationFrame(step);
-      };
-      win._thinkRaf = frames.requestAnimationFrame(step);
+      const box = thoughtSizes && win.classList.contains('live') && win.firstElementChild;
+      if (box && win._thinkBox === box && !reduced) continue;
+      if (win._thinkBox && win._thinkBox !== box) thoughtSizes.unobserve(win._thinkBox);
+      if (box && win._thinkBox !== box) thoughtSizes.observe(box);
+      win._thinkBox = box;
+      followThought(win, reduced);
     }
+  }
+
+  function followThought(win, reduced) {
+    const target = Math.max(0, win.scrollHeight - win.clientHeight);
+    const initial = win._thinkAt === undefined;
+    win._thinkAt = target;
+    const box = win._thinkBox;
+    if (reduced || initial || !target) {
+      if (win._thinkRaf) frames.cancelAnimationFrame(win._thinkRaf);
+      win._thinkRaf = 0;
+      if (box) box.style.translate = '';
+      if (target) win.scrollTop = target;
+      return;
+    }
+    if (win._thinkRaf || Math.abs(win.scrollTop - target) < 1) return;
+    let last = performance.now();
+    const started = last;
+    const from = win.scrollTop;
+    const slide = box && target > from && target - from <= win.clientHeight;
+    const step = (now) => {
+      if (!win.isConnected) {
+        win._thinkRaf = 0;
+        return;
+      }
+      const top = win.scrollTop;
+      const delta = win._thinkAt - top;
+      // Ease a normal wrap in and out. Keep fractional pixels on the text
+      // itself so integer scrollTop doesn't give a 20px slide only 20 steps.
+      if (slide && win._thinkAt === target) {
+        const t = Math.min(1, Math.max(0, now - started) / 300);
+        const y = from + (target - from) * t * t * (3 - 2 * t);
+        win.scrollTop = Math.floor(y);
+        box.style.translate = t < 1 ? `0 ${Math.floor(y) - y}px` : '';
+        last = now;
+        win._thinkRaf = t < 1 ? frames.requestAnimationFrame(step) : 0;
+        return;
+      }
+      if (slide) box.style.translate = '';
+      if (Math.abs(delta) < 2) {
+        win.scrollTop = win._thinkAt;
+        win._thinkRaf = 0;
+        return;
+      }
+      // Integer scroll offsets can round a high-refresh step back to the same pixel.
+      const distance = Math.max(1, Math.abs(delta) * easeShare(0.32, now - last));
+      win.scrollTop = top + Math.sign(delta) * distance;
+      last = now;
+      win._thinkRaf = frames.requestAnimationFrame(step);
+    };
+    win._thinkRaf = frames.requestAnimationFrame(step);
   }
 
   /**
@@ -545,7 +551,7 @@
       len(item.text), len(item.review), len(item.prompt), item._rpace ? item._rpace.shown : 0,
       // What the thought shows is cut by the pacer; the cache must follow that
       // text, not only the pacer's counter (which stands still when it stops).
-      item.type === 'reasoning' ? reasoningShown(item).length : 0,
+      item.type === 'reasoning' ? reasoningShown(item) : '',
       (item.receiverThreadIds || []).length
     ].join('|');
   }
@@ -596,7 +602,7 @@
     let head = '';
     let body = null; // function returning HTML for the expanded section
     let extra = null; // HTML shown under the header while collapsed
-    let below = null; // node shown under the header while collapsed
+    let liveThought = null;
     let spinning = item.status === 'inProgress';
 
     switch (item.type) {
@@ -606,19 +612,14 @@
         // Reading only strings silently produced "[object Object]" and left the
         // collapsed block empty, so normalise both shapes here.
         const text = reasoningShown(item);
-        if (!text && !ctx.running) return null;
-        // A new thought is announced (item/started) before its first words
-        // arrive. Drawing it then gave a header-only row that jumped in height
-        // a frame later; the group header already says "正在思考", so wait for text.
         if (!text) return null;
-        spinning = ctx.running && ctx.isLast;
-        const secs = sectionsOf(item, text);
-        // A thought that is over folds to one line: its first task's title.
-        // While it runs, the task in progress lists its sentences and the ones
-        // before it sit folded under their titles (see thinkSteps).
-        const lead = spinning ? '' : thinkLead(secs);
+        // A follow-up message moves the status below the new bubble. The
+        // previous reasoning item may still be receiving deltas in place.
+        const preview = (ctx.running || ctx.keepThought) && ctx.isLast && (!item.status || item.status === 'inProgress');
+        spinning = ctx.running && preview;
+        const lead = preview ? '' : thinkLead(item, text);
         head = `${icon('brain')}<span class="row-text think-label ${spinning ? 'shimmer-text' : 'muted'}">${spinning ? tr('正在思考') : tr('思考过程')}</span>${lead ? `<span class="row-text think-lead">${esc(lead)}</span>` : ''}`;
-        if (spinning && secs.length) below = thinkSteps(item, secs, true);
+        if (preview) liveThought = thinkWindow(thoughtTail(text, true), true);
         // Never an empty body: if the markdown pass yields nothing, fall back to
         // the raw text rather than opening onto a blank box.
         body = () => `<div class="reasoning-body md">${window.Markdown.render(text) || esc(text)}</div>`;
@@ -772,21 +773,32 @@
       const target = e.target.closest('[data-open-thread]');
       if (target) {
         e.stopPropagation();
-        window.App.openThreadAnywhere(target.dataset.openThread);
+        window.App.openThreadAnywhere(target.dataset.openThread, { parentThreadId: ctx.threadId });
       }
     });
     const expandable = Boolean(body);
     const header = h('div.activity-head', { class: expandable ? 'expandable' : '' });
-    header.innerHTML = `${head}${spinning ? window.UI.spinnerHtml() : ''}${expandable ? icon('chevronRight', `row-chev${item._open ? ' open' : ''}`) : ''}`;
+    if (item.type === 'reasoning') header.classList.add('think-head');
+    const headerHtml = () => `${head}${spinning ? window.UI.spinnerHtml() : ''}${expandable ? icon('chevronRight', `row-chev${item._open ? ' open' : ''}`) : ''}`;
+    if (liveThought) {
+      header.innerHTML = headerHtml();
+      header.querySelector('.think-label').after(liveThought);
+    } else {
+      // Defer parsing icons and labels until insertion. On a streaming repaint
+      // morph refreshes the click handler but skips identical header content.
+      header.__sig = headerHtml();
+      // A steer closes the group while the old thought can still receive text.
+      // Keep its summary mounted so each delta doesn't restart the fade-in.
+      header.__shell = item.type === 'reasoning' ? 'morph' : true;
+    }
     row.appendChild(header);
     const row0 = row;
     const header0 = header;
     const folded = !item._open && !item._closing;
-    if (below && folded) row.appendChild(below);
     if (extra && folded) row.appendChild(h('div.agent-strip', { html: extra }));
     // While a command runs, show the last lines of its output without expanding.
     if (folded) {
-      const tailEl = cmdTailEl(item);
+      const tailEl = cmdTailEl(item, ctx);
       if (tailEl) row.appendChild(tailEl);
     }
     if (expandable) {
@@ -801,9 +813,13 @@
         const row = header.closest('.activity-row') || row0;
         item._open = !item._open;
         const chev = header.querySelector('.row-chev');
-        if (chev) chev.classList.toggle('open', item._open);
+        if (chev) {
+          chev.classList.toggle('open', item._open);
+          // Keep the directly toggled chevron and its transition on the next tick.
+          if (header.__sig !== undefined) header.__sig = headerHtml();
+        }
         if (item._open) openActivity(row, item, body, ctx);
-        else closeActivity(row, item, below, extra);
+        else closeActivity(row, item, ctx, extra);
       });
       // `_closing` keeps the body mounted while it folds, so a streaming
       // re-render in the middle of the fold cannot cut the animation short.
@@ -825,14 +841,63 @@
   // Rows whose body can be tens of thousands of characters (command output, tool
   // results, diffs). Everything else is cheap enough to build inside the click.
   const HEAVY_BODY = new Set(['commandExecution', 'mcpToolCall', 'dynamicToolCall', 'fileChange']);
-  const PREVIEW_SEL = ':scope > .think-steps, :scope > .think-window, :scope > .cmd-tail';
+  const PREVIEW_SEL = ':scope > .cmd-tail';
+  const TAIL_DELAY_MS = 320;
+  const TAIL_HOLD_MS = 400;
 
-  /** The last lines of a running command's output, shown under its header while folded. */
-  function cmdTailEl(item) {
-    if (item.type !== 'commandExecution' || item.status !== 'inProgress' || !item.aggregatedOutput) return null;
-    const lines = window.ToolResult.commandPreview(item.aggregatedOutput);
-    return lines ? h('pre.cmd-tail', { text: lines }) : null;
+  /** Fast commands never mount a preview. Once shown, let it finish opening
+   * before folding it. Upserts carry the shared state to the new item. */
+  function cmdTailEl(item, ctx) {
+    if (item.type !== 'commandExecution') return null;
+    const running = item.status === 'inProgress' && ctx.turn.status === 'inProgress';
+    let state = item._tail;
+    const now = performance.now();
+    if (running) {
+      const lines = item.aggregatedOutput && window.ToolResult.commandPreview(item.aggregatedOutput);
+      if (!lines && !state?.lines) return null;
+      if (!state) {
+        state = item._tail = {};
+        state.timer = setTimeout(() => {
+          state.timer = null;
+          ctx.rerender();
+        }, TAIL_DELAY_MS);
+      }
+      if (state.timer) return null;
+      state.shownAt ??= now;
+      if (lines) state.lines = lines;
+    } else {
+      if (!state) return null;
+      if (!state.lines || window.UI.motionReduced()) {
+        clearTimeout(state.timer);
+        delete item._tail;
+        return null;
+      }
+      const remaining = TAIL_HOLD_MS - (now - state.shownAt);
+      if (remaining > 0) {
+        if (!state.timer) state.timer = setTimeout(() => {
+          state.timer = null;
+          ctx.rerender();
+        }, Math.ceil(remaining));
+      } else {
+        state.closingAt ??= now;
+        if (now - state.closingAt >= 320) {
+          delete item._tail;
+          return null;
+        }
+      }
+    }
+    // Keep the last visible output even if completion trims or replaces it.
+    const tail = h('pre.cmd-tail', { class: state.closingAt ? 'closing' : '' },
+      h('span.cmd-tail-inner', { text: state.lines }));
+    tail.style.setProperty('--lines', String(state.lines.split('\n').length));
+    on(tail, 'transitionend', (event) => {
+      if (event.propertyName !== 'height' || !state.closingAt || item._tail !== state) return;
+      delete item._tail;
+      event.currentTarget.remove();
+    });
+    return tail;
   }
+
   const REVEAL_MS = 320;
   const FOLD_MS = 240;
   const REVEAL_EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
@@ -913,6 +978,11 @@
     // again, and the second click collapses it before the body ever appears. So
     // paint a placeholder first and fill it next tick, growing from its height.
     bodyEl.appendChild(h('div.activity-pending', { text: tr('展开中…') }));
+    if (preview) {
+      bodyEl.style.height = `${fromH}px`;
+      bodyEl.style.marginTop = `${fromMargin[0]}px`;
+      bodyEl.style.marginBottom = `${fromMargin[1]}px`;
+    }
     requestAnimationFrame(() => {
       setTimeout(() => {
         if (!item._open) return; // collapsed again before we got here
@@ -922,19 +992,25 @@
           return;
         }
         const from = bodyEl.offsetHeight;
+        if (preview) bodyEl.removeAttribute('style');
         fillBody(bodyEl, item, body);
-        revealBody(bodyEl, from);
+        revealBody(bodyEl, from, fromMargin);
       }, 0);
     });
   }
 
   /** Fold a row: the body shrinks to what replaces it (the preview, if any), then goes. */
-  function closeActivity(row, item, below, extra) {
+  function closeActivity(row, item, ctx, extra) {
     const bodyEl = row.querySelector(':scope > .activity-body');
+    // Fold directly to a previously visible tail. Going all the way to zero
+    // and replaying its entrance would bounce the row on every manual fold.
+    const preview = item.status === 'inProgress' && item._tail?.lines && cmdTailEl(item, ctx);
     let sealed = false;
     const finish = () => {
       if (sealed) return;
       sealed = true;
+      // A final snapshot can replace the item during this animation.
+      item = ctx.turn.items.find((it) => it.id === item.id) || item;
       item._closing = false;
       // Opened again in the middle of the fold: that click already built the
       // new body and took the preview away; putting it back would show both.
@@ -943,13 +1019,12 @@
       if (bodyEl) bodyEl.remove();
       // Put back what the body replaced, without a full re-render: on a long
       // thread that rebuild walks every row.
-      if (below) {
-        if (!below.isConnected) row.appendChild(below);
-        below.style.display = '';
-      }
       if (extra && !row.querySelector(':scope > .agent-strip')) row.appendChild(h('div.agent-strip', { html: extra }));
-      const tailEl = cmdTailEl(item);
-      if (tailEl && !row.querySelector(':scope > .cmd-tail')) row.appendChild(tailEl);
+      const tailEl = cmdTailEl(item, ctx);
+      if (tailEl && !row.querySelector(':scope > .cmd-tail')) {
+        if (preview) tailEl.classList.add('restored');
+        row.appendChild(tailEl);
+      }
     };
     if (!bodyEl || window.UI.motionReduced() || !bodyEl.animate) {
       finish();
@@ -957,14 +1032,14 @@
     }
     const fromH = bodyEl.offsetHeight;
     const [ft, fb] = marginsOf(bodyEl);
-    // Measure the preview in place, then hide it until the fold lands.
     let toH = 0;
     let [tt, tb] = [0, 0];
-    if (below && !row.querySelector(PREVIEW_SEL)) {
-      row.appendChild(below);
-      toH = below.offsetHeight;
-      [tt, tb] = marginsOf(below);
-      below.style.display = 'none';
+    if (preview) {
+      preview.classList.add('restored');
+      row.appendChild(preview);
+      toH = preview.offsetHeight;
+      [tt, tb] = marginsOf(preview);
+      preview.remove();
     }
     item._closing = true;
     const anim = bodyEl.animate(
@@ -978,7 +1053,7 @@
     anim.oncancel = finish;
   }
 
-  // ---- Screen control (cua-driver MCP tools) ---------------------------------
+  // ---- Screen control (Cocode-cua MCP tools) ---------------------------------
 
   const SCREEN_ACTIONS = {
     get_window_state: [tr('正在查看窗口'), tr('已查看窗口')],
@@ -1044,6 +1119,8 @@
     'list_apps', 'list_windows', 'zoom', 'parse_visual_regions'
   ]);
 
+  const WRITE_SCREEN_TOOLS = new Set(['click', 'double_click', 'right_click', 'drag', 'scroll', 'type_text', 'paste', 'press_key', 'hotkey', 'set_value', 'select_text']);
+
   function screenActionPair(tool) {
     if (typeof tool !== 'string') return null;
     if (Object.hasOwn(SCREEN_ACTIONS, tool)) return SCREEN_ACTIONS[tool];
@@ -1068,7 +1145,19 @@
       if (state?.status === 'unsatisfied') return tr('窗口状态不符合预期');
       if (state?.status === 'unknown') return tr('尚不能确认窗口状态');
     }
-    return screenActionLabel(item.tool, item.status === 'inProgress');
+    const pair = screenActionPair(item.tool);
+    if (item.status === 'inProgress') return pair[0];
+    // "Done" only means the call returned. A write the driver could not
+    // confirm must not read as "clicked" / "typed": the reply says the action
+    // was requested and still needs a look.
+    if (WRITE_SCREEN_TOOLS.has(item.tool)) {
+      const effect = state?.effect || (state && state.delivery && state.delivery.effect);
+      // The driver reports `confirmed` for verified effects (older builds said
+      // performed/verified/changed); anything else still reads as "requested".
+      const verified = effect === 'confirmed' || effect === 'performed' || effect === 'verified' || effect === 'changed';
+      if (!verified) return tr('已请求{0}，待核对', [pair[1]]);
+    }
+    return pair[1];
   }
 
   function screenSurface(tool) {
@@ -1244,9 +1333,14 @@
   }
 
   // ---- 记忆候选 ----------------------------------------------------------
-  const MEMORY_SUGGEST_RE = /<memory-suggest(\s[^>]*)?>([\s\S]*?)<\/memory-suggest>/i;
+  // Models sometimes translate the tag name (`<记忆>…</记忆>`), slip whitespace
+  // into it (`< memory-suggest>`) or swap the hyphen for an underscore. Accept
+  // those spellings; an unknown tag name would leak into the reply as plain
+  // text and its closing `>` could wrap onto a line of its own.
+  const MEMORY_TAG = '(?:memory[-_\\s]?suggest|记忆)';
+  const MEMORY_SUGGEST_RE = new RegExp(`<\\s*${MEMORY_TAG}(\\s[^>]*)?>([\\s\\S]*?)<\\s*\\/\\s*${MEMORY_TAG}\\s*>`, 'i');
   const MEMORY_REPLACES_RE = /\breplaces\s*=\s*"([^"]*)"/i;
-  const STRIP_TAG_RE = /<\/?memory-suggest(?:\s[^>]*)?>/gi;
+  const STRIP_TAG_RE = new RegExp(`<\\s*\\/?\\s*${MEMORY_TAG}(?:\\s[^>]*)?\\s*>`, 'gi');
 
   /**
    * The agent marks a durable preference with <memory-suggest>…</memory-suggest>.
@@ -1399,6 +1493,10 @@
   function friendlyErrorRaw(message) {
     const raw = String(message || '').trim();
 
+    // 封禁提示可能以 403 JSON 或带前缀的引擎错误出现，只保留服务端正文。
+    const disabled = /您的账户已被暂停[：:]?[\s\S]*?申请账户审查。?/.exec(raw);
+    if (disabled) return disabled[0].replace(/\s+/g, ' ').trim();
+
     // The gateway uses 429 for an exhausted pool too; handle its explicit
     // recovery estimate before the generic rate-limit and timeout classifiers.
     const pool = /\b(?:Claude|GPT|Gemini|WorkBuddy|AMD|OpenCode(?: Go)?|Grok|OpenDesign) (?:额度暂时不可用|暂不可用)(?:，预计\s*(不到\s*1\s*分钟|(?:\d+\s*天)?\s*(?:\d+\s*小时)?\s*(?:\d+\s*分钟)?)后恢复)?/.exec(raw);
@@ -1434,6 +1532,11 @@
     }
     if (/rate limit|429|too many requests/i.test(raw)) {
       return tr('请求太频繁被限流了，稍等一会儿再试。');
+    }
+    // An empty-body 502 reaches Codex as "Unknown error". Point at the local
+    // proxy or occupied gateway port instead of leaving a dead-end label.
+    if (/^unexpected status 502\b[^:]*:\s*Unknown error\b/i.test(raw)) {
+      return tr('网关返回 502（Bad Gateway）：请求没有到达 CoCode 服务器，通常是本机代理/VPN 拦截了连接，或本机网关端口被占用。请关闭代理（或让 localhost 直连），完全退出并重启 CoCode 后重试。');
     }
 
     const m = /^unexpected status (\d+)[^:]*:\s*([\s\S]*)$/.exec(raw);
@@ -1506,6 +1609,7 @@
     }
     const { text: displayText, files, quotes } = parseUserMessage(rawText);
     const images = (item.content || []).filter((c) => c.type === 'localImage' || c.type === 'image');
+    const audios = (item.content || []).filter((c) => c.type === 'localAudio' || c.type === 'audio' || c.type === 'input_audio');
     // Keyed by the client id when there is one, so the engine's copy of a sent
     // message morphs into the optimistic bubble instead of replacing it.
     const wrap = enter(h('div.user-msg', { 'data-item': item.clientId || item.id }), item, SEND_ENTER_MS);
@@ -1515,6 +1619,18 @@
     const bubble = h('div.user-bubble');
     if (images.length) {
       bubble.appendChild(h('div.user-images', null, images.map((img) => h('img', { src: img.type === 'localImage' ? fileUrl(img.path) : img.url, alt: '' }))));
+    }
+    if (audios.length) {
+      const audioNodes = audios.map((entry) => {
+        const source = entry.type === 'localAudio' ? fileUrl(entry.path)
+          : entry.type === 'audio' ? (entry.url || (entry.data ? `data:${entry.mimeType || 'audio/wav'};base64,${entry.data}` : ''))
+            : (() => {
+              const inner = entry.input_audio || entry;
+              return inner.data ? `data:audio/${inner.format || 'wav'};base64,${inner.data}` : entry.audio_url || '';
+            })();
+        return source ? h('audio', { controls: true, preload: 'metadata', src: source }) : null;
+      }).filter(Boolean);
+      if (audioNodes.length) bubble.appendChild(h('div.user-audios', null, audioNodes));
     }
     if (files.length) {
       const filesBox = h('div.user-files');
@@ -1624,9 +1740,14 @@
    */
   function agentMessage(item, { final, streaming, turn, hooks, formats = {}, previousHtml, showMemory = final, actions: withActions = final }) {
     const node = enter(h(`div.agent-msg${streaming ? '.streaming' : ''}${final && !withActions ? '.interim' : ''}`, { 'data-item': item.id }), item);
-    const parsed = splitMemorySuggest(shownText(item));
-    node.appendChild(markdownNode(parsed.text, { itemId: item.id, streaming, previousHtml, fade: streaming && !window.UI.motionReduced() }));
-    if (parsed.suggest && showMemory) appendMemoryCard(node, parsed.suggest, parsed.replaces);
+    const card = asyncQuestionCard(item, { turn, hooks });
+    if (card) {
+      node.appendChild(card);
+    } else {
+      const parsed = splitMemorySuggest(shownText(item));
+      node.appendChild(markdownNode(parsed.text, { itemId: item.id, streaming, previousHtml, fade: streaming && !window.UI.motionReduced() }));
+      if (parsed.suggest && showMemory) appendMemoryCard(node, parsed.suggest, parsed.replaces);
+    }
     if (withActions) {
       const actions = h('div.msg-actions.left');
       actions.appendChild(copyButton(() => stripCitations(item.text || '')));
@@ -1682,13 +1803,40 @@
       return shell;
     }
     const prefix = previousHtml !== undefined && progress?.reuse;
-    const node = h('div.md', { html: prefix ? html.slice(prefix.html.length) : html });
+    const useLight = Boolean(progress?.light && (!progress.reuse || prefix));
+    const list = progress?.list;
+    const prior = previousHtml !== undefined && progress?.listTail && progress.reuseList.motion === fade
+      ? progress.reuseList : null;
+    const light = prior ? progress.listTail : useLight ? progress.light : null;
+    const node = h('div.md', { html: light ?? (prefix ? html.slice(prefix.html.length) : html) });
+    if (useLight && progress.lightMetas) {
+      for (const tbody of node.querySelectorAll('tbody[data-md-light-table]')) {
+        const meta = progress.lightMetas[Number(tbody.getAttribute('data-md-light-table'))];
+        tbody.removeAttribute('data-md-light-table');
+        if (!meta) continue;
+        tbody.__mdStableCount = meta.count;
+        tbody.__mdStableHtml = meta.stableHtml;
+        tbody.__mdTailHtml = meta.tailHtml;
+      }
+    }
     if (prefix) node.__prefix = prefix;
     if (progress?.prefix) node.__stable = progress.prefix;
+    let faded = fade && fadeTail(node, list, prior);
+    if (list) {
+      if (prior && prior.faded !== faded) {
+        // Crossing the span budget or switching motion preferences changes
+        // the whole list's shape. Reconcile all items together just once.
+        node.innerHTML = prefix ? html.slice(prefix.html.length) : html;
+        faded = fade && fadeTail(node, list);
+      } else if (prior) node.lastElementChild.__prefix = prior;
+      list.motion = fade;
+      list.faded = faded;
+      node.lastElementChild.__stable = list;
+    }
     // A faded copy has a different shape from a plain one, so it needs its own
     // signature: otherwise morph would skip the swap and leave the spans behind
     // once the reply is final.
-    node.__sig = fade && fadeTail(node) ? html + FADE_SIG : html;
+    node.__sig = faded ? html + FADE_SIG : html;
     return node;
   }
 
@@ -1819,7 +1967,7 @@
     paceFrame = 0;
     for (const p of pacing) {
       p.active = false;
-      p.tick();
+      p.tick(p.item);
     }
     pacing.clear();
   }
@@ -1859,7 +2007,7 @@
         if (end < total && code >= 0xd800 && code <= 0xdbff) end += 1; // never split a surrogate pair
       }
       p.shown = end;
-      if (p.tick() === false) {
+      if (p.tick(p.item) === false) {
         p.active = false; // thread left the screen: it renders whole when it comes back
         pacing.delete(p);
       } else if (p.shown >= total) {
@@ -1873,8 +2021,8 @@
    * Words fade in as they arrive.
    *
    * Only the last block of the reply is touched, and each text node in it is cut
-   * into spans (a token owns the whitespace before it). Formatted blocks are
-   * paired by morph; plain paragraphs can update their live spans directly.
+   * into spans (a token owns the whitespace before it). Defer their creation
+   * until morph has matched the words already on screen, even inside links.
    * Only a newly appended span plays the entrance.
    */
   const FADE_SIG = '\u0001fade';
@@ -1882,65 +2030,92 @@
   const FADE_MAX_SPANS = 800; // past this the per-frame morph costs more than the effect is worth
   const FADE_TOKEN_RE = /\s*(?:[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]|[A-Za-z0-9_.'\-\/]+|\S)/gu;
 
-  function fadeTokens(text) {
-    const out = text.match(FADE_TOKEN_RE) || [];
-    const used = out.reduce((n, t) => n + t.length, 0);
-    if (used < text.length) {
-      if (out.length) out[out.length - 1] += text.slice(used);
+  function fadeTokens(text, limit) {
+    // A large paste can contain tens of thousands of tokens. Stop as soon
+    // as this block exceeds the animation budget, before allocating the rest.
+    if (limit <= 0) return null;
+    const body = text.trimEnd();
+    let out;
+    if (body.length <= limit) {
+      out = body.match(FADE_TOKEN_RE) || [];
+    } else {
+      out = [];
+      FADE_TOKEN_RE.lastIndex = 0;
+      let match;
+      while ((match = FADE_TOKEN_RE.exec(body))) {
+        if (out.length >= limit) return null;
+        out.push(match[0]);
+      }
+    }
+    if (body.length < text.length) {
+      if (out.length) out[out.length - 1] += text.slice(body.length);
       else out.push(text);
     }
     return out;
   }
 
   /** Returns whether `root` was changed. */
-  function fadeTail(root) {
+  function fadeTail(root, list, prior) {
     const block = root.lastElementChild;
     if (!block || block.matches(FADE_SKIP)) return false;
     const cuts = [];
-    let count = 0;
+    let count = prior?.stableTokens || 0;
+    const last = list && block.lastElementChild;
+    if (list) list.stableTokens = count;
     const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
     for (let n = walker.nextNode(); n; n = walker.nextNode()) {
       if (!n.nodeValue.trim() || n.parentElement.closest(FADE_SKIP)) continue;
-      const tokens = fadeTokens(n.nodeValue);
+      const tokens = fadeTokens(n.nodeValue, FADE_MAX_SPANS - count);
+      if (last && !last.contains(n)) list.stableTokens = tokens ? count + tokens.length : Infinity;
+      if (!tokens) return false;
       count += tokens.length;
-      if (count > FADE_MAX_SPANS) return false;
       cuts.push([n, tokens]);
     }
-    if (block.localName === 'p' && cuts.length === 1 && block.firstChild === cuts[0][0] && !block.firstChild.nextSibling) {
-      block.__fadeTokens = cuts[0][1];
-      return true;
-    }
-    for (const [n, tokens] of cuts) {
-      const frag = document.createDocumentFragment();
-      for (const t of tokens) frag.appendChild(h('span.tok', { text: t }));
-      n.replaceWith(frag);
-    }
-    return cuts.length > 0;
+    for (const [n, tokens] of cuts) window.UI.deferFade(n, tokens, 'tok');
+    return count > 0 && count <= FADE_MAX_SPANS;
   }
 
   /*
    * Copy, then the check draws itself in. The class is dropped and re-added on
    * every click so a double click replays the animation instead of sitting on a
    * finished one; both icons stay in the DOM so the swap can cross-fade.
+   *
+   * The state lives on the clicked element, not on the render that produced the
+   * handler: morph() keeps the live button but installs its fresh twin's
+   * listener, whose `btn` closure points at a detached node, and a streaming
+   * repaint would otherwise strip `copied` mid-animation.
    */
+  const COPY_FEEDBACK_MS = 1200;
   function copyButton(getText) {
     const btn = h('button.mini-btn.copy-btn', {
       type: 'button',
       title: tr('复制'),
       html: `${icon('copy', 'ic-copy')}<svg class="ic ic-check" viewBox="0 0 24 24"><path pathLength="1" d="M5 12.5 10 17 19 7"/></svg>`
     });
-    let back = 0;
-    on(btn, 'click', async () => {
-      await window.agent.copy(getText());
-      clearTimeout(back);
-      btn.classList.remove('copied');
-      void btn.offsetWidth;
-      btn.classList.add('copied');
-      btn.title = tr('已复制');
-      back = setTimeout(() => {
-        btn.classList.remove('copied');
-        btn.title = tr('复制');
-      }, 1200);
+    on(btn, 'click', async (event) => {
+      const live = event.currentTarget;
+      const seq = (live.__copySeq = (live.__copySeq || 0) + 1);
+      try {
+        await window.agent.copy(getText());
+      } catch (_) {
+        return;
+      }
+      if (seq !== live.__copySeq || !live.isConnected) return;
+      live.__heldAttrs = new Set(['class', 'title']);
+      clearTimeout(live.__copyBack);
+      live.classList.remove('copied');
+      // A finished transition stays pinned to its end state; cancel it before
+      // toggling the class again, otherwise a rapid second click has nothing to replay.
+      live.getAnimations({ subtree: true }).forEach((animation) => animation.cancel());
+      void live.offsetWidth;
+      live.classList.add('copied');
+      live.title = tr('已复制');
+      live.__copyBack = setTimeout(() => {
+        live.__copyBack = 0;
+        delete live.__heldAttrs;
+        live.classList.remove('copied');
+        live.title = tr('复制');
+      }, COPY_FEEDBACK_MS);
     });
     return btn;
   }
@@ -1958,10 +2133,12 @@
   function mcpFormRequestsCredentials(schema, message) {
     const secret = /(?:pass(?:word|phrase|code|wd)|\b(?:pwd|pin|otp|token|secret|cvv)\b|(?:api|private|secret) ?key|(?:verification|security|one ?time|recovery|authorization) ?code|card number|密码|口令|密钥|令牌|授权码|验证码|支付凭证|银行卡号)/i;
     const normal = (value) => value.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_-]/g, ' ');
-    return Object.entries(schema?.properties || {}).some(([name, field]) => {
-      if (field?.writeOnly === true || field?.format === 'password') return true;
-      const labels = [name, field?.title].filter((value) => typeof value === 'string');
-      if (!field?.enum && !field?.oneOf && ['string', 'integer', 'number'].includes(field?.type)) {
+    const properties = schema && typeof schema.properties === 'object' && !Array.isArray(schema.properties) ? schema.properties : {};
+    return Object.entries(properties).some(([name, field]) => {
+      if (!field || typeof field !== 'object') return false;
+      if (field.writeOnly === true || field.format === 'password') return true;
+      const labels = [name, field.title].filter((value) => typeof value === 'string');
+      if (!field.enum && !field.oneOf && ['string', 'integer', 'number'].includes(field.type)) {
         if (typeof field.description === 'string') labels.push(field.description);
         if (typeof message === 'string') labels.push(...(message.match(/(?:\b(?:enter|type|paste|provide|input|supply)\b|输入|填写|粘贴|提供)[^。\n.!?]{0,65}/gi) || []));
       }
@@ -1969,54 +2146,211 @@
     });
   }
 
-  function mcpChoices(schema, titledKey) {
-    if (Object.hasOwn(schema, titledKey) && Object.hasOwn(schema, 'enum')) return null;
-    const values = schema[titledKey] ?? (Array.isArray(schema.enum)
-      ? schema.enum.map((value, i) => ({ const: value, title: schema.enumNames?.[i] })) : null);
-    if (!Array.isArray(values) || !values.length || !values.every((option) =>
-      typeof option?.const === 'string' && Object.keys(option).every((key) => key === 'const' || key === 'title'))) return null;
-    if (new Set(values.map((option) => option.const)).size !== values.length) return null;
-    return values.map((option) => ({
-      value: option.const,
-      label: typeof option.title === 'string' ? option.title : option.const
-    }));
+  // Codex exposes five MCP elicitation shapes: standard `form`, the legacy
+  // `openai/form` extension, `openaiForm` (`openai/elicitation/create`),
+  // `url`, and `openai/userVerification`. Form fields are rendered from their
+  // JSON Schema; only constraints we can actually check are accepted, so an
+  // unknown constraint never silently becomes an ignored field.
+  function mcpChoices(schema, titledKey, { extended = false } = {}) {
+    if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return null;
+    const hasTitled = Boolean(titledKey) && Object.hasOwn(schema, titledKey);
+    if (hasTitled && Object.hasOwn(schema, 'enum')) return null;
+    let values;
+    if (hasTitled) values = schema[titledKey];
+    else if (Array.isArray(schema.enum)) {
+      if (schema.enumNames !== undefined && (!Array.isArray(schema.enumNames) || schema.enumNames.some((n) => n != null && typeof n !== 'string'))) return null;
+      values = schema.enum.map((value, i) => ({ const: value, title: schema.enumNames?.[i] }));
+    } else return null;
+    if (!Array.isArray(values) || !values.length) return null;
+    const extra = extended ? ['description', 'x-openai-preview', 'x-openai-thumbnail'] : [];
+    const choices = [];
+    for (const option of values) {
+      if (!option || typeof option !== 'object' || typeof option.const !== 'string') return null;
+      if (Object.keys(option).some((key) => key !== 'const' && key !== 'title' && !extra.includes(key))) return null;
+      if (option.title !== undefined && typeof option.title !== 'string') return null;
+      if (option.description !== undefined && typeof option.description !== 'string') return null;
+      choices.push({
+        value: option.const,
+        label: typeof option.title === 'string' ? option.title : option.const,
+        ...(typeof option.description === 'string' && option.description ? { description: option.description } : {})
+      });
+    }
+    if (new Set(choices.map((option) => option.value)).size !== choices.length) return null;
+    return choices;
   }
 
-  function mcpFormFields(schema) {
+  // Keep regex validation linear-ish: patterns with groups or backreferences can
+  // backtrack catastrophically on attacker-controlled input, so those schemas
+  // fall back to the external-request treatment instead of running them here.
+  function mcpSafePattern(pattern) {
+    if (typeof pattern !== 'string' || pattern.length > 200) return null;
+    if (/[()]|\\[1-9]|\\k</.test(pattern)) return null;
+    try { return new RegExp(pattern); } catch (_) { return null; }
+  }
+
+  function mcpResourceChoices(options) {
+    if (!Array.isArray(options) || !options.length || options.length > 100) return null;
+    const choices = [];
+    const seen = new Set();
+    for (const res of options) {
+      if (!res || typeof res !== 'object' || Array.isArray(res) || typeof res.uri !== 'string' || !res.uri) return null;
+      if (res.title !== undefined && typeof res.title !== 'string') return null;
+      if (res.name !== undefined && typeof res.name !== 'string') return null;
+      if (res.description !== undefined && typeof res.description !== 'string') return null;
+      if (seen.has(res.uri)) return null;
+      seen.add(res.uri);
+      choices.push({
+        value: res.uri,
+        label: (typeof res.title === 'string' && res.title) || (typeof res.name === 'string' && res.name) || res.uri,
+        ...(typeof res.description === 'string' && res.description ? { description: res.description } : {})
+      });
+    }
+    return choices;
+  }
+
+  function mcpFieldFromSpec(key, spec, required, extended) {
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return null;
+    const type = spec.type;
+    const keys = Object.keys(spec);
+    const universal = ['type', 'title', 'description', 'default'];
+    const allowed = (extra) => keys.every((k) => universal.includes(k) || extra.includes(k));
+    const finiteBounds = () => ['minLength', 'maxLength', 'minItems', 'maxItems'].every((k) => spec[k] === undefined || (Number.isSafeInteger(spec[k]) && spec[k] >= 0))
+      && ['minimum', 'maximum'].every((k) => spec[k] === undefined || (typeof spec[k] === 'number' && Number.isFinite(spec[k])))
+      && (spec.minimum === undefined || spec.maximum === undefined || spec.minimum <= spec.maximum);
+
+    if (type === 'openai/imagePicker') {
+      if (!extended || !allowed(['items', 'minItems', 'maxItems']) || !finiteBounds()) return null;
+      if (!Array.isArray(spec.items) || !spec.items.length || spec.items.length > 100) return null;
+      const choices = [];
+      for (const item of spec.items) {
+        if (!item || typeof item !== 'object' || Array.isArray(item) || typeof item.id !== 'string' || !item.id) return null;
+        if (Object.keys(item).some((k) => !['id', 'title', 'image', 'description'].includes(k))) return null;
+        if (item.title !== undefined && typeof item.title !== 'string') return null;
+        if (item.description !== undefined && typeof item.description !== 'string') return null;
+        let image = null;
+        if (typeof item.image === 'string' && /^(?:https:\/\/|data:image\/[a-z0-9.+-]+;base64,)/i.test(item.image)) image = item.image;
+        choices.push({
+          value: item.id, label: item.title || item.id, image,
+          ...(typeof item.description === 'string' && item.description ? { description: item.description } : {})
+        });
+      }
+      if (new Set(choices.map((choice) => choice.value)).size !== choices.length) return null;
+      if (spec.default !== undefined && typeof spec.default !== 'string') return null;
+      return { key, spec, required, kind: 'imagePicker', choices };
+    }
+
+    if ((type === 'string' || type === 'array') && spec['x-openai-input'] !== undefined) {
+      if (!extended) return null;
+      const input = spec['x-openai-input'];
+      if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+      if (input.type !== 'resource' && input.type !== 'file') return null;
+      const choices = mcpResourceChoices(input.options);
+      if (!choices) return null;
+      if (type === 'string') {
+        if (!allowed(['format', 'x-openai-input']) || !finiteBounds()) return null;
+        if (spec.format !== undefined && spec.format !== 'uri') return null;
+        if (spec.default !== undefined && typeof spec.default !== 'string') return null;
+        return { key, spec, required, kind: 'select', choices };
+      }
+      if (!allowed(['items', 'minItems', 'maxItems', 'uniqueItems', 'x-openai-input']) || !finiteBounds()) return null;
+      const item = spec.items;
+      if (!item || typeof item !== 'object' || Array.isArray(item) || item.type !== 'string'
+        || (item.format !== undefined && item.format !== 'uri')
+        || Object.keys(item).some((k) => k !== 'type' && k !== 'format')) return null;
+      if (spec.uniqueItems !== undefined && typeof spec.uniqueItems !== 'boolean') return null;
+      if (spec.default !== undefined && (!Array.isArray(spec.default) || spec.default.some((v) => typeof v !== 'string'))) return null;
+      return { key, spec, required, kind: 'multiselect', choices };
+    }
+
+    if (type === 'string') {
+      const extra = extended
+        ? ['format', 'minLength', 'maxLength', 'pattern', 'enum', 'enumNames', 'oneOf', 'anyOf', 'x-openai-suggestions']
+        : ['format', 'minLength', 'maxLength', 'pattern', 'enum', 'enumNames', 'oneOf'];
+      if (!allowed(extra) || !finiteBounds()) return null;
+      if (spec.format !== undefined && !['email', 'uri', 'date', 'date-time'].includes(spec.format)) return null;
+      if (spec.pattern !== undefined && !mcpSafePattern(spec.pattern)) return null;
+      if (spec.enumNames !== undefined && !Object.hasOwn(spec, 'enum')) return null;
+      if (Object.hasOwn(spec, 'oneOf') && Object.hasOwn(spec, 'anyOf')) return null;
+      if ((Object.hasOwn(spec, 'oneOf') || Object.hasOwn(spec, 'anyOf')) && Object.hasOwn(spec, 'enum')) return null;
+      let choices = null;
+      if (Object.hasOwn(spec, 'enum') || Object.hasOwn(spec, 'enumNames') || Object.hasOwn(spec, 'oneOf') || Object.hasOwn(spec, 'anyOf')) {
+        const titledKey = Object.hasOwn(spec, 'oneOf') ? 'oneOf' : Object.hasOwn(spec, 'anyOf') ? 'anyOf' : null;
+        choices = mcpChoices(spec, titledKey, { extended });
+        if (!choices) return null;
+      }
+      let suggestions = null;
+      if (spec['x-openai-suggestions'] !== undefined) {
+        suggestions = mcpChoices({ options: spec['x-openai-suggestions'] }, 'options', { extended: true });
+        if (!suggestions) return null;
+      }
+      if (spec.default !== undefined && typeof spec.default !== 'string') return null;
+      return { key, spec, required, kind: choices ? 'select' : 'text', choices, suggestions };
+    }
+
+    if (type === 'number' || type === 'integer') {
+      if (!allowed(['minimum', 'maximum']) || !finiteBounds()) return null;
+      if (spec.default !== undefined && (typeof spec.default !== 'number' || !Number.isFinite(spec.default)
+        || (type === 'integer' && !Number.isInteger(spec.default)))) return null;
+      return { key, spec, required, kind: type };
+    }
+
+    if (type === 'boolean') {
+      if (!allowed([]) || !finiteBounds()) return null;
+      if (spec.default !== undefined && typeof spec.default !== 'boolean') return null;
+      return { key, spec, required, kind: 'boolean' };
+    }
+
+    if (type === 'array') {
+      if (!allowed(['items', 'minItems', 'maxItems', 'uniqueItems']) || !finiteBounds()) return null;
+      if (!spec.items || typeof spec.items !== 'object' || Array.isArray(spec.items)) return null;
+      if (spec.uniqueItems !== undefined && typeof spec.uniqueItems !== 'boolean') return null;
+      if (spec.default !== undefined && (!Array.isArray(spec.default) || spec.default.some((v) => typeof v !== 'string'))) return null;
+      const item = spec.items;
+      const itemExtra = extended
+        ? ['type', 'enum', 'enumNames', 'oneOf', 'anyOf', 'minLength', 'maxLength', 'pattern', 'format', 'title', 'description', 'x-openai-suggestions']
+        : ['type', 'enum', 'enumNames', 'anyOf'];
+      if (Object.keys(item).some((k) => !itemExtra.includes(k))) return null;
+      if (item.type !== undefined && item.type !== 'string') return null;
+      if (item.format !== undefined && !['email', 'uri', 'date', 'date-time'].includes(item.format)) return null;
+      if (item.pattern !== undefined && !mcpSafePattern(item.pattern)) return null;
+      if (item.minLength !== undefined && !(Number.isSafeInteger(item.minLength) && item.minLength >= 0)) return null;
+      if (item.maxLength !== undefined && !(Number.isSafeInteger(item.maxLength) && item.maxLength >= 0)) return null;
+      if (item.enumNames !== undefined && !Object.hasOwn(item, 'enum')) return null;
+      if (Object.hasOwn(item, 'oneOf') && Object.hasOwn(item, 'anyOf')) return null;
+      if ((Object.hasOwn(item, 'oneOf') || Object.hasOwn(item, 'anyOf')) && Object.hasOwn(item, 'enum')) return null;
+      if (Object.hasOwn(item, 'enum') || Object.hasOwn(item, 'enumNames') || Object.hasOwn(item, 'oneOf') || Object.hasOwn(item, 'anyOf')) {
+        const titledKey = Object.hasOwn(item, 'oneOf') ? 'oneOf' : Object.hasOwn(item, 'anyOf') ? 'anyOf' : null;
+        const choices = mcpChoices(item, titledKey, { extended });
+        if (!choices) return null;
+        if (spec.default && spec.default.some((v) => !choices.some((choice) => choice.value === v))) return null;
+        return { key, spec, required, kind: 'multiselect', choices };
+      }
+      if (!extended) return null;
+      return { key, spec, required, kind: 'strings', itemSpec: item };
+    }
+    return null;
+  }
+
+  function mcpFormFields(schema, { extended = false } = {}) {
     if (schema == null) return [];
+    if (typeof schema !== 'object' || Array.isArray(schema)) return null;
     const properties = schema.properties;
     const required = schema.required ?? [];
     if (schema.type !== 'object' || !properties || typeof properties !== 'object' || Array.isArray(properties)
       || !Array.isArray(required) || !required.every((key) => typeof key === 'string' && Object.hasOwn(properties, key))) return null;
-    if (Object.keys(schema).some((key) => !['$schema', 'type', 'title', 'description', 'properties', 'required', 'additionalProperties'].includes(key))) return null;
+    if (Object.keys(properties).length > 100) return null;
+    const rootAllowed = ['$schema', 'type', 'title', 'description', 'properties', 'required', 'additionalProperties'];
+    if (extended) rootAllowed.push('x-openai-groups', 'x-openai-accept-options-property');
+    if (Object.keys(schema).some((key) => !rootAllowed.includes(key))) return null;
     const fields = [];
     for (const [key, spec] of Object.entries(properties)) {
-      const type = spec?.type;
-      if (!['string', 'number', 'integer', 'boolean', 'array'].includes(type)) return null;
-      // This is the flat MCP subset, not a general JSON Schema validator. Do
-      // not silently ignore constraints (including server-supplied regexes).
-      const allowed = {
-        string: ['enum', 'enumNames', 'oneOf', 'minLength', 'maxLength', 'format'],
-        number: ['minimum', 'maximum'],
-        integer: ['minimum', 'maximum'],
-        boolean: [],
-        array: ['items', 'minItems', 'maxItems', 'uniqueItems']
-      }[type];
-      if (Object.keys(spec).some((k) => !['type', 'title', 'description', 'default', ...allowed].includes(k))) return null;
-      if (['minLength', 'maxLength', 'minItems', 'maxItems'].some((k) => Object.hasOwn(spec, k) && !(Number.isSafeInteger(spec[k]) && spec[k] >= 0))
-        || ['minimum', 'maximum'].some((k) => Object.hasOwn(spec, k) && !Number.isFinite(spec[k]))) return null;
-      let choices = null;
-      if (type === 'array') {
-        if (!spec.items || Object.keys(spec.items).some((k) => !['type', 'enum', 'enumNames', 'anyOf'].includes(k))
-          || (spec.items.type !== undefined && spec.items.type !== 'string')) return null;
-        choices = mcpChoices(spec.items, 'anyOf');
-        if (!choices) return null;
-      } else if (type === 'string' && (Object.hasOwn(spec, 'enum') || Object.hasOwn(spec, 'oneOf'))) {
-        choices = mcpChoices(spec, 'oneOf');
-        if (!choices) return null;
-      }
-      if (spec.format !== undefined && !['email', 'uri', 'date', 'date-time'].includes(spec.format)) return null;
-      fields.push({ key, spec, choices, required: required.includes(key) });
+      const field = mcpFieldFromSpec(key, spec, required.includes(key), extended);
+      if (!field) return null;
+      fields.push(field);
+    }
+    if (extended && typeof schema['x-openai-accept-options-property'] === 'string') {
+      const acceptKey = schema['x-openai-accept-options-property'];
+      if (fields.some((field) => field.key === acceptKey && field.kind === 'select')) fields.acceptKey = acceptKey;
     }
     return fields;
   }
@@ -2025,7 +2359,7 @@
     const length = [...value].length;
     if (length < (spec.minLength ?? 0) || length > (spec.maxLength ?? Infinity)) return false;
     if (spec.format === 'uri') {
-      try { return Boolean(new URL(value).protocol); } catch { return false; }
+      try { return Boolean(new URL(value).protocol); } catch (_) { return false; }
     }
     if (spec.format === 'email') return /^[^\s@]+@[^\s@]+$/.test(value);
     if (spec.format === 'date' || spec.format === 'date-time') {
@@ -2035,94 +2369,340 @@
       if (spec.format === 'date') return date === value;
       return /^T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/i.test(value.slice(date.length));
     }
+    if (typeof spec.pattern === 'string') {
+      try { if (!new RegExp(spec.pattern).test(value)) return false; } catch (_) { return false; }
+    }
     return true;
   }
 
   function mcpFormField(requestId, field, index) {
-    const { key, spec, choices, required } = field;
+    const { key, spec, choices, required, kind } = field;
     const id = `mcp-${requestId}-${index}`;
     const title = typeof spec.title === 'string' && spec.title ? spec.title : key;
     const label = required ? `${title} *` : title;
     const desc = typeof spec.description === 'string' && spec.description
       ? h('div.ask-desc', { id: `${id}-desc`, text: spec.description }) : null;
     const attrs = { id, autocomplete: 'off', 'aria-describedby': desc ? desc.id : null, 'aria-required': required ? 'true' : null };
-    const { type, default: initial } = spec;
     let control;
-    if (type === 'array') {
-      control = h('div.ask-options', { ...attrs, role: 'group', 'aria-labelledby': `${id}-label` },
-        choices.map(({ value, label }, i) => h('label.ask-opt', null,
-          h('input', { type: 'checkbox', value: i, checked: Array.isArray(initial) && initial.includes(value) }),
+    if (kind === 'select' || kind === 'multiselect') {
+      const multi = kind === 'multiselect';
+      control = h('div.ask-options', { ...attrs, role: multi ? 'group' : 'radiogroup', 'aria-labelledby': `${id}-label` },
+        choices.map((option, i) => {
+          const checked = multi
+            ? Array.isArray(spec.default) && spec.default.includes(option.value)
+            : spec.default === option.value;
+          return h('label.ask-opt', null,
+            h('input', { type: multi ? 'checkbox' : 'radio', name: multi ? null : id, value: i, checked }),
+            h('span.ask-mark', { 'aria-hidden': 'true' }),
+            h('span.ask-body', null,
+              h('span.ask-label', { text: option.label }),
+              option.description ? h('span.ask-desc', { text: option.description }) : null));
+        }));
+    } else if (kind === 'imagePicker') {
+      control = h('div.ask-options', { ...attrs, role: 'radiogroup', 'aria-labelledby': `${id}-label` },
+        choices.map((option, i) => h('label.ask-opt.mcp-image-opt', null,
+          h('input', { type: 'radio', name: id, value: i, checked: spec.default === option.value }),
           h('span.ask-mark', { 'aria-hidden': 'true' }),
-          h('span.ask-label', { text: label }))));
-    } else if (choices || type === 'boolean') {
-      const items = choices || [{ value: true, label: tr('是') }, { value: false, label: tr('否') }];
-      const selected = items.findIndex((option) => option.value === initial);
+          option.image ? h('img.mcp-image-thumb', { src: option.image, alt: '', draggable: 'false' }) : null,
+          h('span.ask-body', null,
+            h('span.ask-label', { text: option.label }),
+            option.description ? h('span.ask-desc', { text: option.description }) : null))));
+    } else if (kind === 'strings') {
+      const area = h('textarea.text-input', { ...attrs, rows: '2', placeholder: tr('每行一个值') });
+      area.value = Array.isArray(spec.default) ? spec.default.join('\n') : '';
+      control = area;
+    } else if (kind === 'boolean') {
+      const items = [{ value: true, label: tr('是') }, { value: false, label: tr('否') }];
+      const selected = items.findIndex((option) => option.value === spec.default);
       control = h('select.text-input', attrs,
         h('option', { value: '', text: tr('请选择'), selected: selected === -1 }),
-        items.map((option, i) => h('option', { value: i, text: option.label, selected: i === selected })));
+        items.map((option, i) => h('option', { value: String(i), text: option.label, selected: i === selected })));
     } else {
-      const numeric = type === 'number' || type === 'integer';
+      const numeric = kind === 'number' || kind === 'integer';
+      const list = Array.isArray(field.suggestions) && field.suggestions.length ? `${id}-list` : null;
+      const initial = typeof spec.default === 'string' || (numeric && typeof spec.default === 'number') ? String(spec.default) : null;
       control = h('input.text-input', {
         ...attrs, type: numeric ? 'number' : spec.format === 'date' ? 'date' : 'text',
-        step: numeric ? 'any' : null, min: spec.minimum, max: spec.maximum,
-        value: typeof initial === (numeric ? 'number' : 'string') ? initial : null
+        step: numeric ? 'any' : null, min: spec.minimum, max: spec.maximum, list,
+        value: initial,
+        placeholder: spec.format === 'date-time' ? 'YYYY-MM-DDTHH:MM:SS+08:00' : null
       });
     }
-    return h('div.ask-q', { 'data-mcp-field': index },
-      type === 'array' ? h('div.ask-q-text', { id: `${id}-label`, text: label }) : h('label.ask-q-text', { for: id, text: label }),
-      desc, control);
+    const labelNode = kind === 'select' || kind === 'multiselect' || kind === 'imagePicker'
+      ? h('div.ask-q-text', { id: `${id}-label`, text: label })
+      : h('label.ask-q-text', { for: id, text: label });
+    const block = h('div.ask-q', { 'data-mcp-field': index }, labelNode, desc, control);
+    if (kind === 'text' && field.suggestions && field.suggestions.length) {
+      const dl = h('datalist', { id: `${id}-list` });
+      for (const option of field.suggestions) dl.appendChild(h('option', { value: option.value, label: option.label }));
+      block.appendChild(dl);
+    }
+    return block;
   }
 
-  function mcpFormValue(block, { spec, required, choices }) {
-    if (spec.type === 'array') {
-      const picked = [...block.querySelectorAll('input:checked')].map((input) => choices[Number(input.value)].value);
+  function mcpFormValue(block, field) {
+    const { kind, spec, required, choices } = field;
+    if (kind === 'select' || kind === 'imagePicker') {
+      const picked = block.querySelector('input:checked');
+      if (!picked) return required ? { error: true } : {};
+      const choice = choices[Number(picked.value)];
+      return choice ? { value: choice.value } : { error: true };
+    }
+    if (kind === 'multiselect') {
+      const picked = [...block.querySelectorAll('input:checked')]
+        .map((input) => choices[Number(input.value)]?.value).filter((value) => value !== undefined);
       if (!picked.length && !required) return {};
-      const valid = picked.length >= (spec.minItems ?? 0) && picked.length <= (spec.maxItems ?? Infinity);
-      return valid ? { value: picked } : { error: true };
+      if (picked.length < (spec.minItems ?? 0) || picked.length > (spec.maxItems ?? Infinity)) return { error: true };
+      if (spec.uniqueItems && new Set(picked).size !== picked.length) return { error: true };
+      return { value: picked };
     }
-    const input = block.querySelector('input, select');
-    if (input.validity.badInput) return { error: true };
+    if (kind === 'strings') {
+      const values = (block.querySelector('textarea')?.value || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      if (!values.length && !required) return {};
+      if (values.length < (spec.minItems ?? 0) || values.length > (spec.maxItems ?? Infinity)) return { error: true };
+      if (spec.uniqueItems && new Set(values).size !== values.length) return { error: true };
+      if (values.some((value) => !validMcpString(value, field.itemSpec))) return { error: true };
+      return { value: values };
+    }
+    if (kind === 'boolean') {
+      const input = block.querySelector('select');
+      if (!input || !input.value) return required ? { error: true } : {};
+      return { value: input.value === '0' };
+    }
+    const input = block.querySelector('input');
+    if (!input || input.validity.badInput) return { error: true };
     if (!input.value) return required ? { error: true } : {};
-    if (choices) {
-      const value = choices[Number(input.value)]?.value;
-      return value !== undefined && validMcpString(value, spec) ? { value } : { error: true };
-    }
-    if (spec.type === 'boolean') return { value: input.value === '0' };
-    if (spec.type === 'string') return validMcpString(input.value, spec) ? { value: input.value } : { error: true };
+    if (kind === 'text') return validMcpString(input.value, spec) ? { value: input.value } : { error: true };
     const value = input.valueAsNumber;
-    const valid = Number.isFinite(value) && (spec.type !== 'integer' || Number.isInteger(value)) && input.validity.valid;
-    return valid ? { value } : { error: true };
+    if (!Number.isFinite(value) || (kind === 'integer' && !Number.isInteger(value))) return { error: true };
+    if (spec.minimum !== undefined && value < spec.minimum) return { error: true };
+    if (spec.maximum !== undefined && value > spec.maximum) return { error: true };
+    return { value };
   }
 
-  function mcpElicitationForm(requestId, fields, onDecide) {
-    return h('form', {
-      // Ignore browser form submission entirely; answers only go to this MCP request.
-      novalidate: true,
-      onsubmit: (event) => {
-        event.preventDefault();
-        const form = event.currentTarget;
-        const entries = [];
-        // Read from the live controls: streaming updates morph the card in place.
-        for (const block of form.querySelectorAll('[data-mcp-field]')) {
-          const field = fields[Number(block.dataset.mcpField)];
-          const result = mcpFormValue(block, field);
-          if (result.error) {
-            form.querySelector('[role="status"]').textContent = tr('请检查字段「{0}」的填写。', [field.spec.title || field.key]);
-            block.querySelector('input, select')?.focus();
-            return;
-          }
-          if (Object.hasOwn(result, 'value')) entries.push([field.key, result.value]);
+  function mcpElicitationForm(requestId, fields, onDecide, onDecline) {
+    const acceptField = fields.acceptKey ? fields.find((field) => field.key === fields.acceptKey && field.kind === 'select') : null;
+    const visible = acceptField ? fields.filter((field) => field !== acceptField) : fields.slice();
+    const form = h('form.mcp-form', { novalidate: true });
+    const status = h('div.ask-desc', { role: 'status' });
+    const actions = h('div.mcp-actions.approval-actions');
+    const collect = (acceptChoice) => {
+      const entries = [];
+      for (const block of form.querySelectorAll('[data-mcp-field]')) {
+        const field = visible[Number(block.dataset.mcpField)];
+        if (!field) continue;
+        const result = mcpFormValue(block, field);
+        if (result.error) {
+          status.textContent = tr('请检查字段「{0}」的填写。', [field.spec.title || field.key]);
+          block.querySelector('textarea, select, input:not([type="hidden"])')?.focus();
+          return null;
         }
-        onDecide(requestId, { action: 'accept', content: Object.fromEntries(entries), _meta: null });
-      },
-      oninput: ({ currentTarget }) => { currentTarget.querySelector('[role="status"]').textContent = ''; }
-    },
-    fields.map((field, i) => mcpFormField(requestId, field, i)),
-    h('div.ask-desc', { role: 'status' }));
+        if (Object.hasOwn(result, 'value')) entries.push([field.key, result.value]);
+      }
+      if (acceptField) entries.push([acceptField.key, acceptChoice]);
+      return Object.fromEntries(entries);
+    };
+    const accept = (content) => onDecide(requestId, { action: 'accept', content, _meta: null });
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      const content = collect();
+      if (content) accept(content);
+    });
+    form.addEventListener('input', () => { status.textContent = ''; });
+    for (let i = 0; i < visible.length; i++) form.appendChild(mcpFormField(requestId, visible[i], i));
+    if (onDecline) actions.appendChild(h('button.btn', { type: 'button', text: tr('暂不处理'), onclick: onDecline }));
+    if (acceptField) {
+      for (const option of acceptField.choices) {
+        const primary = option.value === acceptField.spec.default ? '.primary' : '';
+        actions.appendChild(h(`button.btn${primary}`, {
+          type: 'button', text: option.label,
+          onclick: () => {
+            const content = collect(option.value);
+            if (content) accept(content);
+          }
+        }));
+      }
+    } else {
+      actions.appendChild(h('button.btn.primary', { type: 'submit', text: visible.length ? tr('提交') : tr('确认') }));
+    }
+    form.appendChild(status);
+    form.appendChild(h('div.mcp-foot', null, actions));
+    return form;
+  }
+
+  const MCP_COMMAND_RE = /^(?:sudo\s+)?(?:npx|npm|pnpm|yarn|bun|pip3?|uv|python3?|node|cargo|go|git|curl|wget|brew|choco|winget|scoop|apt(?:-get)?|dnf|pacman|codex|claude|gemini|ctx7)\b/;
+
+  function mcpMessageBlocks(message) {
+    return String(message || '').replace(/\r\n?/g, '\n').split(/\n[ \t]*\n+/).map((block) => block.trim()).filter(Boolean);
+  }
+
+  function mcpMessageBlock(block) {
+    if (!block) return null;
+    const command = !block.includes('\n') && block.length <= 800 && MCP_COMMAND_RE.test(block);
+    if (!command) return h('p', { text: block });
+    const row = h('div.mcp-command', null, h('code', { text: block }));
+    const label = tr('复制');
+    const copy = h('button.copy-chip', { type: 'button', title: tr('复制命令'), html: `${icon('copy')}<span>${esc(label)}</span>` });
+    let back = 0;
+    on(copy, 'click', async () => {
+      try { await window.agent.copy(block); } catch (_) { return; }
+      copy.classList.add('is-copied');
+      const span = copy.querySelector('span');
+      if (span) span.textContent = tr('已复制');
+      clearTimeout(back);
+      back = setTimeout(() => {
+        copy.classList.remove('is-copied');
+        if (span) span.textContent = label;
+      }, 1300);
+    });
+    row.appendChild(copy);
+    return row;
+  }
+
+  function mcpMessageBody(message) {
+    const body = h('div.mcp-body');
+    for (const block of mcpMessageBlocks(message)) body.appendChild(mcpMessageBlock(block));
+    if (!body.childNodes.length) body.hidden = true;
+    return body;
+  }
+
+  function mcpHeader(server, status, cancel) {
+    const head = h('div.mcp-head', null,
+      h('span.mcp-avatar', { 'aria-hidden': 'true', html: icon('plug') }),
+      h('div.mcp-id', null,
+        h('span.mcp-name', { text: server }),
+        h('span.mcp-kicker', { text: tr('MCP 请求') })),
+      h('span.mcp-status', null, h('span.status-dot', { 'aria-hidden': 'true' }), h('span', { text: status })));
+    if (cancel) {
+      head.appendChild(h('button.mcp-x', {
+        type: 'button', title: tr('关闭这次请求'), 'aria-label': tr('关闭这次请求'),
+        html: icon('x'), onclick: cancel
+      }));
+    }
+    return head;
+  }
+
+  function mcpFooter(requestId, onDecide, buttons) {
+    const actions = h('div.mcp-actions.approval-actions');
+    for (const [label, kind, result, before] of buttons) {
+      actions.appendChild(h(`button.btn${kind ? `.${kind}` : ''}`, {
+        type: 'button', text: label,
+        onclick: () => { if (before) before(); onDecide(requestId, result); }
+      }));
+    }
+    return h('div.mcp-foot', null, actions);
+  }
+
+  function mcpElicitationCard(requestId, p, onDecide) {
+    const meta = p._meta || {};
+    const server = String(p.serverName || 'MCP');
+    const message = typeof p.message === 'string' ? p.message : '';
+    const card = h('div.approval-card.mcp-card', { 'data-key': `approval-${requestId}` });
+    const decline = () => onDecide(requestId, { action: 'decline', content: null, _meta: null });
+    const cancel = () => onDecide(requestId, { action: 'cancel', content: null, _meta: null });
+    const subagent = () => p.subagentOrigin
+      ? h('p.mcp-subagent', { text: tr('子智能体申请：{0}；需要你确认。', [String(p.subagentOrigin).slice(0, 120)]) })
+      : null;
+
+    if (meta.codex_approval_kind === 'mcp_tool_call') {
+      const tool = ((message.match(/tool "([^"]+)"/) || [])[1]) || '';
+      const screen = isScreenServer(p.serverName) && screenActionPair(tool);
+      const lead = screen
+        ? tr("屏幕操控：是否允许{0}？", [screen[0].replace(/^正在/, '')])
+        : tr("是否允许「{0}」使用工具 {1}？", [p.serverName, tool]);
+      card.dataset.mcpMode = 'mcp_tool_call';
+      card.appendChild(mcpHeader(server, tr('需要你确认'), null));
+      const body = h('div.mcp-body', null, h('p.mcp-lead', { text: lead }));
+      const sub = subagent();
+      if (sub) body.appendChild(sub);
+      const params = (meta.tool_params_display || []).map((x) => `${x.display_name || x.name} = ${typeof x.value === 'string' ? x.value : JSON.stringify(x.value)}`);
+      if (params.length) body.appendChild(h('pre.cmd-output', { text: params.join('\n').slice(0, 600) }));
+      card.appendChild(body);
+      card.appendChild(mcpFooter(requestId, onDecide, [
+        [tr('允许'), 'primary', { action: 'accept', content: {}, _meta: null }],
+        [tr('暂不允许'), '', { action: 'decline', content: null, _meta: null }]
+      ]));
+      return card;
+    }
+
+    if (p.mode === 'url') {
+      card.dataset.mcpMode = 'url';
+      card.appendChild(mcpHeader(server, tr('外部链接'), cancel));
+      const body = mcpMessageBody(message);
+      const sub = subagent();
+      if (sub) body.appendChild(sub);
+      const shownUrl = String(p.url || '');
+      let safeUrl = null;
+      let host = '';
+      try {
+        const url = new URL(shownUrl);
+        host = url.host;
+        if (url.protocol === 'https:' && !url.username && !url.password) safeUrl = url.href;
+      } catch (_) {}
+      const row = h('div.mcp-url', null,
+        h('span.mcp-url-ic', { 'aria-hidden': 'true', html: icon('globe') }),
+        h('div', null, h('strong', { text: host || tr('链接') }), h('small', { text: shownUrl })));
+      body.hidden = false;
+      body.appendChild(row);
+      card.appendChild(body);
+      card.appendChild(mcpFooter(requestId, onDecide, [
+        [tr('暂不处理'), '', { action: 'decline', content: null, _meta: null }],
+        ...(safeUrl ? [[tr('打开链接'), 'primary', { action: 'accept', content: null, _meta: null }, () => window.agent.openExternal(safeUrl)]] : [])
+      ]));
+      return card;
+    }
+
+    if (p.mode === 'openai/userVerification') {
+      card.dataset.mcpMode = 'openai/userVerification';
+      card.appendChild(mcpHeader(server, tr('需要设备验证'), cancel));
+      const body = h('div.mcp-body');
+      if (typeof p.title === 'string' && p.title) body.appendChild(h('p.mcp-lead', { text: p.title }));
+      for (const block of mcpMessageBlocks(typeof p.description === 'string' ? p.description : '')) body.appendChild(mcpMessageBlock(block));
+      const sub = subagent();
+      if (sub) body.appendChild(sub);
+      if (body.childNodes.length) card.appendChild(body);
+      card.appendChild(mcpFooter(requestId, onDecide, [
+        [tr('暂不处理'), '', { action: 'decline', content: null, _meta: null }]
+      ]));
+      return card;
+    }
+
+    const mode = p.mode == null ? 'form' : String(p.mode);
+    const extended = mode === 'openai/form' || mode === 'openaiForm';
+    const knownForm = mode === 'form' || extended;
+    card.dataset.mcpMode = mode;
+    const credentials = knownForm && mcpFormRequestsCredentials(p.requestedSchema, message);
+    const fields = knownForm && !credentials ? mcpFormFields(p.requestedSchema, { extended }) : null;
+
+    if (fields) {
+      const empty = !fields.length;
+      card.appendChild(mcpHeader(server, empty ? tr('需要你确认') : tr('需要你填写'), cancel));
+      const body = mcpMessageBody(message);
+      const sub = subagent();
+      if (sub) body.appendChild(sub);
+      body.hidden = !body.childNodes.length;
+      if (!body.hidden) card.appendChild(body);
+      card.appendChild(mcpElicitationForm(requestId, fields, onDecide, decline));
+      return card;
+    }
+
+    card.appendChild(mcpHeader(server, credentials ? tr('需要到官网完成') : tr('需在外部完成'), cancel));
+    const body = mcpMessageBody(message);
+    const sub = subagent();
+    if (sub) body.appendChild(sub);
+    if (credentials) body.appendChild(h('p.mcp-hint', { text: tr('出于安全考虑，CoCode 不会在这里收集密码、令牌或验证码。') }));
+    body.hidden = !body.childNodes.length;
+    if (!body.hidden) card.appendChild(body);
+    card.appendChild(mcpFooter(requestId, onDecide, [
+      [tr('暂不处理'), '', { action: 'decline', content: null, _meta: null }]
+    ]));
+    return card;
   }
 
   function approvalCard(requestId, req, onDecide) {
     const p = req.params || {};
+    if (req.method === 'mcpServer/elicitation/request') return mcpElicitationCard(requestId, p, onDecide);
+    if (req.method === 'item/tool/requestUserInput') return userInputCard(requestId, p, onDecide);
     const card = h('div.approval-card', { 'data-key': `approval-${requestId}` });
     let title = '';
     let detail = '';
@@ -2159,53 +2739,6 @@
         [tr('本会话内允许'), '', { permissions: granted, scope: 'session' }],
         [tr('拒绝'), 'danger', { permissions: {}, scope: 'turn' }]
       ];
-    } else if (req.method === 'mcpServer/elicitation/request') {
-      title = `${p.serverName || 'MCP'}：${p.message || tr('请求确认')}`;
-      const meta = p._meta || {};
-      if (meta.codex_approval_kind === 'mcp_tool_call') {
-        // codex asks before an MCP tool call through an empty form.
-        const tool = ((p.message || '').match(/tool "([^"]+)"/) || [])[1] || '';
-        const screen = isScreenServer(p.serverName) && screenActionPair(tool);
-        title = screen ? tr("屏幕操控：是否允许{0}？", [screen[0].replace(/^正在/, '')]) : tr("是否允许「{0}」使用工具 {1}？", [p.serverName, tool]);
-        const params = (meta.tool_params_display || []).map((x) => `${x.display_name || x.name} = ${typeof x.value === 'string' ? x.value : JSON.stringify(x.value)}`);
-        detail = params.length ? `<pre class="cmd-output">${esc(params.join('\n').slice(0, 600))}</pre>` : '';
-        buttons = [
-          [tr('允许'), 'primary', { action: 'accept', content: {}, _meta: null }],
-          [tr('拒绝'), 'danger', { action: 'decline', content: null, _meta: null }]
-        ];
-      } else if (p.mode === 'url') {
-        detail = `<div class="cmd-meta">${esc(p.url)}</div>`;
-        let safeUrl = null;
-        try {
-          const url = new URL(p.url);
-          if (url.protocol === 'https:' && !url.username && !url.password) safeUrl = url.href;
-        } catch {}
-        buttons = [
-          ...(safeUrl ? [[tr('打开链接并继续'), 'primary', { action: 'accept', content: null, _meta: null }, () => window.agent.openExternal(safeUrl)]] : []),
-          [tr('拒绝'), '', { action: 'decline', content: null, _meta: null }],
-          [tr('取消'), 'danger', { action: 'cancel', content: null, _meta: null }]
-        ];
-      } else {
-        const credentials = mcpFormRequestsCredentials(p.requestedSchema, p.message);
-        const fields = !credentials && (p.mode === 'form' || p.mode == null) ? mcpFormFields(p.requestedSchema) : null;
-        if (fields && !fields.length) {
-          buttons = [
-            [tr('确认'), 'primary', { action: 'accept', content: {}, _meta: null }],
-            [tr('拒绝'), 'danger', { action: 'decline', content: null, _meta: null }]
-          ];
-        } else {
-          if (fields) form = mcpElicitationForm(requestId, fields, onDecide);
-          else detail = credentials
-            ? `<div class="cmd-meta">${esc(tr('已阻止索取密码、令牌或验证码的表单。请在服务的官方网站完成登录。'))}</div>`
-            : tr('<div class="cmd-meta">此表单类型暂不支持在应用内填写。</div>');
-          buttons = [
-            [tr('拒绝'), '', { action: 'decline', content: null, _meta: null }],
-            [tr('取消'), 'danger', { action: 'cancel', content: null, _meta: null }]
-          ];
-        }
-      }
-    } else if (req.method === 'item/tool/requestUserInput') {
-      return userInputCard(requestId, p, onDecide);
     }
 
     const subagent = p.subagentOrigin
@@ -2232,6 +2765,79 @@
   function autosizeTextarea(el) {
     el.style.height = 'auto';
     el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+  }
+
+  /**
+   * Codex async questions (`request_user_input_async`) arrive as an agentMessage
+   * whose text repeats the same title/options as a bullet list. The structured
+   * `questions` field turns that message into an answer card instead — matching
+   * the native TUI's Questions panel — so the options are actually selectable.
+   * Sending goes through the composer as an ordinary user message; the model
+   * keeps working and receives the answer asynchronously.
+   */
+  function asyncQuestionCard(item, { turn, hooks } = {}) {
+    const questions = (Array.isArray(item.questions) ? item.questions : [])
+      .filter((q) => q && typeof q.title === 'string' && q.title.trim());
+    if (!questions.length) return null;
+    const answered = Array.isArray(item._answered) ? item._answered : null;
+    const card = h(`div.ask-card.async-ask${answered ? '.answered' : ''}`, { 'data-key': `ask-${item.id}` });
+    card.appendChild(h('div.ask-head', {
+      html: `${icon(answered ? 'check' : 'user')}<span>${esc(tr(answered ? '已回答' : '需要你的输入'))}</span>`
+    }));
+    let choosable = 0;
+    questions.forEach((q, qi) => {
+      const options = (Array.isArray(q.options) ? q.options : [])
+        .map((option) => String(option == null ? '' : option).trim())
+        .filter(Boolean);
+      const title = q.title.trim();
+      const block = h('div.ask-q', { 'data-question-index': String(qi) });
+      block.appendChild(h('div.ask-q-text', { text: title }));
+      if (answered) {
+        const list = h('div.ask-answers');
+        const picked = answered[qi] ? [answered[qi]] : [];
+        for (const value of picked) list.appendChild(h('span.ask-answer', { text: value }));
+        if (!picked.length) list.appendChild(h('span.ask-answer.muted', { text: tr('（未填写）') }));
+        block.appendChild(list);
+      } else if (options.length) {
+        const list = h('div.ask-options');
+        options.forEach((label, idx) => {
+          list.appendChild(h('label.ask-opt', null,
+            h('input', { type: 'radio', name: `ask_${item.id}_${qi}`, value: label, ...(idx === 0 ? { checked: true } : {}) }),
+            h('span.ask-mark', { 'aria-hidden': 'true' }),
+            h('span.ask-body', null, h('span.ask-label', { text: label }))));
+        });
+        block.appendChild(list);
+        choosable += 1;
+      } else {
+        block.appendChild(h('div.ask-hint', { text: tr('请在下方输入框回答') }));
+      }
+      card.appendChild(block);
+    });
+    if (!answered && choosable) {
+      const actions = h('div.ask-actions');
+      actions.appendChild(h('button.btn.primary', {
+        type: 'button',
+        text: tr('发送'),
+        onclick: ({ currentTarget }) => {
+          // Read the live card, not this render's copy: morph() keeps the old
+          // element and adopts the fresh one's handlers, so a captured node can
+          // be detached (and lose the children moved into the live card).
+          const live = currentTarget.closest('.ask-card');
+          if (!live) return;
+          const answers = questions.map((q, qi) => {
+            const block = live.querySelector(`[data-question-index="${qi}"]`);
+            const picked = block && block.querySelector('.ask-options input:checked');
+            return picked ? picked.value : '';
+          });
+          if (!answers.some(Boolean)) return;
+          item._answered = answers;
+          if (hooks && hooks.answerQuestion) hooks.answerQuestion(answers.filter(Boolean).join('\n'));
+          if (hooks && hooks.rerenderTurn && turn) hooks.rerenderTurn(turn.id);
+        }
+      }));
+      card.appendChild(actions);
+    }
+    return card;
   }
 
   /** The same questions once answered: what the user picked stays visible. */
@@ -2381,7 +2987,7 @@
     return tr('思考过程');
   }
 
-  function workGroup(turn, tview, items, { hooks, rerender, live, blocking, index, plan, allowEmpty = false, finishedTail = false, expandedProcess = false }) {
+  function workGroup(turn, tview, items, { hooks, rerender, live, keepThought, blocking, index, plan, allowEmpty = false, finishedTail = false, expandedProcess = false }) {
     if (!items.length && !plan && !(live && allowEmpty)) return null;
     // A stable key, not the group's position: a steered message or an answered
     // question can insert a section above this group, and morph matches by key.
@@ -2393,7 +2999,11 @@
     // toggle (⌘⇧T) decides; otherwise live work is open and finished work is
     // folded, so a running turn reads without any clicks.
     const stored = turn._fold[key] ?? (expandedProcess ? true : turn._foldAll);
-    const open = live || expandedProcess ? stored !== false : stored === true;
+    // Append-only while a turn runs: a group keeps its log open after the next
+    // reply or work section starts, unless the reader folded it themselves.
+    // Completed turns keep their compact default and fold their logs once.
+    const keepOpen = live || expandedProcess || turn.status === 'inProgress';
+    const open = keepOpen ? stored !== false : stored === true;
     const group = h('div.work-group', { class: open ? 'open' : '', 'data-key': key });
     const head = h('button.work-head', { type: 'button', class: live ? 'running' : '', 'data-key': `${key}-head` });
     if (live) head.insertAdjacentHTML('beforeend', window.UI.dotsHtml());
@@ -2421,7 +3031,7 @@
       const body = h('div.work-body', { 'data-key': `${key}-body` });
       if (plan) body.appendChild(plan);
       items.forEach((item, i) => {
-        const row = activityRow(item, { running: live, isLast: i === items.length - 1, cwd: tview.cwd, rerender });
+        const row = activityRow(item, { turn, running: live, keepThought, isLast: i === items.length - 1, threadId: tview.id, cwd: tview.cwd, rerender });
         if (row) body.appendChild(row);
       });
       return body;
@@ -2436,23 +3046,12 @@
       // on a place to read thoughts: leaving its tail on screen put a block of
       // reasoning under the final reply. Clicking still opens the full record.
       if (finishedTail) return null;
-      const thought = [];
+      let thought = [];
       const activity = [];
       for (const it of items) {
         if (it.type === 'reasoning') {
           const text = reasoningShown(it);
-          if (text) {
-            // Only the last few sentences are ever shown; splitting a 30k-char
-            // thought on every frame was wasted work. Cache per item.
-            if (it._trailFor !== text.length) {
-              const cut = text.length > 4000;
-              const parts = thinkLines(cut ? text.slice(-4000) : text);
-              // The cut lands mid-sentence; never show half a sentence.
-              it._trail = (cut ? parts.slice(1) : parts).slice(-THINK_KEEP);
-              it._trailFor = text.length;
-            }
-            thought.push(...it._trail);
-          }
+          if (text) thought = thoughtTail(text);
         } else {
           const line = activityLine(it, tview.cwd);
           if (line) activity.push(line);
@@ -2460,8 +3059,7 @@
       }
       const uniq = (lines) => lines.filter((line, i) => line !== lines[i - 1]);
       const next = h('div.work-trail', { 'data-key': 'trail' });
-      const lines = uniq(thought);
-      if (lines.length) next.appendChild(thinkWindow(lines.slice(-THINK_TAIL), live, lines.length > THINK_TAIL));
+      if (thought.length) next.appendChild(thinkWindow(thought, live));
       // The header already names the current activity; repeat only the most
       // recent one or two as separate rows, never inside the thought text.
       for (const line of uniq(activity).slice(-2)) next.appendChild(h('div.work-trail-row', { text: line }));
@@ -2556,7 +3154,7 @@
       || replies.at(-1);
   }
 
-  function renderTurn(tview, turn, hooks, { formats = {}, previous } = {}) {
+  function renderTurn(tview, turn, hooks, { formats = {}, previous, deliveredPeers } = {}) {
     const node = h('div.turn', { 'data-turn': turn.id });
     const running = turn.status === 'inProgress';
     const items = turn.items || [];
@@ -2597,9 +3195,17 @@
     const answeredHere = [...(tview.answered ? tview.answered.entries() : [])]
       .filter(([, a]) => (a.turnId || a.params.turnId || null) === turn.id || (!a.turnId && !a.params.turnId && turn === tview.turns[tview.turns.length - 1]));
     const placed = answeredHere.filter(([, a]) => Number.isFinite(a.at));
+    // An inbox message that arrived during this turn belongs at the item count
+    // where it arrived, not in a block stuck below every row the turn adds
+    // afterwards. Delivered messages already in `items` win over the pending map.
+    deliveredPeers ??= peerDeliveredIds(tview);
+    const pendingPeers = [...(tview.peerInbox?.values() || [])]
+      .filter((entry) => entry?.id && entry.turnId === turn.id && !deliveredPeers.has(entry.id))
+      .map((entry) => ({ at: Number.isFinite(entry.at) ? entry.at : Infinity, sec: { kind: 'peer', entry } }));
     const pending = [
       ...(turn._pendingUser || []).map((item) => ({ at: item.at, sec: { kind: 'user', item } })),
-      ...placed.map(([rid, entry]) => ({ at: entry.at, sec: { kind: 'asked', rid, entry } }))
+      ...placed.map(([rid, entry]) => ({ at: entry.at, sec: { kind: 'asked', rid, entry } })),
+      ...pendingPeers
     ].sort((a, b) => (a.at ?? Infinity) - (b.at ?? Infinity));
     let nextPending = 0;
     const flushPending = (upto) => {
@@ -2630,6 +3236,9 @@
           item._pace.shown = item.text.length;
           item._pace.active = false;
         }
+        // An item can precede its first visible glyph by several frames. Keep
+        // the waiting line (or live group) until the reply can replace it.
+        if (running && !item.questions?.length && !(isDraining(item) ? shownText(item) : item.text)?.trim()) return;
         sections.push({ kind: 'answer', item });
         work = null;
       } else if (ACTIVITY_TYPES.has(item.type)) {
@@ -2661,13 +3270,23 @@
     const lastKind = sections.length ? sections[sections.length - 1].kind : null;
     const preparingTool = turn._toolProgress > 0;
     const blocking = running ? blockingActivity(turn, tview) : null;
-    if (running && (preparingTool || blocking) && lastKind === 'answer') {
+    // Argument streaming can end a frame before the tool appears. Dropping
+    // the line in between clamps scrollTop, then bounces the reply back up.
+    const reply = running && lastKind === 'answer' ? sections.at(-1).item : null;
+    if (reply && preparingTool) {
+      turn._toolAfter = { id: reply.id, text: reply.text };
+    } else if (turn._toolAfter && (!reply || turn._toolAfter.id !== reply.id || turn._toolAfter.text !== reply.text)) {
+      delete turn._toolAfter;
+    }
+    if (reply && (turn._toolAfter || blocking)) {
       // Tool input or a blocking action now owns the live status, not the reply.
       sections.push({ kind: 'toolWaiting' });
-    } else if (running && (!sections.length || lastKind === 'user' || lastKind === 'asked')) {
+    } else if (running && (!sections.length || lastKind === 'user' || lastKind === 'asked' || lastKind === 'peer')) {
       sections.push({ kind: 'waiting' });
     }
     const tail = sections[sections.length - 1];
+    const beforeSteer = running && tail.kind === 'waiting'
+      ? sections.findLast(sec => sec.kind === 'work' || sec.kind === 'answer') : null;
     // The reply being written. A running turn that ends on the waiting line has
     // its answer just above it, so the caret follows that section.
     const writing = running ? (tail.kind === 'waiting' ? sections[sections.length - 2] : tail) : null;
@@ -2725,6 +3344,10 @@
         userSeen += 1;
         continue;
       }
+      if (sec.kind === 'peer') {
+        node.appendChild(peerBubble({ id: sec.entry.id, sourceTitle: sec.entry.sourceTitle, text: sec.entry.text }));
+        continue;
+      }
       if (sec.kind === 'waiting' || sec.kind === 'toolWaiting') {
         const status = blocking || (preparingTool ? currentActivity(turn)
           : turn._imageGeneration ? tr('正在绘制…') : tr('正在思考…'));
@@ -2767,6 +3390,7 @@
         hooks,
         rerender,
         live: running && sec === tail,
+        keepThought: sec === beforeSteer,
         blocking,
         index: workIndex,
         plan: workIndex === 0 ? plan : null,
@@ -2841,20 +3465,51 @@
   const container = () => document.getElementById('transcript-inner');
   const scroller = () => document.getElementById('transcript');
 
+  // A token may arrive before the first wheel delta reaches the scroller.
+  // After that brief grace period only the actual bottom resumes tracking.
+  let resumeAtBottomAfter = 0;
   function isNearBottom() {
     const s = scroller();
-    return s.scrollHeight - s.scrollTop - s.clientHeight < 80;
+    const gap = s.scrollHeight - s.scrollTop - s.clientHeight;
+    // A wheel inside a nested scroller may never move the transcript.
+    if (resumeAtBottomAfter && gap <= 1 && performance.now() >= resumeAtBottomAfter) resumeAtBottomAfter = 0;
+    return !resumeAtBottomAfter && gap < 80;
   }
 
   function scrollToBottom() {
     const s = scroller();
+    resumeAtBottomAfter = 0;
     s.scrollTop = s.scrollHeight;
   }
 
   // Keep the newest content in view while streaming: a short eased scroll instead of
   // jumping, unless animations are off.
   let followFrame = 0;
+  // A command can arrive in the very frame its thought starts shrinking. Do
+  // not chase the two outgoing lines down and then get clamped back up.
+  const foldingThoughts = new Map();
+  document.addEventListener('transitionend', ({ target, propertyName }) => {
+    if (propertyName === 'height') foldingThoughts.delete(target);
+  });
+  function followTarget(s) {
+    let bottom = s.scrollHeight - s.clientHeight;
+    for (const [head, rest] of foldingThoughts) {
+      const extra = head.isConnected ? head.offsetHeight - rest : 0;
+      if (extra > 0 && !head.querySelector('.think-window')) bottom -= extra;
+      else foldingThoughts.delete(head);
+    }
+    return bottom;
+  }
+  function stopFollowing() {
+    if (followFrame) frames.cancelAnimationFrame(followFrame);
+    followFrame = 0;
+    foldingThoughts.clear();
+    scroller().classList.remove('stream-follow');
+    resumeAtBottomAfter = performance.now() + 160;
+  }
   function smoothFollow() {
+    // A delayed fold can still have a stale pre-gesture follow decision.
+    if (resumeAtBottomAfter) return;
     if (window.UI.motionReduced()) {
       scrollToBottom();
       return;
@@ -2863,7 +3518,7 @@
     let last = performance.now();
     const step = (now) => {
       const s = scroller();
-      const target = s.scrollHeight - s.clientHeight;
+      const target = followTarget(s);
       const delta = target - s.scrollTop;
       if (delta <= 1) {
         followFrame = 0;
@@ -2985,6 +3640,7 @@
 
   function closeViewport() {
     viewport?.observer.disconnect();
+    if (viewport?.frame) frames.cancelAnimationFrame(viewport.frame);
     viewport = null;
   }
 
@@ -2992,15 +3648,33 @@
     if (viewport && viewport.view.id !== event.detail?.id) closeViewport();
   });
 
+  function spacerLabel(turn) {
+    for (const item of turn.items || []) {
+      if (item.type !== 'userMessage') continue;
+      const raw = userText(item);
+      if (isInternalContextMessage(raw)) continue;
+      const text = parseUserMessage(raw).text || '';
+      // Stop once the preview is full. Normalizing a whole pasted file here
+      // allocates a second copy even for rows that never enter the viewport.
+      if (text.length <= 90) return text.replace(/\s+/g, ' ').trim();
+      const words = /\S{1,90}/g;
+      let label = '', match;
+      while (label.length < 90 && (match = words.exec(text))) {
+        if (label) label += ' ';
+        label += match[0];
+      }
+      return label.slice(0, 90);
+    }
+    return '';
+  }
+
   function deferTurn(row, turn, height) {
-    const user = turn.items?.find((i) => i.type === 'userMessage' && !isInternalContextMessage(userText(i)));
-    const label = user && parseUserMessage(userText(user)).text;
-    row.dataset.turnSpacer = (label || '').replace(/\s+/g, ' ').trim().slice(0, 90);
+    row.dataset.turnSpacer = spacerLabel(turn);
     row.style.height = `${height}px`;
     row.replaceChildren();
   }
 
-  function materializeTurn(row) {
+  function materializeTurn(row, follow = true) {
     const turn = rowTurns.get(row);
     if (!viewport || !turn || !row.isConnected || !row.hasAttribute('data-turn-spacer')) return;
     const prior = bulkRender;
@@ -3011,31 +3685,26 @@
       row.replaceChildren(...node.childNodes);
       row.style.removeProperty('height');
       delete row.dataset.turnSpacer;
-      followThinkWindows(row, { animate: false });
+      if (follow) followThinkWindows(row, { animate: false });
     } finally { bulkRender = prior; }
   }
 
   function updateViewport(entries, observer) {
     if (viewport?.observer !== observer || viewport.finding) return;
-    const s = scroller();
-    const top = s.getBoundingClientRect().top;
-    const scroll = s.scrollTop;
     const selection = window.getSelection();
-    const above = [];
     const hide = [];
-    const show = [];
-    for (const { target: row, isIntersecting } of entries) {
+    for (const { target: row, isIntersecting, boundingClientRect } of entries) {
       if (!row.isConnected) continue;
       if (isIntersecting) {
-        if (!row.hasAttribute('data-turn-spacer')) continue;
-        const rect = row.getBoundingClientRect();
-        if (rect.bottom <= top) above.push([row, rect.height]);
-        show.push(row);
-      } else if (!row.hasAttribute('data-turn-spacer') && !row.contains(document.activeElement)
+        if (row.hasAttribute('data-turn-spacer')) viewport.pending.add(row);
+        continue;
+      }
+      viewport.pending.delete(row);
+      if (!row.hasAttribute('data-turn-spacer') && !row.contains(document.activeElement)
         && (selection?.isCollapsed !== false || !selection.containsNode(row, true))
         && !row.querySelector('.approval-card, textarea, .work-body, .activity-body, video, audio, .find-hit')
         && !row.classList.contains('find-hit')) {
-        const height = row.getBoundingClientRect().height;
+        const height = boundingClientRect.height;
         if (height > 0) hide.push([row, height]);
       }
     }
@@ -3044,16 +3713,55 @@
       turnHeights.set(turn, height);
       deferTurn(row, turn, height);
     }
-    for (const row of show) materializeTurn(row);
-    // Replace estimates above the reader without moving the visible text.
-    if (above.length) s.scrollTop = scroll + above.reduce((sum, [row, height]) =>
-      sum + row.getBoundingClientRect().height - height, 0);
+    if (viewport.pending.size && !viewport.frame) paintViewport();
+  }
+
+  function paintViewport() {
+    const state = viewport;
+    state.frame = 0;
+    const s = scroller();
+    const { top, bottom } = s.getBoundingClientRect();
+    const scroll = s.scrollTop;
+    const rows = [];
+    for (const row of state.pending) {
+      if (!row.isConnected || !row.hasAttribute('data-turn-spacer')) {
+        state.pending.delete(row);
+        continue;
+      }
+      const rect = row.getBoundingClientRect();
+      rows.push({ row, rect, distance: Math.max(top - rect.bottom, rect.top - bottom) });
+    }
+    // Fill the visible area immediately. Spread expensive Markdown in the
+    // 900px prefetch margin across frames, closest first, even on a jump.
+    rows.sort((a, b) => a.distance - b.distance);
+    const start = performance.now();
+    const painted = [];
+    for (const entry of rows) {
+      if (entry.distance > 120 && painted.length && performance.now() - start >= 2) break;
+      state.pending.delete(entry.row);
+      materializeTurn(entry.row, false);
+      painted.push(entry);
+    }
+    // Read heights only once all insertions are done, then correct the
+    // reader's anchor once. Don't reset a fling for a zero-height correction.
+    let shift = 0;
+    for (const { row, rect } of painted) {
+      if (rect.bottom <= top) shift += row.getBoundingClientRect().height - rect.height;
+      followThinkWindows(row, { animate: false });
+    }
+    // Chromium may already have anchored the visible row. Writing the same
+    // offset back can discard a newer wheel delta on the compositor thread.
+    if (shift && Math.abs(s.scrollTop - (scroll + shift)) > 1) s.scrollTop = scroll + shift;
+    if (state.pending.size) state.frame = frames.requestAnimationFrame(paintViewport);
   }
 
   function prepareFind(active) {
     if (!viewport || viewport.finding === active) return;
     viewport.finding = active;
     viewport.observer.disconnect();
+    if (viewport.frame) frames.cancelAnimationFrame(viewport.frame);
+    viewport.frame = 0;
+    viewport.pending.clear();
     for (const row of viewport.rows) {
       if (active) materializeTurn(row);
       else viewport.observer.observe(row);
@@ -3062,6 +3770,8 @@
 
   function renderAll(tview, hooks, { prepend = false } = {}) {
     const root = container();
+    foldingThoughts.clear();
+    scroller().classList.remove('stream-follow');
     closeViewport();
     // Pagination inserts missing runs, including gaps after a reconnect.
     // Keep existing rows in the document so selection and expanded work survive.
@@ -3112,10 +3822,14 @@
     const s = scroller();
     if (tview.turns.length > 30 && typeof IntersectionObserver === 'function' && s &&
         /^(auto|scroll)$/.test(getComputedStyle(s).overflowY)) {
-      viewport = { view: tview, hooks, paint, rows: [], finding: false,
+      viewport = { view: tview, hooks, paint, rows: [], pending: new Set(), frame: 0, finding: false,
         observer: new IntersectionObserver(updateViewport, { root: s, rootMargin: '900px 0px' }) };
     }
     const protectedTurns = new Set([...tview.approvals.values()].map((req) => req.params.turnId));
+    const deliveredPeers = peerDeliveredIds(tview);
+    // Share the scan only for this synchronous paint. Deferred rows may be
+    // materialized after the inbox or the loaded history has changed.
+    const initialPaint = { ...paint, deliveredPeers };
     let remaining = tview.turns.length;
     for (const turn of tview.turns) {
       // Where the earlier conversation ends and this one begins (handoff.js).
@@ -3129,14 +3843,17 @@
       if (model && prevModel && !sameModel(model, prevModel)) append(modelSwitchDivider(prevModel, model));
       if (model) prevModel = model;
       remaining--;
+      const pendingPeerHere = [...(tview.peerInbox?.values() || [])].some((entry) =>
+        entry?.turnId === turn.id && !deliveredPeers.has(entry.id));
       const defer = viewport && remaining >= 12 && turn.status === 'completed' && !protectedTurns.has(turn.id)
-        && !turn._pendingUser?.length && !turn.items?.some((it) => it._editing || it.type === 'contextCompaction' || peerOf(it));
+        && !turn._pendingUser?.length && !pendingPeerHere
+        && !turn.items?.some((it) => it._editing || it.type === 'contextCompaction' || peerOf(it));
       let node = kept.get(turn);
       if (defer && !node) {
         node = h('div.turn', { 'data-turn': turn.id });
         deferTurn(node, turn, turnHeights.get(turn) || 180);
       } else if (!node || (!defer && node.hasAttribute('data-turn-spacer'))) {
-        node = renderTurn(tview, turn, hooks, paint);
+        node = renderTurn(tview, turn, hooks, initialPaint);
         window.UI.fillShells(node);
       }
       rowTurns.set(node, turn);
@@ -3161,8 +3878,12 @@
     const root = container();
     const old = root.querySelector('.peer-inbox');
     if (!tview.peerInbox?.size) { old?.remove(); return; }
-    const recorded = new Set([...root.querySelectorAll('.turn [data-peer-message]')].map((node) => node.dataset.peerMessage));
-    const rows = [...tview.peerInbox.values()].filter((entry) => !recorded.has(entry.id));
+    // Match against the loaded model, not painted nodes: folded/deferred turns
+    // and paginated history have no .peer-msg in the DOM, which used to make
+    // every old delivered message reappear in the bottom inbox on reopen.
+    const delivered = peerDeliveredIds(tview);
+    const rows = [...tview.peerInbox.values()].filter((entry) =>
+      entry?.id && !delivered.has(entry.id) && !entry.turnId);
     if (!rows.length) { old?.remove(); return; }
     const stick = follow && isNearBottom();
     const inbox = h('div.peer-inbox', { role: 'log', 'aria-label': tr('来自其他 CoCode 对话') }, rows.map(peerBubble));
@@ -3173,34 +3894,58 @@
     if (stick) smoothFollow();
   }
 
-  function rerenderTurn(tview, turnId, hooks) {
-    const turn = tview.turns.find((t) => t.id === turnId);
+  function rerenderTurn(tview, turnId, hooks, reply = null) {
+    const latest = tview.turns.at(-1);
+    const turn = latest?.id === turnId ? latest : tview.turns.find((t) => t.id === turnId);
     if (!turn) return;
     // Drawing a turn means there is content, so the welcome overlay must go.
     // renderAll can run on a still-empty new thread (which shows welcome) and the
     // first message is then added through this path only.
     const welcome = document.getElementById('welcome');
-    if (welcome) welcome.hidden = true;
+    if (welcome && !welcome.hidden) welcome.hidden = true;
     const stick = isNearBottom();
-    const old = container().querySelector(`[data-turn="${CSS.escape(turnId)}"]`);
+    scroller().classList.toggle('stream-follow', stick && turn.status === 'inProgress');
+    const lastRow = container().lastElementChild;
+    const old = lastRow && rowTurns.get(lastRow) === turn ? lastRow
+      : container().querySelector(`[data-turn="${CSS.escape(turnId)}"]`);
+    // A delayed preview or status repaint must not interrupt the group's fold.
+    if (old?._folding && turn.status !== 'inProgress') return;
+    // A text-only frame can leave all previous tools, timers and animations
+    // untouched. Require both the live model and its already-painted tail:
+    // adoption, snapshots, image payloads and transitions take the full path.
+    if (reply?.type === 'agentMessage' && turn.status === 'inProgress' && turn.items.at(-1) === reply &&
+        reply.status !== 'completed' && !reply.questions?.length && !turn._toolProgress &&
+        !turn._pendingUser?.length && !blockingActivity(turn, tview) && !tview.retryNotice && !turn.error &&
+        !/^\s*(?:!\[|\[|"|\uFFFD)/.test(reply.text || '') && old && rowTurns.get(old) === turn) {
+      const tail = old.lastElementChild;
+      if (tail?.matches('.agent-msg.streaming') && tail.dataset.item === String(reply.id) &&
+          tail.firstElementChild?.classList.contains('md')) {
+        window.UI.morph(tail, agentMessage(reply, {
+          streaming: true, final: false, turn, hooks, previousHtml: tail.firstElementChild.__sig
+        }));
+        if (stick) smoothFollow();
+        return;
+      }
+    }
     const next = renderTurn(tview, turn, hooks, { previous: old });
-    // A finished turn folds its work log away. Let the fold play instead of
-    // snapping the body out from under the answer that is about to appear.
-    // (A manual collapse has already animated itself before re-rendering.)
-    // Only the *last* group folds on completion. Earlier groups were already
-    // closed when a reply arrived, so animating the first one would fold the
-    // wrong block and leave the live one to snap.
-    const body = old && old.querySelector('.work-group:last-of-type > .work-body');
-    if (body && turn.status !== 'inProgress' && !old._folding && !old.querySelector('.work-group.closing, .turn-process-toggle')
+    // A finished turn folds its visible work logs away. Let the fold play
+    // instead of snapping the bodies out from under the answer that is about to
+    // appear. (A manual collapse has already animated itself before re-rendering.)
+    // A running turn keeps earlier groups open, so every open body folds
+    // together in one motion when the turn ends.
+    const bodies = old ? [...old.querySelectorAll('.work-group > .work-body')] : [];
+    if (bodies.length && turn.status !== 'inProgress' && !old._folding && !old.querySelector('.work-group.closing, .turn-process-toggle')
       && !next.querySelector('.work-body') && !window.UI.motionReduced()) {
-      const group = body.parentElement;
       old._folding = true;
-      if (group) group.classList.add('closing');
-      // Collapse the height as well, so the answer slides up instead of jumping.
-      body.style.overflow = 'hidden';
-      body.style.maxHeight = `${body.offsetHeight}px`;
-      void body.offsetHeight;
-      body.style.maxHeight = '0px';
+      for (const body of bodies) {
+        const group = body.parentElement;
+        if (group) group.classList.add('closing');
+        // Collapse the height as well, so the answer slides up instead of jumping.
+        body.style.overflow = 'hidden';
+        body.style.maxHeight = `${body.offsetHeight}px`;
+      }
+      void old.offsetHeight;
+      for (const body of bodies) body.style.maxHeight = '0px';
       setTimeout(() => {
         old._folding = false;
         const fresh = renderTurn(tview, turn, hooks, { previous: old });
@@ -3212,7 +3957,14 @@
     }
     // Patch in place: replacing the node every streaming tick resets hover,
     // selection and images, which reads as flicker.
+    const preview = stick && old?.querySelector('.think-head > .think-window.live');
+    const head = preview?.parentElement;
     const live = old ? window.UI.morph(old, next) : next;
+    // A paint scheduled inside rAF can run its first scroll step before
+    // transitionrun is dispatched. Register the handoff in the same patch.
+    if (head?.isConnected && !preview.isConnected && !window.UI.motionReduced()) {
+      foldingThoughts.set(head, parseFloat(getComputedStyle(head).minHeight));
+    }
     rowTurns.set(live, turn);
     if (!old) {
       window.UI.fillShells(next);
@@ -3226,9 +3978,13 @@
 
   // Stop auto-follow as soon as the user scrolls by hand.
   document.addEventListener('DOMContentLoaded', () => {
-    scroller().addEventListener('wheel', () => {
-      if (followFrame) frames.cancelAnimationFrame(followFrame);
-      followFrame = 0;
+    const s = scroller();
+    s.addEventListener('wheel', (event) => {
+      if (event.deltaY < 0) stopFollowing();
+    }, { passive: true });
+    s.addEventListener('touchmove', stopFollowing, { passive: true });
+    s.addEventListener('scroll', () => {
+      if (resumeAtBottomAfter && s.scrollHeight - s.scrollTop - s.clientHeight <= 1) resumeAtBottomAfter = 0;
     }, { passive: true });
   });
 

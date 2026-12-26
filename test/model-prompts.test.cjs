@@ -71,6 +71,36 @@ test('DeepSeek keeps its own note untouched by the shared rule', () => {
   assert.ok(/External Fault Bailout/.test(read('deepseek.md')));
 });
 
+test('Claude 5.6 maps to its own notes while 5.5 keeps its files', () => {
+  const claude = FAMILIES.find((f) => f.id === 'claude');
+  assert.strictEqual(claude.promptVariants['Claude-Opus-5.6'], 'claude/opus-5.6.md');
+  assert.strictEqual(claude.promptVariants['Claude-Sonnet-5.6'], 'claude/sonnet-5.6.md');
+  assert.strictEqual(claude.promptVariants['Claude-Opus-5.5'], 'claude/opus.md');
+  assert.strictEqual(claude.promptVariants['Claude-Sonnet-5.5'], 'claude/sonnet.md');
+});
+
+test('Claude 5.6 notes carry the official checking, scope and reporting guidance', () => {
+  const opus = read('claude/opus-5.6.md');
+  assert.ok(/Run the tests for what you changed once/.test(opus) && /full suite once at the end/.test(opus));
+  assert.ok(/work the calculation out step by step/.test(opus));
+  assert.ok(/plan to do before your first tool call/.test(opus));
+  const sonnet = read('claude/sonnet-5.6.md');
+  assert.ok(/smallest change that fully does what the user asked/.test(sonnet));
+  assert.ok(/few searches at a time/.test(sonnet));
+  assert.ok(/State as fact only what your tool results show/.test(sonnet));
+  assert.ok(!/work the calculation out step by step/.test(read('claude/opus.md')), '5.5 notes stay unchanged');
+  assert.ok(!/few searches at a time/.test(read('claude/sonnet.md')), '5.5 notes stay unchanged');
+});
+
+test('Claude Sonnet and Haiku notes cover search freshness, scope and early stopping', () => {
+  const sonnet = read('claude/sonnet.md');
+  assert.ok(/use it to check specifics that may have changed since your training/.test(sonnet));
+  assert.ok(/stop and report; if another change would help, mention it instead of making it/.test(sonnet));
+  const haiku = read('claude/haiku.md');
+  assert.ok(/stop to ask only when you cannot go on without the user or before a risky step/.test(haiku));
+  assert.ok(/search rather than relying on memory/.test(haiku));
+});
+
 process.stdout.write(`\n${passed} passed, ${failures.length} failed\n\n`);
 if (failures.length) {
   for (const f of failures) process.stdout.write(`${f.name}\n${f.err.stack}\n\n`);

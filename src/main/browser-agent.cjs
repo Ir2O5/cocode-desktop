@@ -5,7 +5,7 @@
  *
  * The right side panel already hosts web pages as <webview> guests. This module
  * lets the agent open and drive those pages instead of launching the system
- * browser or taking over the desktop with cua-driver:
+ * browser or taking over the desktop with cocode-cua:
  *
  *   codex / Claude / Gemini ──MCP stdio──▶ mcp/browser-agent-mcp.cjs
  *        ──local socket──▶ this module ──IPC──▶ panel.js ──▶ <webview>
@@ -14,12 +14,14 @@
  * switching conversations does not tombstone it, so the agent keeps working in
  * the background and the user can open the panel at any moment to watch.
  *
- * Before the first navigation to a site, the user is asked in the conversation
- * (the same `item/tool/requestUserInput` card engines use). The answer grants
- * that site for the session, forever, or not at all. A refusal is final for the
- * tool: the model is told not to fall back to a system browser or screen
- * control, because quietly escaping a "no" is exactly what the card exists to
- * prevent.
+ * The first time a conversation uses the in-app browser, the user is asked
+ * once in the conversation (the same `item/tool/requestUserInput` card engines
+ * use). Allowing it grants the whole conversation — every site and every
+ * in-app browser tool — so later pages, redirects, tabs and screenshots never
+ * ask again. The user can also allow it for all future conversations. A
+ * refusal is final for that attempt: the model is told not to fall back to a
+ * system browser or screen control, because quietly escaping a "no" is exactly
+ * what the card exists to prevent.
  *
  * Every action runs through the guest's own webContents: CDP when a debugger can
  * attach, plain executeJavaScript when it cannot (DevTools already attached).
@@ -38,6 +40,7 @@ const net = require('net');
 const path = require('path');
 const crypto = require('crypto');
 const { CONFIG_DIR } = require('./paths.cjs');
+const { GuestViewports, metricsFor } = require('./guest-viewport.cjs');
 
 const SERVER_NAME = 'cocode_browser';
 const AGENT_VIEW = { width: 1280, height: 800 };
@@ -58,6 +61,12 @@ const SETTLE_QUIET = 120;
 const SETTLE_MIN = 60;
 const SETTLE_INTERVAL = 40;
 const EXPECT_TEXT_TIMEOUT = 1500;
+// Chromium answers an Input event only after the page handled it. A background
+// page can hold the answer to a mouse move back indefinitely, so it is never a
+// reason to withhold the press that follows.
+const MOVE_ACK_TIMEOUT = 250;
+const PRESS_ACK_TIMEOUT = 2000;
+const UNCROP_TIMEOUT = 1500;
 const SCREENSHOT_MAX_DIMENSION = 1280;
 const SCREENSHOT_MIN_DIMENSION = 256;
 const SCREENSHOT_CEIL_DIMENSION = 2560;
@@ -106,6 +115,32 @@ function hostOf(url) {
 function clip(value, n) {
   const text = String(value == null ? '' : value);
   return text.length > n ? `${text.slice(0, n)}…` : text;
+}
+
+/**
+ * Real pixel size of a JPEG buffer from its SOF header. NativeImage.getSize()
+ * is in DIPs; on a Retina screen the encoded image can be twice that, and the
+ * screenshot caption must give the agent a scale that matches the bytes it
+ * actually sees.
+ */
+function jpegDimensions(buffer) {
+  try {
+    const bytes = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+    let i = 2;
+    while (i + 9 < bytes.length) {
+      if (bytes[i] !== 0xFF) { i += 1; continue; }
+      const marker = bytes[i + 1];
+      if (marker === 0xFF) { i += 1; continue; }
+      if (marker === 0xD8 || marker === 0x01 || (marker >= 0xD0 && marker <= 0xD7)) { i += 2; continue; }
+      const len = bytes.readUInt16BE(i + 2);
+      if (marker >= 0xC0 && marker <= 0xCF && marker !== 0xC4 && marker !== 0xC8 && marker !== 0xCC) {
+        return { height: bytes.readUInt16BE(i + 5), width: bytes.readUInt16BE(i + 7) };
+      }
+      if (len < 2) break;
+      i += 2 + len;
+    }
+  } catch (_) {}
+  return null;
 }
 
 function clampNumber(value, fallback, min, max) {
@@ -295,27 +330,112 @@ const SETTLE_STATE_JS = `(() => {
 // snapshot map is the authoritative ref -> element lookup for both worlds.
 const findEl = (ref) => `((window.__cocodeRefs && window.__cocodeRefs.get(${JSON.stringify(String(ref))})) || document.querySelector('[data-cocode-ref="${ref}"]'))`;
 
-const ELEMENT_JS = (ref) => `(() => {
+/**
+ * Where to press on an element. Scrolls only when it has to (scrolling closes
+ * menus on many sites), waits for the element to stop moving, and picks a point
+ * that really hits it: the centre of a wrapped link's box is often blank, and a
+ * cookie banner may lie over a button. `arm` records whether the press that
+ * follows reaches the page, for CLICK_STATE_JS.
+ */
+const ELEMENT_JS = (ref, arm = false) => `(async () => {
   const el = ${findEl(ref)};
   if (!el || !el.isConnected) return null;
-  el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-  const r = el.getBoundingClientRect();
+  const view = () => {
+    const v = window.visualViewport;
+    return { w: v ? v.width : document.documentElement.clientWidth, h: v ? v.height : document.documentElement.clientHeight };
+  };
+  const frame = () => new Promise((resolve) => { requestAnimationFrame(resolve); setTimeout(resolve, 60); });
+  const settle = async () => {
+    let last = el.getBoundingClientRect();
+    for (let i = 0, calm = 0; i < 16 && calm < 2; i++) {
+      await frame();
+      const now = el.getBoundingClientRect();
+      const still = Math.abs(now.left - last.left) < 1 && Math.abs(now.top - last.top) < 1 &&
+        Math.abs(now.width - last.width) < 1 && Math.abs(now.height - last.height) < 1;
+      calm = still ? calm + 1 : 0;
+      last = now;
+    }
+    return last;
+  };
+  const deepHit = (x, y) => {
+    let node = document.elementFromPoint(x, y);
+    while (node && node.shadowRoot) {
+      const inner = node.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === node) break;
+      node = inner;
+    }
+    return node;
+  };
+  const up = (node) => node.parentNode || node.host || null;
+  const inside = (node, root) => { for (let n = node; n; n = up(n)) if (n === root) return true; return false; };
+  // 2: the element itself, 1: its label or a wrapper that receives its clicks.
+  const grade = (node) => {
+    if (!node) return 0;
+    if (inside(node, el)) return 2;
+    const label = node.closest && node.closest('label');
+    if (label && (label.control === el || label.contains(el))) return 1;
+    return inside(el, node) && node !== document.body && node !== document.documentElement ? 1 : 0;
+  };
+  const pick = () => {
+    const { w, h } = view();
+    const boxes = [...el.getClientRects()].map((b) => ({
+      left: Math.max(0, b.left), top: Math.max(0, b.top), right: Math.min(w, b.right), bottom: Math.min(h, b.bottom)
+    })).filter((b) => b.right - b.left >= 1 && b.bottom - b.top >= 1)
+      .sort((p, q) => (q.right - q.left) * (q.bottom - q.top) - (p.right - p.left) * (p.bottom - p.top)).slice(0, 3);
+    let best = null;
+    for (const b of boxes) {
+      for (const [fx, fy] of [[.5, .5], [.25, .5], [.75, .5], [.5, .25], [.5, .75], [.1, .2], [.9, .8]]) {
+        const x = b.left + (b.right - b.left) * fx;
+        const y = b.top + (b.bottom - b.top) * fy;
+        const node = deepHit(x, y);
+        const g = grade(node);
+        if (g === 2) return { x, y, grade: g };
+        if (!best || g > best.grade) best = { x, y, grade: g, node };
+      }
+    }
+    return best;
+  };
+  let r = await settle();
   if (r.width < 1 || r.height < 1) return null;
+  let point = pick();
+  if (!point || !point.grade) {
+    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    r = await settle();
+    if (r.width < 1 || r.height < 1) return null;
+    point = pick();
+  }
+  const brief = (node) => {
+    const text = String(node.getAttribute && node.getAttribute('aria-label') || node.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 40);
+    return node.tagName.toLowerCase() + (node.id ? '#' + node.id : '') + (text ? ' "' + text + '"' : '');
+  };
   const labelText = el.labels && el.labels.length
     ? [...el.labels].map((node) => node.innerText || node.textContent || '').join(' ').replace(/\\s+/g, ' ').trim()
     : '';
   const name = String(el.getAttribute('aria-label') || labelText || el.getAttribute('placeholder') || el.getAttribute('aria-placeholder') || el.getAttribute('title') || el.getAttribute('name') || el.innerText || '')
     .replace(/\\s+/g, ' ').trim().slice(0, 80);
+  if (${Boolean(arm)}) {
+    const probe = window.__cocodeClick = { hit: false };
+    const seen = (event) => { if (event.isTrusted) probe.hit = true; };
+    for (const type of ['pointerdown', 'mousedown', 'click']) {
+      window.addEventListener(type, seen, { capture: true, once: true });
+      setTimeout(() => window.removeEventListener(type, seen, true), 5000);
+    }
+  }
   return {
-    x: r.left + r.width / 2,
-    y: r.top + r.height / 2,
+    x: point ? point.x : r.left + r.width / 2,
+    y: point ? point.y : r.top + r.height / 2,
     width: r.width,
     height: r.height,
     tag: el.tagName.toLowerCase(),
     type: (el.getAttribute('type') || '').toLowerCase(),
-    name
+    name,
+    ...(point && point.grade ? {} : { covered: point && point.node ? brief(point.node) : '' })
   };
 })()`;
+
+// { hit: false } only when the armed document is still there and saw nothing. A
+// navigation replaces the document, which is itself proof the press arrived.
+const CLICK_STATE_JS = '(window.__cocodeClick ? { hit: window.__cocodeClick.hit } : null)';
 
 const SET_VALUE_JS = (ref, value) => `(() => {
   const el = ${findEl(ref)};
@@ -507,6 +627,8 @@ const ACTION_ITEM = {
   properties: {
     action: { type: 'string', enum: ACTION_ENUM, description: '动作类型' },
     ref: { type: 'number', description: 'browser_snapshot 返回的元素编号；scroll 时可用 ref 指定滚动该元素所在的滚动容器' },
+    x: { type: 'number', description: 'click 的视口横坐标（CSS 像素）；没有 ref 的目标（图形验证码等）可用 x/y 点击' },
+    y: { type: 'number', description: 'click 的视口纵坐标（CSS 像素）；与 browser_screenshot 返回的换算比例对应' },
     text: { type: 'string', description: 'type 输入的文本；select 的选项；wait 等待出现的页面文本' },
     key: { type: 'string', description: 'press 的按键名，如 Enter/Tab/Escape/Backspace/ArrowDown/Space' },
     amount: { type: 'number', description: 'scroll 像素；wait 的超时毫秒（默认 5000）' },
@@ -520,19 +642,19 @@ function toolDefs() {
   return [
     {
       name: 'browser_open',
-      description: '在内置浏览器打开网页（右侧栏后台运行，不抢焦点），只用于需要主动操作网页的场景：点击、填表、登录、播放、多步流程。只读取、抓取、整理、总结正文不要用它，先用 webfetch 取正文。返回标题、URL、可交互元素和页面文本。首次访问站点会请用户确认；拒绝时按卡片选项处理，不要擅自改用其他浏览器或屏幕操控。',
+      description: '在内置浏览器打开网页（右侧栏后台运行，不抢焦点），只用于需要主动操作网页的场景：点击、填表、登录、播放、多步流程。只读取、抓取、整理、总结正文不要用它，先用 webfetch 取正文。返回标题、URL、可交互元素和页面文本。首次使用内置浏览器会请用户确认一次；允许后本会话的所有内置浏览器操作直接放行，不再逐站或逐工具确认。拒绝时按卡片选项处理，不要擅自改用其他浏览器或屏幕操控。',
       inputSchema: {
         type: 'object',
         properties: {
           url: { type: 'string', description: '网址（http/https，可只写域名）；只传 tab_id 访问已有标签页时可省略' },
           new_tab: { type: 'boolean', description: '在新标签页打开；默认复用本会话的 AI 标签页' },
-          tab_id: { type: 'string', description: '在这个已有标签页里打开（browser_tabs 返回的 id）；只传 tab_id 时对当前页面重新授权后读取' }
+          tab_id: { type: 'string', description: '在这个已有标签页里打开（browser_tabs 返回的 id）；只传 tab_id 时读取当前页面（未授权时先请求本次会话的浏览器授权）' }
         }
       }
     },
     {
       name: 'browser_snapshot',
-      description: '读取标签页：标题、URL、可交互元素（ref 会复用）和页面文本。可用 query 只返回名称/角色/占位符/链接/类型匹配的可交互元素；用 since:"latest" 只返回与上一次同 URL 快照相比新增或变化的元素和文本（省 token）。需要完整页面或 ref 失效时省略 since 调用；用 tab_id 读后台标签页。读取用户打开的标签页或尚未授权的站点时，会先请求用户授权。',
+      description: '读取标签页：标题、URL、可交互元素（ref 会复用）和页面文本。可用 query 只返回名称/角色/占位符/链接/类型匹配的可交互元素；用 since:"latest" 只返回与上一次同 URL 快照相比新增或变化的元素和文本（省 token）。需要完整页面或 ref 失效时省略 since 调用；用 tab_id 读后台标签页。未获浏览器授权的会话读取用户打开的标签页时会先请求授权一次；允许后本会话完全放行。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -547,13 +669,15 @@ function toolDefs() {
     },
     {
       name: 'browser_act',
-      description: '操作标签页。先用 browser_snapshot 拿 ref。可一次传 actions 批量执行（点击→输入→回车等，最多 20 个；每步可加 expect_text 等文本出现），动作后返回页面变化摘要，通常不必再 snapshot。scroll 可传 ref 指定滚动容器；跳到新网站时会重新请求授权。涉及密码、验证码、支付或提交订单时先征得用户明确同意。',
+      description: '操作标签页。先用 browser_snapshot 拿 ref。可一次传 actions 批量执行（点击→输入→回车等，最多 20 个；每步可加 expect_text 等文本出现），动作后返回页面变化摘要，通常不必再 snapshot。没有 ref 的目标（图形验证码、画布等）用 click 的 x/y 视口坐标（CSS 像素，换算见 browser_screenshot）。scroll 可传 ref 指定滚动容器；本会话已获浏览器授权后，跳到新网站不再单独请求授权。涉及密码、验证码、支付或提交订单时先征得用户明确同意。',
       inputSchema: {
         type: 'object',
         properties: {
           tab_id: { type: 'string', description: '标签页 id；不传则用当前标签页' },
           action: { type: 'string', enum: ACTION_ENUM, description: '单个动作；批量时改用 actions' },
           ref: { type: 'number', description: 'browser_snapshot 返回的元素编号；scroll 时可用 ref 指定滚动该元素所在的滚动容器' },
+          x: { type: 'number', description: 'click 的视口横坐标（CSS 像素）；没有 ref 的目标（图形验证码等）可用 x/y 点击' },
+          y: { type: 'number', description: 'click 的视口纵坐标（CSS 像素）；与 browser_screenshot 返回的换算比例对应' },
           text: { type: 'string', description: 'type 输入的文本；select 的选项；wait 等待出现的文本' },
           key: { type: 'string', description: 'press 的按键名，如 Enter/Tab/Escape/Backspace/ArrowLeft/ArrowDown/Space' },
           amount: { type: 'number', description: 'scroll 像素（默认 600）；wait 的超时毫秒（默认 5000）' },
@@ -565,7 +689,7 @@ function toolDefs() {
     },
     {
       name: 'browser_tabs',
-      description: '管理本会话的侧栏标签页：list 列出本对话的全部标签页（AI 和用户打开的都能看到，标签页按对话隔离）、switch 切换、new 新建、close 关闭 AI 打开的标签页。读取或操作用户打开的标签页前会按站点请求授权。',
+      description: '管理本会话的侧栏标签页：list 列出本对话的全部标签页（AI 和用户打开的都能看到，标签页按对话隔离）、switch 切换、new 新建、close 关闭 AI 打开的标签页。未获浏览器授权的会话读取或操作用户打开的标签页前会请求授权一次；允许后本会话内完全放行。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -578,7 +702,7 @@ function toolDefs() {
     },
     {
       name: 'browser_screenshot',
-      description: '截取标签页视口（JPEG）。只在需要核对布局、图片或视觉结果时用；文字信息用 browser_snapshot 更省 token。可传 max_dimension 缩小尺寸、quality 调整画质以省 token。',
+      description: '截取标签页视口（JPEG）。只在需要核对布局、图片或视觉结果时用；文字信息用 browser_snapshot 更省 token。可传 max_dimension 缩小尺寸、quality 调整画质以省 token。返回的文字带有视口和截图的像素尺寸，用来把图中坐标换算成 browser_act click 的 x/y。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -614,10 +738,17 @@ class BrowserAgent {
     this.activeTabs = new Map(); // threadId -> tabId the agent is driving
     this.opening = new Map(); // requestId -> { resolve, reject, timer, threadId }
     this.pendingCalls = []; // { tool, threadId, at }
-    this.questions = new Map(); // requestId -> { threadId, host, resolve, timer }
-    this.sessionGrants = new Map(); // threadId -> Set(host)
-    this.alwaysHosts = new Set();
+    this.questions = new Map(); // requestId -> { threadId, resolve, timer }
+    this.allowedThreads = new Set(); // conversations that allowed the in-app browser in full
+    this.alwaysAllow = false; // persisted: every future conversation is allowed in full
+    this.alwaysHosts = new Set(); // legacy per-site grants kept when upgrading
+    this.pendingAccess = new Map(); // threadId -> Promise of the one in-flight approval card
     this.busy = new Map(); // threadId -> number of in-flight AI calls (focus guard)
+    this.usedThreads = new Map(); // turn tokens invalidate pending clicks on completion
+    this.guestBindings = new WeakMap();
+    this.guestInputUntil = 0;
+    this.viewports = new GuestViewports();
+    this.pressing = new Map(); // guestId -> in-flight agent presses, to tell them from the user's
     this.lastSnapshots = new Map(); // `${threadId}:${tabId}` -> { url, title, elements, text, sigs }
     this.activeThreadId = '';
     this.seq = 0;
@@ -635,14 +766,24 @@ class BrowserAgent {
   loadGrants() {
     try {
       const data = JSON.parse(fs.readFileSync(STORE_FILE, 'utf8'));
-      if (Array.isArray(data.alwaysHosts)) this.alwaysHosts = new Set(data.alwaysHosts.filter((h) => typeof h === 'string' && h));
+      const hosts = Array.isArray(data.alwaysHosts)
+        ? data.alwaysHosts.filter((h) => typeof h === 'string' && h) : [];
+      // Older versions remembered "always allow" per site. That consent now
+      // means the browser itself is allowed in full, so do not ask again.
+      this.alwaysAllow = data.alwaysAllow === true || hosts.length > 0;
+      if (this.alwaysAllow && hosts.length) {
+        this.alwaysHosts.clear();
+        this.saveGrants();
+      } else {
+        this.alwaysHosts = new Set(hosts);
+      }
     } catch (_) {}
   }
 
   saveGrants() {
     try {
       fs.mkdirSync(path.dirname(STORE_FILE), { recursive: true });
-      fs.writeFileSync(STORE_FILE, `${JSON.stringify({ alwaysHosts: [...this.alwaysHosts].sort() }, null, 2)}\n`);
+      fs.writeFileSync(STORE_FILE, `${JSON.stringify({ alwaysAllow: this.alwaysAllow, alwaysHosts: [...this.alwaysHosts].sort() }, null, 2)}\n`);
     } catch (err) {
       console.error('[browser-agent] could not save grants:', err.message);
     }
@@ -686,6 +827,7 @@ class BrowserAgent {
   }
 
   close() {
+    this.usedThreads.clear();
     for (const sock of this.clients) sock.destroy();
     if (this.server) this.server.close();
     for (const q of this.questions.values()) {
@@ -749,6 +891,10 @@ class BrowserAgent {
 
   notification(method, params) {
     if (!params) return;
+    if (method === 'turn/completed' && this.usedThreads.delete(params.threadId)) {
+      this.deps.send('browser:agent-busy', { threadId: params.threadId, busy: false, release: true });
+      return;
+    }
     if (method !== 'item/started') return;
     const item = params.item || {};
     if (item.type !== 'mcpToolCall') return;
@@ -890,38 +1036,14 @@ class BrowserAgent {
   }
 
   /**
-   * The panel reports how large the agent's frame currently is. Keep the
-   * guest's CSS viewport at AGENT_VIEW through CDP device metrics: per-target,
-   * so a same-site tab the user opens cannot reset it (setZoomFactor is a
-   * per-origin Chromium setting), and clicks stay in the 1280×800 space the
-   * agent's snapshot uses. Mobile mode turns it off so the phone viewport is
-   * whatever the device frame actually is.
+   * The panel reports the frame a page is shown in and the CSS viewport it wants
+   * (see guest-viewport.cjs). AI tabs keep a 1280×800 desktop layout.
    */
   async onViewport(payload) {
     const p = payload || {};
     const guest = this.webContents.fromId(Number(p.guestId) || 0);
     if (!guest || guest.isDestroyed()) return false;
-    const width = Math.max(1, Number(p.width) || AGENT_VIEW.width);
-    const dpr = Math.max(0.1, Math.min(4, Number(p.dpr) || 1));
-    const dbg = await this.debuggerFor(guest);
-    if (!dbg) return false;
-    try {
-      if (p.mobile) {
-        await dbg.sendCommand('Emulation.clearDeviceMetricsOverride');
-      } else {
-        await dbg.sendCommand('Emulation.setDeviceMetricsOverride', {
-          width: AGENT_VIEW.width,
-          height: AGENT_VIEW.height,
-          deviceScaleFactor: Math.max(0.1, Math.min(8, dpr * width / AGENT_VIEW.width)),
-          mobile: false,
-          screenWidth: AGENT_VIEW.width,
-          screenHeight: AGENT_VIEW.height
-        });
-      }
-      return true;
-    } catch (_) {
-      return false;
-    }
+    return this.viewports.apply(guest, p);
   }
 
   onClosed(payload) {
@@ -954,14 +1076,27 @@ class BrowserAgent {
     return conf.ask !== false;
   }
 
+  isAllowed(threadId) {
+    return this.alwaysAllow || this.allowedThreads.has(threadId);
+  }
+
   async ensureAllowed(threadId, url) {
     if (!this.askEnabled()) return true;
+    if (this.isAllowed(threadId)) return true;
     const host = hostOf(url);
     if (this.alwaysHosts.has(host)) return true;
-    const granted = this.sessionGrants.get(threadId);
-    if (granted && granted.has(host)) return true;
+    const pending = this.pendingAccess.get(threadId);
+    if (pending) return pending;
+    const request = this.askBrowserAccess(threadId).finally(() => {
+      if (this.pendingAccess.get(threadId) === request) this.pendingAccess.delete(threadId);
+    });
+    this.pendingAccess.set(threadId, request);
+    return request;
+  }
+
+  async askBrowserAccess(threadId) {
     const id = `ba_${process.pid}_${++this.seq}`;
-    const question = this.t('AI 想在内置浏览器中打开 {0} 并替你操作这个网页。\n\n它会在右侧栏后台运行，不会抢走焦点；你随时可以打开右侧栏看它正在做什么。页面内容和截图会提供给模型。允许吗？', [host]);
+    const question = this.t('AI 想使用内置浏览器并替你操作网页。\n\n它会在右侧栏后台运行，不会抢走焦点；你随时可以打开右侧栏看它正在做什么。页面内容和截图会提供给模型。允许后，本会话不再对打开网页、跨站跳转、读取、点击或截图单独询问。允许吗？');
     const card = {
       threadId,
       turnId: null,
@@ -971,8 +1106,8 @@ class BrowserAgent {
         header: this.t('内置浏览器'),
         question,
         options: [
-          { label: this.t(APPROVE), description: this.t('这个会话里，该网站后续操作不再询问') },
-          { label: this.t(ALWAYS), description: this.t('以后一直允许 AI 操作这个网站') },
+          { label: this.t(APPROVE), description: this.t('本会话内，AI 可以完全使用内置浏览器，所有网站和操作不再逐一询问') },
+          { label: this.t(ALWAYS), description: this.t('以后所有会话都允许 AI 使用内置浏览器，不再询问') },
           { label: this.t(SYSTEM), description: this.t('用系统浏览器打开，你能看到操作过程（需要屏幕操作权限）') },
           { label: this.t(DENY), description: this.t('不打开网页，也不再尝试其他浏览器') }
         ],
@@ -986,7 +1121,7 @@ class BrowserAgent {
         this.deps.notify('serverRequest/resolved', { threadId, requestId: id });
         resolve('');
       }, ASK_TIMEOUT);
-      this.questions.set(id, { threadId, host, resolve, timer });
+      this.questions.set(id, { threadId, resolve, timer });
       try {
         this.deps.serverRequest(id, 'item/tool/requestUserInput', card);
       } catch (err) {
@@ -997,13 +1132,11 @@ class BrowserAgent {
     });
     if (answer === SYSTEM) return SYSTEM;
     if (answer === DENY || !answer) return false;
+    this.allowedThreads.add(threadId);
     if (answer === ALWAYS) {
-      this.alwaysHosts.add(host);
+      this.alwaysAllow = true;
       this.saveGrants();
     }
-    const set = this.sessionGrants.get(threadId) || new Set();
-    set.add(host);
-    this.sessionGrants.set(threadId, set);
     return true;
   }
 
@@ -1062,6 +1195,23 @@ class BrowserAgent {
     // tombstoned; browser:agent-tabs carries the new guest id back.
     this.deps.send('browser:agent-activate', { threadId, tabId: String(tabId) });
     return true;
+  }
+
+  // A direct tab_id operation can borrow a live user page without a preceding
+  // switch. Wait for its desktop metrics before measuring refs or taking a shot.
+  async prepareViewport(threadId, { rec, guest }, activating = false) {
+    if (!guest.hostWebContents || this.viewports.get(guest.id)?.fixed) return;
+    // Agent-owned guests queue their metrics before ready. A user guest
+    // needs the renderer to switch ownership and report a new frame first.
+    if (rec.agent) return this.viewports.exclusive(guest.id, () => {});
+    if (!activating) {
+      this.deps.send('browser:agent-activate', { threadId, tabId: rec.tabId, background: true });
+    }
+    const until = Date.now() + 3000;
+    while (!this.viewports.get(guest.id)?.fixed) {
+      if (guest.isDestroyed() || Date.now() >= until) throw new Error(this.t('标签页还没有加载完成，请稍后再试'));
+      await sleep(20);
+    }
   }
 
   async resolveTab(threadId, tabId) {
@@ -1246,15 +1396,8 @@ class BrowserAgent {
 
   // ---- page driving -----------------------------------------------------------
 
-  async debuggerFor(guest) {
-    try {
-      const dbg = guest.debugger;
-      if (!dbg) return null;
-      if (!dbg.isAttached()) dbg.attach('1.3');
-      return dbg;
-    } catch (_) {
-      return null;
-    }
+  debuggerFor(guest) {
+    return this.viewports.attach(guest);
   }
 
   async evaluate(guest, expression, { userGesture = false } = {}) {
@@ -1273,6 +1416,8 @@ class BrowserAgent {
   }
 
   async snapshot(guest, maxElements = MAX_ELEMENTS, maxText = MAX_TEXT, key = '') {
+    // The summary after an action is a snapshot too; the user cares about the action.
+    if (maxText) this.activity(guest, 'read');
     const data = await this.evaluate(guest, snapshotScript(maxElements, maxText));
     const result = data && typeof data === 'object'
       ? data
@@ -1344,40 +1489,155 @@ class BrowserAgent {
     return { ok: false, url: target, result: allowed === SYSTEM ? this.systemFallback(target) : this.refusal(target) };
   }
 
-  async click(guest, ref) {
-    const info = await this.evaluate(guest, ELEMENT_JS(ref), { userGesture: true });
-    if (!info) throw new Error(this.t('找不到 ref={0} 的元素，请重新调用 browser_snapshot', [ref]));
-    const dbg = await this.debuggerFor(guest);
-    if (dbg) {
-      const x = Math.round(info.x);
-      const y = Math.round(info.y);
-      await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
-      await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
-      await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
-    } else {
-      const ok = await this.evaluate(guest, `(() => { const el = ${findEl(ref)}; if (!el || !el.isConnected) return false; el.click(); return true; })()`, { userGesture: true });
-      if (!ok) throw new Error(this.t('找不到 ref={0} 的元素，请重新调用 browser_snapshot', [ref]));
+  /** Tell the window what the AI is doing, so the user can follow it on the page. */
+  activity(guest, action, detail = {}) {
+    for (const [threadId, map] of this.tabs) {
+      for (const rec of map.values()) {
+        if (rec.guestId !== guest.id) continue;
+        this.deps.send('browser:agent-activity', { threadId, tabId: rec.tabId, action, ...detail });
+        return;
+      }
     }
-    return info;
   }
 
-  async hover(guest, ref) {
-    const info = await this.evaluate(guest, ELEMENT_JS(ref), { userGesture: true });
-    if (!info) throw new Error(this.t('找不到 ref={0} 的元素，请重新调用 browser_snapshot', [ref]));
-    const dbg = await this.debuggerFor(guest);
-    if (dbg) {
-      await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mouseMoved', x: Math.round(info.x), y: Math.round(info.y) });
-    } else {
-      await this.evaluate(guest, `(() => {
-        const el = ${findEl(ref)};
-        if (!el || !el.isConnected) return false;
-        for (const type of ['mouseover', 'mouseenter', 'mousemove']) {
-          el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
-        }
-        return true;
-      })()`, { userGesture: true });
+  /** Dispatch mouse events at a CSS viewport point without waiting forever for a slow page. */
+  async mouse(guest, dbg, x, y, types) {
+    const point = this.viewports.toInput(guest.id, x, y);
+    // CDP rounds fractional frame coordinates to floats before Chromium
+    // floors clientX/Y. Stay just inside the requested CSS pixel.
+    const scale = this.viewports.get(guest.id)?.scale || 1;
+    if (Number.isInteger(x) && !Number.isInteger(point.x)) point.x += scale / 1024;
+    if (Number.isInteger(y) && !Number.isInteger(point.y)) point.y += scale / 1024;
+    const pressing = types.includes('mousePressed');
+    if (pressing) this.pressing.set(guest.id, (this.pressing.get(guest.id) || 0) + 1);
+    try {
+      for (const type of types) {
+        const move = type === 'mouseMoved';
+        const sent = dbg.sendCommand('Input.dispatchMouseEvent', {
+          type, ...point, ...(move ? {} : { button: 'left', clickCount: 1 })
+        });
+        await timeout(sent, move ? MOVE_ACK_TIMEOUT : PRESS_ACK_TIMEOUT, 'unacknowledged').catch((err) => {
+          if (err.message !== 'unacknowledged') throw err;
+        });
+      }
+    } finally {
+      if (pressing) {
+        const left = this.pressing.get(guest.id) - 1;
+        if (left > 0) this.pressing.set(guest.id, left);
+        else this.pressing.delete(guest.id);
+      }
     }
-    return info;
+  }
+
+  /** Whether the armed press reached the page; unknown counts as delivered. */
+  async pressArrived(guest) {
+    for (let i = 0; i < 8; i++) {
+      const state = await timeout(this.evaluate(guest, CLICK_STATE_JS), 1000, 'busy').catch(() => null);
+      if (!state || state.hit !== false) return true;
+      await sleep(50);
+    }
+    return false;
+  }
+
+  async domClick(guest, ref) {
+    const ok = await this.evaluate(guest, `(() => { const el = ${findEl(ref)}; if (!el || !el.isConnected) return false; el.click(); return true; })()`, { userGesture: true });
+    if (!ok) throw new Error(this.t('找不到 ref={0} 的元素，请重新调用 browser_snapshot', [ref]));
+  }
+
+  // Wait outside the viewport lock so resizing and switching tabs still work.
+  // Re-check after the move ACK, before the one irreversible mouse press.
+  async clickWhenIdle(guest, ref, point) {
+    const host = guest.hostWebContents;
+    const binding = this.guestBindings.get(guest);
+    const thread = binding?.threadId;
+    const navigation = binding?.navigation;
+    const turn = this.usedThreads.get(thread);
+    const url = guest.getURL();
+    const deadline = Date.now() + ACTION_TIMEOUT;
+    const busy = this.t('用户仍在输入，本次未点击，请稍后重试');
+    const inputDelay = async () => {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error(busy);
+      const delay = host ? await timeout(host.executeJavaScript('window.Panel?.browserInputDelay?.() ?? 0'), remaining, busy) : 0;
+      if (guest.isDestroyed() || guest.getURL() !== url || binding?.navigation !== navigation ||
+          (turn && this.usedThreads.get(thread) !== turn)) {
+        throw new Error(this.t('等待期间页面或任务已变化，本次未点击'));
+      }
+      return Math.max(delay, this.guestInputUntil - Date.now(), 0);
+    };
+
+    for (;;) {
+      const delay = await inputDelay();
+      if (delay) {
+        await sleep(Math.min(delay, 500));
+        continue;
+      }
+      const result = await this.viewports.exclusive(guest.id, async () => {
+        const record = this.viewports.get(guest.id);
+        if (point && record && (point.x >= record.viewWidth || point.y >= record.viewHeight)) {
+          throw new Error(this.t('坐标超出页面视口（{0}×{1}），请重新截图后再点击', [record.viewWidth, record.viewHeight]));
+        }
+        const info = point || await this.evaluate(guest, ELEMENT_JS(ref, true), { userGesture: true });
+        if (!info) throw new Error(this.t('找不到 ref={0} 的元素，请重新调用 browser_snapshot', [ref]));
+        const dbg = await this.debuggerFor(guest);
+        const native = dbg && info.covered === undefined;
+        if (native) await this.mouse(guest, dbg, info.x, info.y, ['mouseMoved']);
+        if (await inputDelay()) return null; // Re-measure the target once the user pauses.
+        this.activity(guest, 'click', { name: clip(info.name, 40), x: info.x, y: info.y });
+        if (native) {
+          await this.mouse(guest, dbg, info.x, info.y, ['mousePressed', 'mouseReleased']);
+          if (ref && !(await this.pressArrived(guest))) await this.domClick(guest, ref);
+        } else if (ref) {
+          await this.domClick(guest, ref);
+          if (info.covered !== undefined) {
+            info.note = info.covered
+              ? this.t('目标被 {0} 遮挡，已改为直接触发它的点击；如果没有反应，请先关闭遮挡内容', [info.covered])
+              : this.t('目标不在可见区域，已改为直接触发它的点击');
+          }
+        } else {
+          const ok = await this.evaluate(guest,
+            `(() => { const el = document.elementFromPoint(${point.x}, ${point.y}); if (!el) return false; el.click(); return true; })()`,
+            { userGesture: true });
+          if (!ok) throw new Error(this.t('这个坐标上没有可点击的元素'));
+        }
+        return info;
+      });
+      if (result) return result;
+    }
+  }
+
+  click(guest, ref) {
+    return this.clickWhenIdle(guest, ref, null);
+  }
+
+  /** Click a CSS viewport point on a canvas or another target without a ref. */
+  clickAt(guest, x, y) {
+    const cx = Math.max(0, Math.round(Number(x)));
+    const cy = Math.max(0, Math.round(Number(y)));
+    if (!Number.isFinite(cx) || !Number.isFinite(cy)) throw new Error('坐标必须是数字');
+    return this.clickWhenIdle(guest, null, { x: cx, y: cy });
+  }
+
+  hover(guest, ref) {
+    return this.viewports.exclusive(guest.id, async () => {
+      const info = await this.evaluate(guest, ELEMENT_JS(ref), { userGesture: true });
+      if (!info) throw new Error(this.t('找不到 ref={0} 的元素，请重新调用 browser_snapshot', [ref]));
+      this.activity(guest, 'hover', { name: clip(info.name, 40), x: info.x, y: info.y });
+      const dbg = await this.debuggerFor(guest);
+      if (dbg) {
+        await this.mouse(guest, dbg, info.x, info.y, ['mouseMoved']);
+      } else {
+        await this.evaluate(guest, `(() => {
+          const el = ${findEl(ref)};
+          if (!el || !el.isConnected) return false;
+          for (const type of ['mouseover', 'mouseenter', 'mousemove']) {
+            el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
+          }
+          return true;
+        })()`, { userGesture: true });
+      }
+      return info;
+    });
   }
 
   async type(guest, ref, text) {
@@ -1424,10 +1684,22 @@ class BrowserAgent {
     if (ref && !/^\d+$/.test(ref)) throw new Error('ref 必须是 browser_snapshot 返回的数字');
     let output = '';
     let shouldSettle = true;
+    // Clicks and hovers report themselves once their point is known. Typed text
+    // may be a password: only the fact of typing is shown.
+    if (['type', 'press', 'scroll', 'select', 'wait'].includes(action)) {
+      this.activity(guest, action, action === 'press' ? { name: clip(args.key || 'Enter', 20) } : {});
+    }
     if (action === 'click') {
-      if (!ref) throw new Error('这个动作需要 ref');
-      const info = await this.click(guest, ref);
-      output = `${this.t('已点击')} [${ref}] ${info.tag} "${clip(info.name, 80)}"`;
+      const hasPoint = args.x !== undefined && args.x !== null && args.y !== undefined && args.y !== null &&
+        Number.isFinite(Number(args.x)) && Number.isFinite(Number(args.y));
+      if (!ref && !hasPoint) throw new Error('click 需要 ref，或 x 和 y 坐标（CSS 像素，用于图形验证码等没有 ref 的目标）');
+      if (ref) {
+        const info = await this.click(guest, ref);
+        output = `${this.t('已点击')} [${ref}] ${info.tag} "${clip(info.name, 80)}"${info.note ? `（${info.note}）` : ''}`;
+      } else {
+        const point = await this.clickAt(guest, args.x, args.y);
+        output = `${this.t('已点击坐标')} (${point.x}, ${point.y})`;
+      }
     } else if (action === 'hover') {
       if (!ref) throw new Error('hover 需要 ref');
       const info = await this.hover(guest, ref);
@@ -1535,39 +1807,108 @@ class BrowserAgent {
     }
   }
 
+  imageSize(image) {
+    try {
+      const size = image && typeof image.getSize === 'function' ? image.getSize() : null;
+      if (size && size.width > 0 && size.height > 0) return { width: Number(size.width), height: Number(size.height) };
+    } catch (_) {}
+    return { width: 0, height: 0 };
+  }
+
+  /**
+   * capturePage only returns the part of a guest that is on screen. When the user
+   * has zoomed in, ask the window to show the whole page for the shot; the page's
+   * own viewport does not change, so nothing reflows.
+   */
+  async uncrop(guest) {
+    if (!this.viewports.get(guest.id)?.cropped) return () => {};
+    this.deps.send('browser:agent-capture', { guestId: guest.id, active: true });
+    const until = Date.now() + UNCROP_TIMEOUT;
+    while (this.viewports.get(guest.id)?.cropped && Date.now() < until) await sleep(25);
+    await timeout(this.evaluate(guest, 'new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))'), 500, 'busy').catch(() => {});
+    return () => this.deps.send('browser:agent-capture', { guestId: guest.id, active: false });
+  }
+
   async screenshot(guest, args = {}) {
+    this.activity(guest, 'screenshot');
+    const restore = await this.uncrop(guest);
+    try { return await this.captureGuest(guest, args); }
+    finally { restore(); }
+  }
+
+  /**
+   * For a few frames after the page was resized, moved or uncropped, the
+   * compositor still hands out the previous visible part. Its proportions give
+   * it away; coordinates read off such an image would be wrong.
+   */
+  async capturePageWhole(guest) {
+    const until = Date.now() + UNCROP_TIMEOUT;
+    while (true) {
+      const image = await timeout(guest.capturePage(), 5000, this.t('截图超时'));
+      const record = this.viewports.get(guest.id);
+      const { width, height } = this.imageSize(image);
+      if (!record || !width || !height || Date.now() >= until) return image;
+      if (Math.abs((width / height) / (record.viewWidth / record.viewHeight) - 1) < 0.02) return image;
+      await sleep(60);
+    }
+  }
+
+  async captureGuest(guest, args) {
     const { maxDimension, quality } = this.screenshotOptions(args);
     // capturePage reads the guest's own compositor frame: it is the fast path
     // and keeps working while the tab is parked behind a folded panel. CDP is
     // only the fallback, because Page.captureScreenshot can wait for a frame
     // that a background guest never produces.
     try {
-      const image = await timeout(guest.capturePage(), 5000, this.t('截图超时'));
+      const image = await this.capturePageWhole(guest);
       if (image && (typeof image.isEmpty !== 'function' || !image.isEmpty())
           && typeof image.toJPEG === 'function') {
         const out = this.resizeImage(image, maxDimension);
         if (out && typeof out.toJPEG === 'function') {
-          return { data: out.toJPEG(quality).toString('base64'), mimeType: 'image/jpeg' };
+          const jpeg = out.toJPEG(quality);
+          const real = jpegDimensions(jpeg);
+          const size = real || this.imageSize(out);
+          return { data: jpeg.toString('base64'), mimeType: 'image/jpeg', imageWidth: size.width, imageHeight: size.height };
         }
       }
     } catch (_) {}
     const dbg = await this.debuggerFor(guest);
     if (dbg) {
+      // Page.captureScreenshot ignores the emulated scale and would return a
+      // corner of the page, so it is taken at 1:1.
+      const record = this.viewports.get(guest.id);
+      const scaled = Boolean(record && record.scale !== 1);
+      const metrics = (scale) => dbg.sendCommand('Emulation.setDeviceMetricsOverride', metricsFor({ ...record, scale })).catch(() => {});
+      if (scaled) await metrics(1);
       const shot = await timeout(dbg.sendCommand('Page.captureScreenshot', {
         format: 'jpeg', quality, fromSurface: true, captureBeyondViewport: false
       }), 10000, this.t('截图超时')).catch(() => null);
+      if (scaled) await metrics(this.viewports.get(guest.id)?.scale || record.scale);
       if (shot && shot.data) {
         let data = shot.data;
+        let imageWidth = 0;
+        let imageHeight = 0;
+        const real = jpegDimensions(Buffer.from(shot.data, 'base64'));
+        if (real) { imageWidth = real.width; imageHeight = real.height; }
         try {
           const electron = require('electron');
           const nativeImage = electron && electron.nativeImage;
           if (nativeImage && typeof nativeImage.createFromBuffer === 'function') {
             const image = nativeImage.createFromBuffer(Buffer.from(shot.data, 'base64'));
             const out = this.resizeImage(image, maxDimension);
-            if (out !== image && out && typeof out.toJPEG === 'function') data = out.toJPEG(quality).toString('base64');
+            if (out !== image && out && typeof out.toJPEG === 'function') {
+              const jpeg = out.toJPEG(quality);
+              data = jpeg.toString('base64');
+              const resized = jpegDimensions(jpeg);
+              if (resized) { imageWidth = resized.width; imageHeight = resized.height; }
+            } else if (!real) {
+              const size = this.imageSize(out || image);
+              imageWidth = size.width;
+              imageHeight = size.height;
+            }
           }
         } catch (_) {}
-        return { data, mimeType: 'image/jpeg' };
+        return { data, mimeType: 'image/jpeg', imageWidth, imageHeight };
       }
     }
     throw new Error(this.t('截图是空的。等页面加载完再试。'));
@@ -1575,6 +1916,7 @@ class BrowserAgent {
 
   async navigateGuest(guest, rawUrl) {
     const url = normalizeUrl(rawUrl);
+    this.activity(guest, 'open', { name: hostOf(url) });
     await timeout(guest.loadURL(url), LOAD_TIMEOUT + 10000, this.t('页面加载超时'));
     await this.waitForLoad(guest);
     const state = await this.pageState(guest);
@@ -1589,6 +1931,7 @@ class BrowserAgent {
 
   setBusy(threadId, busy) {
     if (!threadId) return;
+    if (busy && !this.usedThreads.has(threadId)) this.usedThreads.set(threadId, Symbol());
     const next = (this.busy.get(threadId) || 0) + (busy ? 1 : -1);
     if (next > 0) this.busy.set(threadId, next);
     else this.busy.delete(threadId);
@@ -1599,12 +1942,28 @@ class BrowserAgent {
 
   bindGuestFocus(threadId, guestId) {
     const guest = this.webContents.fromId(guestId);
-    if (!guest || typeof guest.on !== 'function' || guest.__cocodeFocusBound) return;
-    guest.__cocodeFocusBound = true;
+    if (!guest || this.guestBindings.has(guest)) return;
+    const binding = { threadId, navigation: 0 };
+    this.guestBindings.set(guest, binding);
+    if (typeof guest.on !== 'function') return;
+    guest.on('did-start-navigation', (details) => {
+      if (details.isMainFrame) binding.navigation++;
+    });
+    guest.on('before-input-event', (_event, input) => {
+      if (input?.type === 'keyDown') this.guestInputUntil = Date.now() + 1200;
+    });
     guest.on('focus', () => {
       // A second safety net: even if the <webview> element never fires focus
       // in the renderer, the guest tells us it took the keyboard.
-      if (this.busy.has(threadId)) this.deps.send('browser:agent-refocus', { threadId });
+      if (this.busy.has(threadId)) this.deps.send('browser:agent-refocus', { threadId, pressing: this.pressing.has(guestId) });
+    });
+    // Pointer events inside a guest never reach the window's own document. Say
+    // when a press was the user's, or the focus guard would pull the caret back
+    // to the composer every time they try to use the page.
+    guest.on('input-event', (_event, input) => {
+      if (input?.type === 'mouseDown' && !this.pressing.has(guestId)) {
+        this.deps.send('browser:agent-user-input', { threadId, guestId });
+      }
     });
   }
 
@@ -1772,6 +2131,7 @@ class BrowserAgent {
           }
           const { rec, guest } = await this.openTab(threadId, url, { newTab: true });
           await this.waitForLoad(guest);
+          await this.prepareViewport(threadId, { rec, guest });
           const key = this.tabKey(threadId, rec.tabId);
           const finalUrl = this.currentUrl({ rec, guest }) || url || rec.url || '';
           const finalAuth = await this.authorizeUrl(threadId, finalUrl);
@@ -1794,6 +2154,7 @@ class BrowserAgent {
           // resolveTab only activates dormant tabs; a live tab still needs the
           // renderer activation so activeTabs and agent bounds follow the switch.
           if (wasLive) await this.activateTab(threadId, tab.rec.tabId);
+          await this.prepareViewport(threadId, tab, true);
           const liveUrl = this.currentUrl(tab) || foundUrl;
           const liveAuth = await this.authorizeUrl(threadId, liveUrl);
           if (!liveAuth.ok) return liveAuth.result;
@@ -1828,6 +2189,7 @@ class BrowserAgent {
         }
         const { rec, guest } = await this.openTab(threadId, url, { newTab: Boolean(args.new_tab), tabId: tabIdArg });
         await this.waitForLoad(guest);
+        await this.prepareViewport(threadId, { rec, guest });
         const key = this.tabKey(threadId, rec.tabId);
         const finalUrl = this.currentUrl({ rec, guest }) || url || rec.url || '';
         const finalAuth = await this.authorizeUrl(threadId, finalUrl);
@@ -1846,6 +2208,7 @@ class BrowserAgent {
       if (name === 'browser_snapshot') {
         const auth = await this.authorizeUrl(threadId, current);
         if (!auth.ok) return auth.result;
+        await this.prepareViewport(threadId, tab);
         const withText = args.text !== false;
         const query = args.query == null ? '' : String(args.query).trim();
         const since = String(args.since || '').trim().toLowerCase();
@@ -1867,6 +2230,7 @@ class BrowserAgent {
       if (name === 'browser_act') {
         const startAuth = await this.authorizeUrl(threadId, current);
         if (!startAuth.ok) return startAuth.result;
+        await this.prepareViewport(threadId, tab);
         const before = await this.pageState(tab.guest);
         const liveStart = before && before.url ? String(before.url) : current;
         if (liveStart !== current) {
@@ -1892,13 +2256,27 @@ class BrowserAgent {
       if (name === 'browser_screenshot') {
         const auth = await this.authorizeUrl(threadId, current);
         if (!auth.ok) return auth.result;
+        await this.prepareViewport(threadId, tab);
         const shot = await this.screenshot(tab.guest, args);
+        const viewport = await this.evaluate(tab.guest, '({ w: innerWidth, h: innerHeight })').catch(() => null);
         const afterUrl = this.currentUrl(tab) || current;
         const postAuth = await this.authorizeUrl(threadId, afterUrl);
         if (!postAuth.ok) return postAuth.result;
+        let caption = this.t('当前页面截图：{0}', [clip(tab.guest.getTitle() || tab.rec.title || '', 120)]);
+        const vw = viewport && Number(viewport.w);
+        const vh = viewport && Number(viewport.h);
+        if (vw > 0 && vh > 0 && shot.imageWidth > 0 && shot.imageHeight > 0) {
+          const sx = vw / shot.imageWidth;
+          const sy = vh / shot.imageHeight;
+          const same = Math.abs(sx - 1) < 0.005 && Math.abs(sy - 1) < 0.005;
+          caption += '\n' + (same
+            ? this.t('视口 {0}×{1} CSS 像素，截图 {2}×{3} 像素（1:1，图中坐标即视口坐标）。', [vw, vh, shot.imageWidth, shot.imageHeight])
+            : this.t('视口 {0}×{1} CSS 像素，截图 {2}×{3} 像素；按坐标点击时 x = 图中x×{4}，y = 图中y×{5}（从图片左上角量起）。',
+              [vw, vh, shot.imageWidth, shot.imageHeight, Number(sx.toFixed(4)), Number(sy.toFixed(4))]));
+        }
         return {
           content: [
-            { type: 'text', text: this.t('当前页面截图：{0}', [clip(tab.guest.getTitle() || tab.rec.title || '', 120)]) },
+            { type: 'text', text: caption },
             { type: 'image', data: shot.data, mimeType: shot.mimeType }
           ],
           isError: false
@@ -1914,18 +2292,18 @@ class BrowserAgent {
 
   systemFallback(url) {
     // The user explicitly asked to watch the work in the system browser. That
-    // is the only path on which cua-driver / an external browser is allowed.
-    return this.text(this.t('用户选择改用系统浏览器打开 {0}。可以用系统浏览器或 cua-driver 继续；如果屏幕操作或系统浏览器权限还没开启，先请用户开启。不要再尝试内置浏览器。', [hostOf(url)]));
+    // is the only path on which cocode-cua / an external browser is allowed.
+    return this.text(this.t('用户选择改用系统浏览器打开 {0}。可以用系统浏览器或 cocode-cua 继续；如果屏幕操作或系统浏览器权限还没开启，先请用户开启。不要再尝试内置浏览器。', [hostOf(url)]));
   }
 
   refusal(url) {
     // A "no" is not a reason to reach for a different browser behind the
     // user's back. The user may simply prefer to watch the work; ask which
     // they want instead of deciding for them.
-    return this.text(this.t('用户没有批准在内置浏览器中打开 {0}。不要擅自改用系统浏览器、cua-driver 或 Playwright。请问用户：是取消这个网页任务，还是改用能看到操作过程的系统浏览器/屏幕操作继续？只有用户明确选择后者时才可以用。', [hostOf(url)]), true);
+    return this.text(this.t('用户没有批准在内置浏览器中打开 {0}。不要擅自改用系统浏览器、cocode-cua 或 Playwright。请问用户：是取消这个网页任务，还是改用能看到操作过程的系统浏览器/屏幕操作继续？只有用户明确选择后者时才可以用。', [hostOf(url)]), true);
   }
 }
 
 module.exports = {
-  BrowserAgent, SERVER_NAME, toolDefs, normalizeUrl, hostOf, filterElements, SNAPSHOT_JS, snapshotScript, ELEMENT_JS, PRESS_JS, SCROLL_JS, APPROVE, ALWAYS, SYSTEM, DENY
+  BrowserAgent, SERVER_NAME, toolDefs, normalizeUrl, hostOf, filterElements, SNAPSHOT_JS, snapshotScript, ELEMENT_JS, PRESS_JS, SCROLL_JS, APPROVE, ALWAYS, SYSTEM, DENY, jpegDimensions
 };

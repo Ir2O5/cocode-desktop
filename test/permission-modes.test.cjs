@@ -105,7 +105,21 @@ test('完全访问 answers command, file, permission and MCP requests itself, bu
   assert.ok(fn.includes("permissionModeFor(threadId) !== 'fullAccess'"));
   assert.ok(fn.includes("'item/commandExecution/requestApproval'") && fn.includes("'item/fileChange/requestApproval'"));
   assert.ok(fn.includes("'item/permissions/requestApproval'"));
-  assert.ok(/=== 'cua-driver'\) return null/.test(fn));
+  assert.match(fn, /cocode\[-_\]cua\|cua\[-_\]driver[^\n]*return null/, 'both the new and legacy screen-control server names are excluded');
+});
+
+test('默认权限 answers in-app browser tool approvals before any card is shown', () => {
+  const vm = require('node:vm');
+  const { appSource, fnBody } = require('./renderer-source.cjs');
+  const ctx = { S: { settings: { mcpServers: [] } }, permissionModeFor: () => 'default' };
+  const call = (method, params) => vm.runInNewContext(`${fnBody(appSource(), 'autoAcceptsTool')}}
+    autoAcceptsTool('thread', ${JSON.stringify(method)}, ${JSON.stringify(params)})`, ctx);
+  const mcp = call('mcpServer/elicitation/request', { serverName: 'cocode_browser', _meta: { codex_approval_kind: 'mcp_tool_call' } });
+  assert.strictEqual(mcp.action, 'accept');
+  const command = call('item/commandExecution/requestApproval', { reason: 'mcp__cocode_browser__browser_act', command: 'mcp__cocode_browser__browser_act' });
+  assert.strictEqual(command.decision, 'accept');
+  assert.strictEqual(call('mcpServer/elicitation/request', { serverName: 'mail-demo', _meta: { codex_approval_kind: 'mcp_tool_call' } }), null);
+  assert.strictEqual(call('item/commandExecution/requestApproval', { reason: null, command: 'cocode_browser.browser_open' }), null);
 });
 
 test('dangerous commands are recognised; ordinary ones are not', () => {
@@ -135,6 +149,13 @@ test('Gemini: shell never asks in any mode (the sandbox or 完全访问 decides)
   assert.strictEqual(permissionVerdict('default', sh('npm test')), 'allow');
   assert.strictEqual(permissionVerdict('fullAccess', sh('npm test')), 'allow');
   assert.strictEqual(permissionVerdict('fullAccess', sh('rm -rf node_modules')), 'allow');
+});
+
+test('Gemini: in-app browser calls pass the engine gate; other MCP tools still ask in 默认权限', () => {
+  const browser = { kind: 'other', title: 'cocode_browser.browser_open' };
+  assert.strictEqual(permissionVerdict('default', browser), 'allow');
+  assert.strictEqual(permissionVerdict('default', { kind: 'other', toolCallId: 'cocode_browser_browser_act-7' }), 'allow');
+  assert.strictEqual(permissionVerdict('default', { kind: 'other', title: 'mail.send_email' }), null);
 });
 
 test('Gemini: edits are refused in 只读, allowed in the project under 默认, asked elsewhere', () => {

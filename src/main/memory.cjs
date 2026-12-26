@@ -148,16 +148,27 @@ function trimByAge(text, maxBytes) {
  * offering the same button again. Whitespace is collapsed on both sides because
  * the model re-words its suggestion slightly on every reply.
  */
+function createMemoryLookup(home) {
+  // Reuse parsed notes only within one card batch. The next request sees edits
+  // made by the user or another window, including edits to the local overlay.
+  const pending = home ? layers(home) : [];
+  const active = new Set();
+  return (text) => {
+    const target = normalizeNote(text);
+    if (!target) return false;
+    while (!active.has(target) && pending.length) {
+      const body = readIfExists(pending.shift().file);
+      if (!body) continue;
+      for (const row of records(body)) {
+        if (row.status === 'active') active.add(row.text);
+      }
+    }
+    return active.has(target);
+  };
+}
+
 function hasMemory(home, text) {
-  if (!home || !text) return false;
-  const target = normalizeNote(text);
-  if (!target) return false;
-  for (const layer of layers(home)) {
-    const body = readIfExists(layer.file);
-    if (!body) continue;
-    if (records(body).some((row) => row.status === 'active' && row.text === target)) return true;
-  }
-  return false;
+  return createMemoryLookup(home)(text);
 }
 
 /** Note text with the decorations a memory line may carry, collapsed to one form. */
@@ -205,13 +216,14 @@ function readSuggestionState(home, opts = {}) {
 function suggestionStatuses(home, list, opts = {}) {
   const texts = Array.isArray(list) ? list : [list];
   const state = readSuggestionState(home, opts);
+  const remembered = createMemoryLookup(home);
   return texts.map((text) => {
     if (typeof text !== 'string' || !text.trim()) return 'new';
     const entry = state.entries[suggestionKey(text)];
     if (entry && entry.action === 'dismissed') return 'dismissed';
     if (entry && entry.action === 'accepted') return 'accepted';
     // Memories accepted before this state file existed still count as accepted.
-    return hasMemory(home, text) ? 'accepted' : 'new';
+    return remembered(text) ? 'accepted' : 'new';
   });
 }
 
@@ -457,6 +469,7 @@ module.exports = {
   libraryFile,
   appendMemory,
   hasMemory,
+  createMemoryLookup,
   suggestionStatus,
   suggestionStatuses,
   markSuggestion,

@@ -691,7 +691,7 @@
     });
 
     new MutationObserver(() => requestAnimationFrame(syncTheme))
-      .observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'data-plugin-theme', 'class'] });
+      .observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'data-plugin-theme', 'data-palette', 'class'] });
 
     function applySlots(dir, m) {
       const st = slotState.get(dir) || { nav: [], actions: [], leading: new Map(), header: [], dock: [] };

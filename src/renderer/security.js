@@ -1,9 +1,9 @@
 'use strict';
 
 /*
- * Settings › 安全: the default permission for conversations, and — only under
- * 完全访问 — the optional screen control (Cua Driver over MCP), folded away and
- * switched on behind a second confirmation that spells out risks and limits.
+ * Settings › 安全: the default permission for conversations, outbound network,
+ * voice input and CoBot rules. Screen control (Cocode-cua over MCP) has its
+ * own page under 通用 › 屏幕操作 (renderScreenPage below).
  */
 (function () {
   const tr = window.I18N.t;
@@ -13,6 +13,13 @@
   const APPROVALS = [
     ['step', tr('逐步确认'), tr('截图和读取界面不用确认，每次点击、输入都先问你')],
     ['auto', tr('自动'), tr('由智能体按操作的风险判断何时需要你确认（推荐）')]
+  ];
+
+  const TAKEOVER_SHORTCUTS = ['Alt+Shift+Space', 'Control+Shift+Space', 'Alt+Space', ''];
+  const ACTION_SPEEDS = [
+    ['deliberate', tr('从容'), tr('每次点击和输入之间稍作停顿，方便你看清智能体的操作')],
+    ['balanced', tr('平衡（默认）'), tr('保留控件点击后的反馈检查，减少重复等待。')],
+    ['fast', tr('快速'), tr('缩短连续点击之间的等待，仍会检查指定的界面状态。')]
   ];
 
   const INDICATORS = [
@@ -26,25 +33,6 @@
     ['rainbow', tr('彩虹')],
     ['orange', tr('橙色')]
   ];
-
-  const RISKS = [
-    tr('开启后，智能体可以看到你的屏幕，并像你一样点击、输入、切换应用。'),
-    '',
-    tr('风险：'),
-    tr('· 截图会发送给你选择的模型服务商；屏幕上若有隐私信息，也会一并发送。'),
-    tr('· 模型可能看错或点错，比如点到旁边的按钮、在错误的输入框里打字。'),
-    tr('· 网页、邮件里的文字可能试图诱导智能体做别的事（提示注入）。智能体会把屏幕文字当作资料，但不能保证百分之百识别。'),
-    tr('· 操作期间请不要同时使用鼠标键盘，避免互相干扰。'),
-    tr('· 默认不会逐一询问你每一步操作；想要每步先确认，可以在这里打开「操作确认」。'),
-    '',
-    tr('局限：'),
-    tr('· 付款、输入密码或验证码、发送消息、删除数据、修改系统设置、安装软件之前，智能体一定会先停下来问你。'),
-    tr('· 系统的管理员确认框、授权弹窗、密码框和锁屏，任何程序都无法操作，需要你本人处理。'),
-    tr('· 需要能看图的模型；不能看图的模型只能读取界面结构，能力有限。'),
-    tr('· 以管理员身份运行的程序（Windows）和部分 Linux 桌面环境可能无法控制。'),
-    '',
-    tr('你可以随时在这里关闭屏幕操控。')
-  ].join('\n');
 
   // false, or the latest { received, total } of a running component download.
   let installing = false;
@@ -97,7 +85,6 @@
           if (key === 'fullAccess' && !(await dialog({ title: tr('默认使用完全访问？'), body: tr('智能体将不经批准读写任意文件、运行任意命令并访问网络，只有删除、强制覆盖等高风险操作会先问你。只在你信任智能体处理的任务时开启。'), confirmText: tr('开启'), danger: true }))) return;
           try {
             window.App.settingsChanged(await api.updateSettings({ permissionMode: key }));
-            if (key !== 'fullAccess' && settings.screenControl.enabled) toast(tr('已同时关闭屏幕操控'));
           } catch (err) {
             toast(err.message, { kind: 'error' });
           }
@@ -163,9 +150,48 @@
     net.appendChild(netList);
     root.appendChild(net);
 
-    const voice = ui.section(tr('语音输入'), tr('录音只在此设备转写，不会上传，也不会自动发送。'));
+    const authStatus = typeof api.auth?.status === 'function' ? await api.auth.status().catch(() => null) : null;
+    const accountMode = Boolean(authStatus && authStatus.mode === 'account');
+    const apiMode = Boolean(authStatus && authStatus.mode === 'apiKey');
+    const loggedIn = Boolean(accountMode && authStatus.account && authStatus.account.loggedIn);
+    const voice = ui.section(
+      tr('语音输入'),
+      tr('语音转写仅限中国大陆网络。')
+    );
     const voiceSwitch = switchFor(window.Features.voiceInputEnabled(), window.Features.setVoiceInputEnabled);
     voiceSwitch.querySelector('input').setAttribute('aria-label', tr('语音输入'));
+    const voiceEngine = h('select.text-input.compact-select', { 'aria-label': tr('语音识别引擎') },
+      h('option', { value: 'auto', text: tr('自动（登录后用腾讯云）') }),
+      h('option', { value: 'local', text: tr('仅本地') }));
+    voiceEngine.value = window.Features.voiceEngineSetting?.() === 'local' ? 'local' : 'auto';
+    const engineInfo = h('div.setting-desc');
+    const retry = h('button.btn.small', { type: 'button', text: tr('下载模型'), hidden: true });
+    let revision = 0;
+    const showModelState = async () => {
+      const id = ++revision;
+      retry.hidden = true;
+      if (voiceEngine.value !== 'local') {
+        engineInfo.textContent = tr('选择「仅本地」将在后台下载语音模型（约 160 MB）。');
+        return;
+      }
+      const download = window.Features.voiceModelDownload();
+      if (download) {
+        engineInfo.textContent = tr('正在下载语音模型…');
+        await download;
+      }
+      if (revision !== id) return;
+      const status = await api.voice.modelStatus().catch(() => null);
+      if (revision !== id) return;
+      retry.hidden = Boolean(status?.ready);
+      engineInfo.textContent = retry.hidden ? tr('录音只在此设备转写。') : tr('尚未安装本地语音模型。');
+    };
+    const selectEngine = () => {
+      window.Features.setVoiceEngineSetting(voiceEngine.value);
+      void showModelState();
+    };
+    voiceEngine.addEventListener('change', selectEngine);
+    retry.addEventListener('click', selectEngine);
+    void showModelState();
     const voiceLang = h('select.text-input.compact-select', { 'aria-label': tr('语音识别语言') },
       h('option', { value: 'auto', text: tr('自动识别') }),
       h('option', { value: 'zh', text: tr('中文') }),
@@ -178,9 +204,32 @@
         h('div.skill-actions', null, voiceSwitch)),
       h('div.skill-row', null,
         h('div.skill-text', null,
+          h('div.setting-label', { text: tr('识别引擎') }),
+          engineInfo),
+        h('div.skill-actions', null, retry, voiceEngine)),
+      h('div.skill-row', null,
+        h('div.skill-text', null,
+          h('div.setting-label', { text: tr('腾讯云实时') }),
+          h('div.setting-desc', { text: apiMode
+            ? tr('API Key 模式下不提供云端语音，录音只在本机转写。')
+            : loggedIn
+              ? tr('已登录，录音会实时发送到腾讯云；免费额度用完后自动使用高精度引擎，仍不向用户收费。')
+              : tr('登录 CoCode 账号后可使用。') })),
+        h('div.skill-actions', null, h('span.setting-desc', { text: apiMode ? tr('API 模式不可用') : loggedIn ? tr('免费') : tr('登录后可用') }))),
+      h('div.skill-row', null,
+        h('div.skill-text', null,
           h('div.setting-label', { text: tr('识别语言') }),
           h('div.setting-desc', { text: tr('默认自动识别中英文等语言，也可以手动指定中文或 English。') })),
-        h('div.skill-actions', null, voiceLang))));
+        h('div.skill-actions', null, voiceLang)),
+      h('div.skill-row', null,
+        h('div.skill-text', null,
+          h('div.setting-label', { text: tr('说完自动结束') }),
+          h('div.setting-desc', { text: tr('静音约 2.5 秒后自动结束并转写；默认关闭。') })),
+        h('div.skill-actions', null, switchFor(window.Features.voiceAutoStopEnabled?.() === true, (on) => {
+          window.Features.setVoiceAutoStop?.(on);
+          toast(on ? tr('说完自动结束已开启') : tr('说完自动结束已关闭'), { kind: 'info' });
+          rerender();
+        })))));
     root.append(voice);
 
     // CoBot rules live on the CoBot page itself; this only points there.
@@ -231,24 +280,29 @@
     privacy.appendChild(privacyList);
     root.appendChild(privacy);
 
-    // Always visible: hiding the feature meant most users never learned it existed.
-    // Without full access it is shown greyed out with every control disabled.
-    root.appendChild(await screenSection(ui, settings, rerender, settings.permissionMode !== 'fullAccess'));
+    // Screen control lives on its own 通用 › 屏幕操作 page (renderScreenPage).
   }
 
-  async function screenSection(ui, settings, rerender, locked) {
-    const sc = settings.screenControl || { enabled: false, approval: 'full' };
-    const wrap = h('details.screen-details', { open: sc.enabled && !locked ? true : null, class: locked ? 'locked' : '' });
-    const badge = locked
-      ? h('span.badge', { text: tr('需完全访问') })
-      : h('span.badge', { class: sc.enabled ? 'ok' : '', text: sc.enabled ? tr('已开启') : tr('未开启') });
-    wrap.appendChild(h('summary', null, h('span.setting-label', { text: tr('屏幕操控（实验）') }), badge));
-    wrap.appendChild(h('p.setting-desc.screen-intro', { text: tr('让智能体看到屏幕并操作电脑上的应用。基于开源组件 Cua Driver（MIT 许可），按需安装，仅在完全访问下可用。') }));
-    if (locked) {
-      wrap.appendChild(h('p.setting-desc.screen-locked', { text: tr('需要先把设置里的默认对话权限切换到完全访问才能开启。这是刻意的：能看屏幕、能点鼠标的智能体，不应该同时受文件与命令限制——两套边界混在一起会让人误判风险。') }));
-    }
+  /** Standalone 通用 › 屏幕操作 page: the Cocode-cua component and its switches. */
+  async function renderScreenPage(root, ui) {
+    const rerender = () => {
+      const scroll = root.closest('.settings-pane');
+      const top = scroll ? scroll.scrollTop : 0;
+      renderScreenPage(root, ui).then(() => { if (scroll) scroll.scrollTop = top; });
+    };
+    const settings = await api.getSettings();
+    root.innerHTML = '';
+    root.appendChild(await screenSection(ui, settings, rerender));
+  }
+
+  async function screenSection(ui, settings, rerender) {
+    const sc = settings.screenControl || { enabled: true, approval: 'full' };
+    const badge = h('span.badge', { class: sc.enabled ? 'ok' : '', text: sc.enabled ? tr('已开启') : tr('未开启') });
+    const section = h('div.settings-section');
+    section.appendChild(h('div.screen-head', null, h('h2', { text: tr('屏幕操作') }), badge));
+    section.appendChild(h('p.settings-desc', { text: tr('让智能体看到屏幕并操作电脑上的应用。组件 Cocode-cua 基于开源项目改造（MIT 许可）。在完全访问权限的对话里，点输入框旁的按钮授权后，智能体在后台操作单个窗口，不移动你的鼠标。') }));
     const box = h('div.list.screen-card');
-    wrap.appendChild(box);
+    section.appendChild(box);
     const st = await api.screen.status().catch(() => ({ installed: false }));
     const row = (label, desc, control) => h('div.skill-row', null, h('div.skill-text', null, h('div.setting-label', { text: label }), desc ? h('div.setting-desc', { text: desc }) : null), h('div.skill-actions', null, control));
 
@@ -261,9 +315,9 @@
       const pct = p && p.total ? Math.min(100, Math.floor((p.received / p.total) * 100)) : null;
       bar.firstChild.style.width = `${pct === null ? 8 : pct}%`;
       bar.classList.toggle('indeterminate', pct === null);
-      progressText.textContent = st.bundled ? tr('正在解压内置屏幕操控组件…') : pct === null
-        ? tr('正在下载屏幕操控组件…')
-        : pct >= 100 ? tr('正在安装…') : tr('正在下载屏幕操控组件… {0}%（{1} / {2} MB）', [pct, (p.received / 1e6).toFixed(1), (p.total / 1e6).toFixed(1)]);
+      progressText.textContent = st.bundled ? tr('正在解压内置屏幕操作组件…') : pct === null
+        ? tr('正在下载屏幕操作组件…')
+        : pct >= 100 ? tr('正在安装…') : tr('正在下载屏幕操作组件… {0}%（{1} / {2} MB）', [pct, (p.received / 1e6).toFixed(1), (p.total / 1e6).toFixed(1)]);
     };
     if (installing) setProgress(installing);
     const offProgress = api.on.screenInstallProgress((p) => {
@@ -271,13 +325,36 @@
       if (progressRow.isConnected) setProgress(p);
     });
 
+    // A manual install button covers builds without a bundled archive, and a
+    // background unpack that has not finished yet (the switch is on by default).
+    let installBtn = null;
+    const installNow = async () => {
+      installing = { received: 0, total: 0 };
+      progressRow.hidden = false;
+      setProgress(installing);
+      if (installBtn) installBtn.disabled = true;
+      try {
+        await api.screen.install();
+        toast(tr('屏幕操作组件已安装'));
+      } catch (err) {
+        toast(err.message, { kind: 'error' });
+      } finally {
+        installing = false;
+      }
+      offProgress();
+      rerender();
+    };
+    if (!st.installed && !installing) {
+      installBtn = h('button.btn.small.primary', { type: 'button', text: tr('安装组件'), onclick: installNow });
+    }
+
     if (st.installed) {
-      const where = st.legacy ? tr('（Cua 官方安装版）') : '';
-      box.appendChild(row(tr('屏幕操控组件'), tr('已安装 Cua Driver {0}{1}', [st.version || '', where]), h('span.badge.ok', { text: tr('就绪') })));
+      const where = st.legacy ? tr('（旧版安装）') : '';
+      box.appendChild(row(tr('屏幕操作组件'), tr('已安装 Cocode-cua {0}{1}', [st.version || '', where]), h('span.badge.ok', { text: tr('就绪') })));
     } else if (st.bundled) {
-      box.appendChild(row(tr('屏幕操控组件'), tr('已随 CoCode 内置，首次开启时本地解压，无需下载。'), h('span.badge', { text: tr('已内置') })));
+      box.appendChild(row(tr('屏幕操作组件'), tr('已随 CoCode 内置，首次使用时本地解压，无需下载。'), installBtn || h('span.badge', { text: tr('已内置') })));
     } else {
-      box.appendChild(row(tr('屏幕操控组件'), tr('开启时自动从 CoCode 服务器下载安装（约 {0}），只需一次。', [SIZE_HINT[api.platform] || '40 MB']), h('span.badge', { text: tr('未安装') })));
+      box.appendChild(row(tr('屏幕操作组件'), tr('开启时自动从 CoCode 服务器下载安装（约 {0}），只需一次。', [SIZE_HINT[api.platform] || '40 MB']), installBtn || h('span.badge', { text: tr('未安装') })));
     }
     box.appendChild(progressRow);
 
@@ -303,19 +380,30 @@
         });
       }
       const desc = st.needsRelaunch
-        ? tr('辅助功能已授权，重启 CoCode 后生效。')
-        : tr('辅助功能：{0}　屏幕录制：{1}{2}', [mark(perm.accessibility), mark(perm.screenRecording), ok ? '' : tr('。在系统设置里给「CoCode」打开这两项即可，不需要再单独授权其他程序。')]);
+        ? tr('系统权限已授权，重启 CoCode 后生效。')
+        : tr('辅助功能：{0}　屏幕录制：{1}　麦克风：{2}{3}', [
+          mark(perm.accessibility), mark(perm.screenRecording), mark(perm.microphone),
+          ok
+            ? (perm.microphone === true ? '' : tr('。麦克风未授权时语音指令不可用，手动操作不受影响。'))
+            : tr('。在系统设置里给「CoCode」打开前两项即可；麦克风只用于语音指令，不需要单独授权 Cocode-cua。')
+        ]);
       box.appendChild(row(tr('系统权限'), desc, control));
     }
-    if (st.linux && st.linux.type === 'wayland') {
-      box.appendChild(h('p.setting-desc.screen-note', { text: tr('你在使用 Wayland 桌面。Wayland 限制程序读取其他窗口，部分操作可能不可用；登录时选择「Xorg / X11」会话体验最好。') }));
+    if (api.platform === 'win32') {
+      box.appendChild(h('p.setting-desc.screen-note', { text: tr('· 以管理员身份运行的程序（Windows）和部分 Linux 桌面环境可能无法控制。') }));
+    }
+    if (st.linux) {
+      const lx = st.linux;
+      let note = '';
+      if (lx.warning === 'no-display') note = tr('没有检测到图形显示会话（DISPLAY 和 WAYLAND_DISPLAY 都未设置），屏幕操作可能不可用。请在桌面会话中启动 CoCode。');
+      else if (lx.warning === 'wayland-portal-missing') note = tr('当前 Wayland 会话没有检测到 xdg-desktop-portal。GNOME / KDE 下截图和输入依赖它，部分操作会不可用；请安装并启动 xdg-desktop-portal，或登录时选择「Xorg / X11」会话。');
+      else if (lx.type === 'wayland') note = tr('你在使用 Wayland 桌面。Wayland 限制程序读取其他窗口，部分操作可能不可用；登录时选择「Xorg / X11」会话体验最好。');
+      if (note) box.appendChild(h('p.setting-desc.screen-note', { text: note }));
     }
 
     const enable = window.Settings.toggle(sc.enabled, async (on) => {
-      if (on && !(await dialog({ title: tr('开启屏幕操控？'), body: RISKS, confirmText: tr('我已了解，开启'), danger: true }))) {
-        rerender();
-        return;
-      }
+      // No notice here: the per-conversation button owns the one-time risk
+      // explanation, and the switch is just the global ceiling.
       try {
         if (on && !st.installed) {
           installing = { received: 0, total: 0 };
@@ -329,12 +417,9 @@
           }
         }
         window.App.settingsChanged(await api.screen.set({ enabled: on }));
-        toast(on ? tr('屏幕操控已开启，新对话中生效') : tr('屏幕操控已关闭'));
-        // macOS: go straight on to the one permission step, for CoCode itself.
-        if (on && perm && !(perm.accessibility && perm.screenRecording)) {
-          await api.screen.requestPermissions().catch(() => {});
-          watchPermissions(rerender);
-        }
+        // Permission prompts are user-initiated only: the "去授权" button and
+        // the in-composer screen button request them; toggling does not.
+        toast(on ? tr('屏幕操作已开启，在完全访问对话里授权后生效') : tr('屏幕操作已关闭'));
       } catch (err) {
         toast(err.message, { kind: 'error' });
       }
@@ -342,9 +427,67 @@
       rerender();
     });
     if (installing) enable.querySelector('input').disabled = true;
-    box.appendChild(row(tr('开启屏幕操控'), st.installed ? tr('开启前会说明风险与局限。随时可以关闭。') : tr('开启前会说明风险与局限，然后自动安装组件。随时可以关闭。'), enable));
+    box.appendChild(row(tr('开启屏幕操控'), st.installed
+      ? tr('总开关，控制屏幕操作组件。首次使用时会说明风险并请你授权。')
+      : tr('组件随 CoCode 自带；打开后会在后台准备，首次使用屏幕操作时会说明风险并请你授权。'), enable));
+
+    // Let a user choose the pace before enabling screen control.
+    const speed = ACTION_SPEEDS.find(([key]) => key === sc.actionSpeed) || ACTION_SPEEDS[1];
+    const speedSeg = h('div.segmented', { role: 'group', 'aria-label': tr('动作速度') });
+    const speedRow = row(tr('动作速度'), speed[2], speedSeg);
+    for (const [key, label, desc] of ACTION_SPEEDS) {
+      speedSeg.appendChild(h('button', {
+        type: 'button', text: label, title: desc,
+        class: speed[0] === key ? 'active' : '',
+        'aria-pressed': String(speed[0] === key),
+        onclick: async (event) => {
+          const selected = event.currentTarget;
+          if (selected.classList.contains('active')) return;
+          const buttons = speedSeg.querySelectorAll('button');
+          for (const button of buttons) button.disabled = true;
+          try {
+            window.App.settingsChanged(await api.screen.set({ actionSpeed: key }));
+            for (const button of buttons) {
+              button.classList.toggle('active', button === selected);
+              button.setAttribute('aria-pressed', String(button === selected));
+            }
+            speedRow.querySelector('.setting-desc').textContent = desc;
+          } catch (err) {
+            toast(err.message, { kind: 'error' });
+          } finally {
+            for (const button of buttons) button.disabled = false;
+          }
+        }
+      }));
+    }
+    box.appendChild(speedRow);
 
     if (sc.enabled) {
+      // Starting takeover from anywhere. A key another program holds is said so.
+      if (typeof api.screen.takeoverShortcut === 'function') {
+        const key = await api.screen.takeoverShortcut().catch(() => null);
+        const label = window.Features.takeoverShortcutLabel;
+        const select = h('select.text-input.compact-select', { 'aria-label': tr('接管模式快捷键') });
+        for (const value of TAKEOVER_SHORTCUTS) {
+          const option = h('option', { value, text: value ? label(value, api.platform) : tr('不使用') });
+          option.selected = value === (sc.takeoverShortcut ?? TAKEOVER_SHORTCUTS[0]);
+          select.appendChild(option);
+        }
+        select.addEventListener('change', async () => {
+          try {
+            window.App.settingsChanged(await api.screen.set({ takeoverShortcut: select.value }));
+            await window.App.takeoverShortcutChanged();
+          } catch (err) {
+            toast(err.message, { kind: 'error' });
+          }
+          rerender();
+        });
+        const taken = key && key.accelerator && !key.active;
+        box.appendChild(row(tr('接管模式快捷键'), taken
+          ? tr('这个快捷键已被其他应用占用，请换一个。')
+          : tr('在任何应用里按下即可开始接管，再按一次退出。'), select));
+      }
+
       // Confirmation is a switch, off by default: the agent may operate the screen
       // by itself (sensitive steps such as payments and passwords still stop and
       // ask — that rule lives in the instructions, not in this switch). Turning it
@@ -368,7 +511,53 @@
         }
         rerender();
       });
-      box.appendChild(row(tr('彩色光标'), tr('操作屏幕时在目标位置显示 Cua Driver 自带的彩色光标（按会话配色，可关闭）。'), cursorSwitch));
+      box.appendChild(row(tr('彩色光标'), tr('操作屏幕时在目标位置显示 Cocode-cua 自带的彩色光标（按会话配色，可关闭）。'), cursorSwitch));
+
+      // Per-app permission (default allow). A denied app is refused before any
+      // tool reaches the driver, in both modes, until the user revokes it here.
+      const appsApi = api.screen.apps;
+      const appStore = appsApi && typeof appsApi.list === 'function' ? await appsApi.list().catch(() => null) : null;
+      if (appStore) {
+        const denied = Object.values(appStore.apps || {}).filter((a) => a && a.decision === 'deny');
+        const nameInput = h('input.app-deny-input', { type: 'text', placeholder: tr('输入应用名称，例如 微信'), 'aria-label': tr('要拒绝的应用名称') });
+        const denyBtn = h('button.btn.small', {
+          type: 'button',
+          text: tr('拒绝此应用'),
+          onclick: async () => {
+            const name = String(nameInput.value || '').trim();
+            if (!name) return;
+            try {
+              await appsApi.set(name, 'deny');
+            } catch (err) {
+              toast(err.message, { kind: 'error' });
+            }
+            rerender();
+          }
+        });
+        nameInput.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') denyBtn.click(); });
+        const wrap = h('div.app-deny', null, h('div.app-deny-add', null, nameInput, denyBtn));
+        if (denied.length) {
+          const chips = h('div.app-deny-list', null);
+          for (const entry of denied) {
+            chips.appendChild(h('span.app-deny-chip', null, h('span', { text: entry.name }),
+              h('button', {
+                type: 'button',
+                text: tr('撤销'),
+                title: tr('撤销后允许智能体再次操作 {0}', [entry.name]),
+                onclick: async () => {
+                  try {
+                    await appsApi.set(entry.name, 'clear');
+                  } catch (err) {
+                    toast(err.message, { kind: 'error' });
+                  }
+                  rerender();
+                }
+              })));
+          }
+          wrap.appendChild(chips);
+        }
+        box.appendChild(row(tr('应用授权'), tr('默认允许操作所有应用。在下面拒绝某个应用后，智能体不会再操作它，也不会重试，直到你在这里撤销。'), wrap));
+      }
 
       if (confirming) {
         const seg = h('div.segmented');
@@ -459,14 +648,9 @@
       }
     }
 
-    // Locked: the whole card stays readable but nothing in it can be operated.
-    // A disabled control that still looks clickable is worse than no control.
-    if (locked) {
-      for (const el of wrap.querySelectorAll('button, input')) el.disabled = true;
-      wrap.setAttribute('aria-disabled', 'true');
-    }
-    return h('div.settings-section', null, wrap);
+    return section;
   }
 
   window.SecurityPage = { render };
+  window.ScreenControlPage = { render: renderScreenPage };
 })();

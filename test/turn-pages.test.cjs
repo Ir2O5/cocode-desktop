@@ -45,6 +45,41 @@ test('range paging: UTF-8, nested JSON, escaped delimiters and arbitrary page le
   assert.deepEqual(seen, turns.reverse());
 });
 
+test('cached boundaries avoid rescanning repeated pages and bound jumps between pages', async (t) => {
+  const file = path.join(home, 'cached.json');
+  const turns = rows(160);
+  fs.writeFileSync(file, JSON.stringify(turns));
+  const index = historyIndex(file);
+  const page = (cursor, limit) => readTurnPage(file, index, { cursor, limit });
+  await page(0, 50);
+  await page(50, 50);
+  const open = fs.promises.open;
+  const reads = [];
+  t.mock.method(fs.promises, 'open', async (...args) => {
+    const handle = await open(...args);
+    return {
+      close: () => handle.close(),
+      read(buffer, offset, length, position) {
+        reads.push({ length, position });
+        return handle.read(buffer, offset, length, position);
+      }
+    };
+  });
+  for (const start of [0, 50]) {
+    const result = await page(start, 50);
+    assert.deepEqual(result.data, turns.slice(110 - start, 160 - start).reverse());
+    assert.equal(result.nextCursor, String(start + 50));
+    const position = index.ends.get(start + 50);
+    assert.deepEqual(reads.splice(0), [{ position, length: index.ends.get(start) - position + 1 }]);
+  }
+  const jump = await page(55, 3);
+  assert.deepEqual(jump.data, turns.slice(102, 105).reverse());
+  assert.equal(reads[0].position + reads[0].length, index.ends.get(50) + 1);
+  fs.writeFileSync(file + '.new', JSON.stringify(rows(160)));
+  fs.renameSync(file + '.new', file);
+  assert.equal(await page(0, 50), null);
+});
+
 test('Gemini reads only requested pages; resume and usage refresh reuse scalar totals, not message objects', async () => {
   const engine = new GeminiEngine({});
   const id = 'gem-page';

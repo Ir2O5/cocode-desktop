@@ -26,11 +26,11 @@
     { id: 'presentation', label: tr('演示汇报'), icon: 'slides' },
     { id: 'coding', label: tr('编程开发'), icon: 'code' },
     { id: 'research', label: tr('资料调研'), icon: 'search' },
-    { id: 'learning', label: tr('学习提升'), icon: 'cap' },
+    { id: 'learning', label: tr('学习提升'), icon: 'bookOpen' },
     { id: 'automation', label: tr('效率自动化'), icon: 'bolt' },
     { id: 'organize', label: tr('文件整理'), icon: 'folder' },
     { id: 'language', label: tr('外语翻译'), icon: 'globe' },
-    { id: 'design', label: tr('设计排版'), icon: 'palette' }
+    { id: 'design', label: tr('设计排版'), icon: 'layout' }
   ];
 
   const AGES = [

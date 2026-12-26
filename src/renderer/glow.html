@@ -42,7 +42,6 @@
     bottom: auto; height: 100%;
     clip-path: inset(0 0 calc(100% - var(--menu, 34px)) 0);
   }
-  html[data-topbar] #notice { display: none; }
   /* Brightest 2px at the edge, then a soft falloff inward. */
   .top    { -webkit-mask-image: linear-gradient(to bottom, #000 2px, rgba(0,0,0,.62) 6px, rgba(0,0,0,.22) 40%, transparent); }
   .bottom { -webkit-mask-image: linear-gradient(to top,    #000 2px, rgba(0,0,0,.62) 6px, rgba(0,0,0,.22) 40%, transparent); }
@@ -93,41 +92,10 @@
   /* Another application owns the screen: step aside completely, not just fade. */
   html.calm #glow { opacity: 0; transition: opacity 120ms linear; }
 
-  /* ---- the heads-up before the glow (main display only): who is about to
-     work, and how to stop the glow. It never takes input and fades away. ---- */
-  #notice {
-    position: fixed; top: 44px; left: 50%; max-width: min(520px, 90vw);
-    transform: translate(-50%, -8px); opacity: 0; pointer-events: none;
-    transition: opacity 260ms ease, transform 260ms ease;
-    display: flex; flex-direction: column; align-items: center; gap: 3px;
-    padding: 12px 22px; border-radius: 16px; text-align: center;
-    /* Solid, not translucent. backdrop-filter over a transparent desktop window
-       is unreliable (on macOS 26 it painted as a black slab), and a plain light
-       card no longer reads as a black bar lying across the top of the screen. */
-    background: rgba(250, 250, 252, 0.96); color: #1d1d1f;
-    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.18), 0 0 0 1px rgba(0, 0, 0, 0.08);
-    font: 600 13.5px/1.35 -apple-system, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
-  }
-  #notice #ns { font-weight: 400; font-size: 12px; color: rgba(29, 29, 31, 0.62); }
-  html.notice #notice { opacity: 1; transform: translate(-50%, 0); animation: notice-life 5s linear forwards; }
-  html.confirm #notice { background: rgba(235, 248, 240, 0.97); }
-  @media (prefers-color-scheme: dark) {
-    #notice { background: rgba(38, 38, 42, 0.96); color: #f5f5f7; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.40), 0 0 0 1px rgba(255, 255, 255, 0.10); }
-    #notice #ns { color: rgba(245, 245, 247, 0.66); }
-    html.confirm #notice { background: rgba(34, 66, 46, 0.96); }
-  }
-  /* However the main process behaves, the notice is gone after five seconds:
-     the page ends it itself. */
-  @keyframes notice-life { 0%, 94% { opacity: 1; } 100% { opacity: 0; } }
-
   /* Reduced motion: glow.js leaves the band still (the values above). */
-  @media (prefers-reduced-motion: reduce) {
-    #notice { transition: opacity 120ms linear; transform: translate(-50%, 0); }
-  }
 </style>
 </head>
 <body>
-<div id="notice"><span id="nt"></span><span id="ns"></span></div>
 <div id="glow">
   <div id="orange"><b class="edge top"></b><b class="edge right"></b><b class="edge bottom"></b><b class="edge left"></b></div>
   <div id="rainbow"><b class="edge top"><i></i></b><b class="edge right"><i></i></b><b class="edge bottom"><i></i></b><b class="edge left"><i></i></b></div>

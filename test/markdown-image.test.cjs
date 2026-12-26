@@ -31,6 +31,29 @@ test('file URLs that are not pictures stay plain text', () => {
   assert.ok(!out.includes('<img'));
 });
 
+test('a bare POSIX picture path renders as a file URL image', () => {
+  const out = render('![新版图标预览](/Users/me/Desktop/icons.png)');
+  assert.ok(out.includes('<img src="file:///Users/me/Desktop/icons.png"'), out.slice(0, 300));
+});
+
+test('a bare Windows picture path renders as a file URL image', () => {
+  const out = render('![shot](C:\\Users\\me\\shot.png)');
+  assert.ok(out.includes('<img src="file:///C:/Users/me/shot.png"'), out.slice(0, 300));
+});
+
+test('a bare picture path with spaces or non-ASCII is encoded', () => {
+  const out = render('![shot](/Users/me/My Shots/截图.png)');
+  assert.ok(out.includes('src="file:///Users/me/My%20Shots/%E6%88%AA%E5%9B%BE.png"'), out.slice(0, 300));
+});
+
+test('bare local paths that are not pictures stay plain text', () => {
+  for (const target of ['/etc/passwd', '/Users/me/notes.txt', '//cdn.example.com/a.png',
+    'relative/a.png', 'C:\\Users\\me\\secret.txt', '/Users/me/drawing.svg']) {
+    const out = render(`![x](${target})`);
+    assert.ok(!out.includes('<img'), `${target} -> ${out.slice(0, 200)}`);
+  }
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try {

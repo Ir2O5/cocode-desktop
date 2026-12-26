@@ -123,7 +123,18 @@ function ensureAsciiBinary(binary) {
     return binary;
   }
   const stamp = path.join(targetRoot, '.source');
-  const fingerprint = `${binary}\u0000${stat.size}\u0000${Math.floor(stat.mtimeMs)}`;
+  const host = (() => {
+    for (const candidate of [path.join(root, 'codex-code-mode-host'), path.join(root, 'bin', 'codex-code-mode-host'),
+      path.join(root, 'codex-code-mode-host.exe'), path.join(root, 'bin', 'codex-code-mode-host.exe')]) {
+      try { const h = fs.statSync(candidate); if (h.isFile()) return { path: candidate, stat: h }; } catch (_) {}
+    }
+    return null;
+  })();
+  const execInfo = (() => {
+    try { const e = fs.statSync(path.join(root, 'codex-exec-server')); if (e.isFile()) return `${e.size}\u0000${Math.floor(e.mtimeMs)}`; } catch (_) {}
+    return '';
+  })();
+  const fingerprint = `${binary}\u0000${stat.size}\u0000${Math.floor(stat.mtimeMs)}\u0000${host ? `${host.path}\u0000${host.stat.size}\u0000${Math.floor(host.stat.mtimeMs)}` : ''}\u0000${execInfo}`;
   try {
     if (fs.readFileSync(stamp, 'utf8') === fingerprint && fs.statSync(target).isFile()) return target;
   } catch (_) {}
@@ -136,6 +147,10 @@ function ensureAsciiBinary(binary) {
       const from = path.join(root, sibling);
       if (fs.existsSync(from)) linkTree(from, path.join(targetRoot, sibling));
     }
+    // macOS ships the code-mode host as a sibling of the lone codex binary.
+    if (host && path.dirname(host.path) === root) linkOrCopy(host.path, path.join(targetRoot, path.basename(host.path)));
+    const execServer = path.join(root, 'codex-exec-server');
+    if (fs.existsSync(execServer)) linkOrCopy(execServer, path.join(targetRoot, 'codex-exec-server'));
     // `bin/` may hold the sandbox runner; the binary itself is already linked.
     const binDir = path.join(root, 'bin');
     if (fs.existsSync(binDir)) {
@@ -186,6 +201,24 @@ function findCodexBinary(app) {
 }
 
 /**
+ * The codex package's own tool directory (codex-path). It carries the ripgrep
+ * build the official prompt tells the model to use; without it on PATH every
+ * search falls back to grep/find. Empty when the package does not ship it.
+ */
+function codexToolPath(binary) {
+  if (!binary) return '';
+  const dir = path.dirname(binary);
+  const root = path.basename(dir) === 'bin' ? path.dirname(dir) : dir;
+  const exe = process.platform === 'win32' ? 'rg.exe' : 'rg';
+  for (const candidate of [path.join(root, 'codex-path'), path.join(root, 'bin', 'codex-path')]) {
+    try {
+      if (fs.statSync(path.join(candidate, exe)).isFile()) return candidate;
+    } catch (_) {}
+  }
+  return '';
+}
+
+/**
  * Directory of a resource shipped next to the app (office-runtime, skills):
  * <resources>/<name> when packaged, <project>/<name> in development.
  */
@@ -210,6 +243,7 @@ module.exports = {
   ensureAppDirs,
   findCodexBinary,
   ensureAsciiBinary,
+  codexToolPath,
   resourceDir,
   writeFileAtomic
 };

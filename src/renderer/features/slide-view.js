@@ -91,7 +91,7 @@
       if (observer) observer.disconnect();
     }
 
-    return { slideAt, destroy };
+    return { slideAt, destroy, pageWidth, pageHeight };
   }
 
   function buildItem(item, h, tr) {

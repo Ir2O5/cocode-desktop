@@ -6,13 +6,16 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>CoCode</title>
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="pan-zoom.css">
   <link rel="stylesheet" href="file-preview.css">
   <link rel="stylesheet" href="cobot.css">
   <link rel="stylesheet" href="cobot-chat.css">
   <link rel="stylesheet" href="cobot-avatar.css">
+  <link rel="stylesheet" href="themes.css">
 </head>
 <body class="booting">
   <div id="app" class="app">
+    <div class="palette-glow" id="palette-glow" aria-hidden="true"><i></i><i></i></div>
     <!-- Sidebar -->
     <aside class="sidebar" id="sidebar">
       <div class="sidebar-titlebar drag">
@@ -76,6 +79,9 @@
               <span class="account-chip-name" id="account-name">未登录</span>
               <span class="account-chip-sub" id="account-sub"></span>
             </span>
+          </button>
+          <button class="takeover-btn" id="btn-takeover" type="button" aria-pressed="false" title="接管模式" data-i18n-title="接管模式" aria-label="接管模式">
+            <i class="takeover-icon" aria-hidden="true"></i>
           </button>
           <button class="feedback-btn" id="btn-feedback" title="反馈" data-i18n-title="反馈" aria-label="反馈">
             <svg viewBox="0 0 24 24"><path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 8.9 8.9 0 0 1-3.8-.8L3 21l1.9-5.2A8.4 8.4 0 1 1 21 11.5z"/><path d="M12 7.5v4.6"/><path d="M12 15.2h.01"/></svg>
@@ -219,6 +225,20 @@
                     <span id="permission-label" data-i18n="默认权限">默认权限</span>
                     <svg class="chev" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
                   </button>
+                  <!-- Per-conversation screen grant: an on/off switch for
+                       window-level work in the background. Takeover has its own
+                       button in the sidebar footer. The button paints no
+                       background: its text and masked icon carry the two-colour
+                       flow while it is on. -->
+                  <button class="pill screen-access" id="btn-screen-access" type="button" data-mode="off" title="屏幕操作" data-i18n-title="屏幕操作" aria-pressed="false" aria-hidden="true" tabindex="-1" inert>
+                    <span class="screen-access-inner">
+                      <i class="screen-access-icon" aria-hidden="true">
+                        <span class="screen-access-glyph" data-glyph="off"></span>
+                        <span class="screen-access-glyph" data-glyph="window"></span>
+                      </i>
+                      <span class="screen-access-label" data-i18n="屏幕操作">屏幕操作</span>
+                    </span>
+                  </button>
                 </div>
                 <div class="composer-right">
                   <button class="context-ring" id="context-ring" type="button" aria-label="上下文用量" data-i18n-title="上下文用量">
@@ -227,8 +247,8 @@
                   <button class="pill" id="btn-model" title="模型与推理强度" data-i18n-title="模型与推理强度">
                     <svg class="model-compact-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6.5a3 3 0 0 0-5.8-1.1A3.5 3.5 0 0 0 4 11a3.6 3.6 0 0 0 1.2 6.2 3.5 3.5 0 0 0 6.8 1.3m0-12a3 3 0 0 1 5.8-1.1A3.5 3.5 0 0 1 20 11a3.6 3.6 0 0 1-1.2 6.2 3.5 3.5 0 0 1-6.8 1.3m0-12v12"/></svg>
                     <span id="model-label" data-i18n="模型">模型</span>
-                    <span class="pill-muted" id="effort-label"></span>
-                    <span class="pill-fast" id="fast-badge" title="快速模式已开启" hidden><svg viewBox="0 0 24 24"><path d="M13 2 4.5 13.5H10l-1 8.5 9-12h-5.5z"/></svg></span>
+                    <span class="pill-effort"><span class="pill-muted" id="effort-label"></span></span>
+                    <span class="pill-fast" id="fast-badge" title="快速模式" hidden><svg viewBox="0 0 24 24"><path d="M13 2 4.5 13.5H10l-1 8.5 9-12h-5.5z"/></svg></span>
                     <svg class="chev" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
                   </button>
                   <button class="icon-btn" id="btn-voice" type="button" hidden></button>
@@ -254,6 +274,7 @@
         <aside class="diff-panel" id="diff-panel" hidden>
           <div class="diff-panel-header">
             <div class="panel-tabstrip" id="panel-tabstrip" role="tablist"></div>
+            <button class="icon-btn small" id="btn-browser-expand" title="放大网页" data-i18n-title="放大网页" hidden></button>
             <button class="icon-btn small" id="btn-new-tab" title="新建标签页" data-i18n-title="新建标签页">
               <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
             </button>
@@ -269,6 +290,7 @@
   <div class="screen" id="onboarding" hidden></div>
   <div class="screen" id="profile-wizard" hidden></div>
   <div class="screen settings-screen" id="settings" hidden></div>
+  <div class="screen whats-new-screen" id="whats-new" hidden role="dialog" aria-modal="true" aria-labelledby="whats-new-title"></div>
 
   <!-- Floating menus / dialogs are created on demand -->
   <div id="popover-layer"></div>
@@ -280,6 +302,7 @@
   <script src="vendor/qrcode.js"></script>
   <script src="../shared/file-paths.js"></script>
   <script src="../shared/preview-annotation.js"></script>
+  <script src="../shared/viewport.js"></script>
   <script src="markdown.js"></script>
   <script src="editing-selection.js"></script>
   <script src="ui.js"></script>
@@ -289,7 +312,10 @@
   <script src="shortcut-help.js"></script>
   <script src="splitter.js"></script>
   <script src="notifications.js"></script>
+  <script src="notice-tip.js"></script>
   <script src="personas.js"></script>
+  <script src="../shared/release-notes.js"></script>
+  <script src="whats-new.js"></script>
   <script src="profile.js"></script>
   <script src="onboarding.js"></script>
   <script src="../shared/account-sessions.js"></script>
@@ -298,10 +324,13 @@
   <script src="cobot-avatar.js"></script>
   <script src="../shared/voice-simplify.js"></script>
   <script src="../shared/voice-segments.js"></script>
+  <script src="../shared/voice-auto-stop.js"></script>
   <script src="../shared/voice-language.js"></script>
   <script src="../shared/screen-rules.js"></script>
   <script src="../shared/voice-range.js"></script>
   <script src="voice-input.js"></script>
+  <script src="pan-zoom.js"></script>
+  <script src="browser-viewport.js"></script>
   <script src="preview-actions.js"></script>
   <script src="text-preview-editor.js"></script>
   <script src="cobot-chat.js"></script>
@@ -318,6 +347,7 @@
   <script src="thread.js"></script>
   <script src="features/web-annot.js"></script>
   <script src="panel.js"></script>
+  <script src="features/side-chat.js"></script>
   <script src="pip-layout.js"></script>
   <script src="screen-pip.js"></script>
   <script src="public-text.js"></script>
@@ -347,14 +377,19 @@
   <script src="features/sidebar-drag.js"></script>
   <script src="features/retry-banners.js"></script>
   <script src="features/update-badge.js"></script>
+  <script src="features/permission-guide.js"></script>
+  <script src="features/takeover.js"></script>
   <script src="../shared/dsh-events.js"></script>
   <script src="../shared/petdex.js"></script>
   <script src="../shared/dsh-theme.js"></script>
+  <script src="../shared/color-themes.js"></script>
+  <script src="features/palette-glow.js"></script>
   <script src="features/plugins.js"></script>
   <script src="features/plugin-stage.js"></script>
   <script src="features/plugin-slots.js"></script>
   <script src="features/dsh-host-contract.js"></script>
   <script src="assets/model-icons.js"></script>
+  <script src="snow.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

@@ -77,6 +77,7 @@ function scanBytes(name, bytes, terms, own = true) {
     file: location, rule, line: bytes.subarray(0, offset).toString('latin1').split('\n').length
   });
   if (privateName(name)) add('private-runtime-file');
+  if (/(?:^|\/)vendor\/voice-runtime\//.test(name)) add('bundled-voice-runtime');
   const text = bytes.toString('latin1');
   for (const term of terms) {
     for (const encoding of ['utf8', 'utf16le']) {

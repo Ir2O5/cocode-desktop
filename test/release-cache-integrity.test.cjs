@@ -65,7 +65,7 @@ async function test(name, run) {
 
   await test('the released unsafe default fails the packed-code behavior contract', () => {
     const unsafe = Buffer.from(sources[guardName].toString().replace(
-      '{ keepContent = true } = {}', '{ keepContent = false } = {}'));
+      /\{ keepContent = true[^}]*\} = \{\}/, '{ keepContent = false } = {}'));
     assert.notDeepStrictEqual(unsafe, sources[guardName], 'fixture must represent the old unsafe default');
     assert.throws(() => checkBehavior(unsafe), /historical image/);
   });

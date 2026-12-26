@@ -67,12 +67,12 @@ self.addEventListener('message', async ({ data }) => {
       stream.acceptWaveform(16000, data.samples);
       rec.decode(stream);
       const { text } = rec.getResult(stream);
-      self.postMessage({ text: String(text || '').trim() });
+      self.postMessage({ text: String(text || '').trim(), id: data.id });
     } finally {
       stream.free();
     }
   } catch (err) {
     console.warn('[voice]', err && err.message ? err.message : String(err));
-    self.postMessage({ error: true });
+    self.postMessage({ error: true, id: data.id, partial: Boolean(data.partial) });
   }
 });

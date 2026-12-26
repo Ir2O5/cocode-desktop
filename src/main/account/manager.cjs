@@ -10,6 +10,10 @@ const { AccountError } = require('./provider.cjs');
 const { HttpAccountProvider } = require('./http-provider.cjs');
 const { MockAccountProvider } = require('./mock-provider.cjs');
 
+const { accountServerUrl: OFFICIAL_ACCOUNT_SERVER, legacyAccountServerUrl } = require('../../../package.json').codexAgent;
+const LEGACY_ACCOUNT_SERVER = legacyAccountServerUrl || 'https://cocode.one';
+const LEGACY_ACCOUNT_SERVERS = new Set([LEGACY_ACCOUNT_SERVER]);
+const OFFICIAL_ACCOUNT_SERVERS = new Set([OFFICIAL_ACCOUNT_SERVER, LEGACY_ACCOUNT_SERVER].filter(Boolean));
 const REFRESH_SKEW_MS = 60 * 1000;
 
 // The mock provider is for development only: unpackaged runs, or CODEX_AGENT_ENABLE_MOCK=1.
@@ -47,11 +51,16 @@ class AccountManager extends EventEmitter {
     try {
       if (!fs.existsSync(ACCOUNT_FILE)) return;
       const data = JSON.parse(fs.readFileSync(ACCOUNT_FILE, 'utf-8'));
-      this.serverUrl = data.serverUrl || '';
+      const saved = String(data.serverUrl || '');
+      const legacy = LEGACY_ACCOUNT_SERVERS.has(saved.replace(/\/+$/, ''));
+      this.serverUrl = legacy && OFFICIAL_ACCOUNT_SERVER ? OFFICIAL_ACCOUNT_SERVER : saved;
       this.serverInfo = data.serverInfo || null;
       const raw = decryptSecret(data.sessionEnc);
       this.session = raw ? JSON.parse(raw) : null;
       this.provider = createProvider(this.serverUrl);
+      if (legacy && OFFICIAL_ACCOUNT_SERVER) {
+        try { this._save(); } catch (_) {}
+      }
     } catch (err) {
       console.error('[account] failed to load session:', err.message);
       this.session = null;
@@ -288,6 +297,14 @@ class AccountManager extends EventEmitter {
     return this._authed((t) => this.provider.getUsage(t));
   }
 
+  /** CoCode account search (DeepSeek). Loopback only: the CLI never sees the access token. */
+  async search(payload) {
+    if (!this.session || !this.provider || typeof this.provider.search !== 'function') {
+      throw new AccountError('unauthorized', '登录后才能使用 CoCode 在线搜索');
+    }
+    return this._authed((t) => this.provider.search(t, payload));
+  }
+
   listSessions() {
     return this._authed((token) => this.provider.listSessions(token));
   }
@@ -314,9 +331,13 @@ class AccountManager extends EventEmitter {
       throw new AccountError('not_configured', '请先登录支持扫码的 CoCode 账号');
     }
     const server = new URL(this.serverUrl);
+    // Older mobile builds only accept the pre-migration official origin when
+    // scanning a login code; keep emitting it for official accounts until that
+    // client retires (2027-05-31). Custom servers keep their own origin.
+    const qrOrigin = OFFICIAL_ACCOUNT_SERVERS.has(server.origin) ? LEGACY_ACCOUNT_SERVER : server.origin;
     return this._authed(async (token) => {
       const { ticket, expiresIn } = await this.provider.createMobileQr(token, pair);
-      const data = Buffer.from(JSON.stringify({ ticket, server: server.origin })).toString('base64url');
+      const data = Buffer.from(JSON.stringify({ ticket, server: qrOrigin })).toString('base64url');
       return { qr: `cocode://mobile-login?d=${data}`, expiresAt: Date.now() + expiresIn * 1000 };
     });
   }

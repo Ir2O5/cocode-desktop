@@ -34,10 +34,6 @@ function bundleFixtures() {
   put('native-tools/out/manifest.json', JSON.stringify({ tools: [{ id: 'cua-driver', version, files: {
     'darwin-arm64': file(assets['darwin-arm64']), 'linux-x64': file(assets['linux-x64'])
   } }] }));
-  for (const name of ['sherpa-onnx-asr.js', 'sherpa-onnx-wasm-main-vad-asr.js', 'sherpa-onnx-wasm-main-vad-asr.wasm', 'sherpa-onnx-wasm-main-vad-asr.data']) {
-    put(`src/renderer/vendor/voice-runtime/${name}`, contents);
-  }
-  put('src/renderer/vendor/voice-runtime/version.txt', '2.0.4');
 }
 
 function archive(file, entries) {
@@ -111,6 +107,8 @@ test('packaging excludes local profiles from every explicitly filtered resource'
   }
   assert.strictEqual(pkg.build.beforePack, 'scripts/before-pack.cjs');
   assert.strictEqual(pkg.build.afterPack, 'scripts/after-pack.cjs');
+  assert.ok(pkg.build.files.includes('!src/renderer/vendor/voice-runtime/**'), 'voice runtime is downloaded, never bundled');
+  assert.equal(pkg.scripts['voice:prepare'], undefined, 'no build-time voice download');
 });
 
 test('source audit ignores personal project files and does not modify them', async () => {
@@ -126,21 +124,16 @@ test('source audit ignores personal project files and does not modify them', asy
   let result = privacy.auditSource(root);
   assert.deepStrictEqual(result.findings, []);
   const context = { electronPlatformName: 'darwin', arch: 3, packager: { projectDir: root } };
-  const options = { prepareVoice: async (dir) => {
-    assert.strictEqual(dir, root);
-    put('src/renderer/vendor/voice-runtime/models/test-model/onnx/test.onnx', Buffer.from([0, 1, 2]));
-  } };
-  await beforePack(context, { ...options, claudeBundleCheck: () => ({}) });
+  const options = { claudeBundleCheck: () => ({}) };
+  await beforePack(context, options);
   assert.deepStrictEqual(fs.readFileSync(personal), before);
   const leak = put('skills/example/leak.md', '198.18.0.12');
-  const modelLeak = put('src/renderer/vendor/voice-runtime/leak.json', '198.18.0.12');
   result = privacy.auditSource(root);
   assert.deepStrictEqual(result.findings.filter((f) => f.rule === 'server-ip-literal').map((f) => f.file).sort(), [
-    'skills/example/leak.md', 'src/renderer/vendor/voice-runtime/leak.json'
+    'skills/example/leak.md'
   ]);
-  await assert.rejects(beforePack(context, { ...options, claudeBundleCheck: () => ({}) }), /privacy check blocked/);
+  await assert.rejects(beforePack(context, options), /privacy check blocked/);
   fs.unlinkSync(leak);
-  fs.unlinkSync(modelLeak);
 });
 
 test('streamed files cannot hide private terms across chunk boundaries', () => {
@@ -167,6 +160,11 @@ test('post-pack audit checks ASAR entries and loose resources, not just source',
   await afterPack(context, { copyClaude: async () => {} });
   assert.strictEqual(fs.readFileSync(path.join(resources, 'engines/cua-driver/fixture/linux.tar.gz'), 'utf8'), 'fixture archive');
   assert.ok(!fs.existsSync(path.join(resources, 'engines/cua-driver/fixture/mac.tar.gz')));
+  archive(file, { 'src/renderer/vendor/voice-runtime/model.data': 'legacy' });
+  assert.ok(privacy.auditResources(root, resources).findings.some((f) => f.rule === 'bundled-voice-runtime'));
+  const loose = put('packed/resources/app.asar.unpacked/src/renderer/vendor/voice-runtime/model.wasm', 'legacy');
+  assert.equal(privacy.auditResources(root, resources).findings.filter((f) => f.rule === 'bundled-voice-runtime').length, 2);
+  fs.unlinkSync(loose);
   archive(file, { 'src/main.cjs': 'contact 198.18.0.12', 'auth.json': '{}' });
   const result = privacy.auditResources(root, resources);
   assert.ok(result.findings.some((f) => f.rule === 'server-ip-literal'));

@@ -3,7 +3,7 @@
 /*
  * StallGuard 只能杀掉真正安静的 turn。
  * 线上反馈（FB-1112-866F60）：新 turn 刚起步 2 秒就被旧 timer 判成
- * “10 分钟没有任何进展”，把还在正常出 token 的请求打断了。
+ * “10 分钟没有任何进展”，把还在正常出 token 的请求打断了（现文案：未回复已自动终止）。
  */
 
 const assert = require('assert');
@@ -64,11 +64,38 @@ function makeGuard() {
     const { engine, guard } = makeGuard();
     engine.activeTurns.set('th', 't1');
     engine.notify('turn/started', { threadId: 'th', turn: { id: 't1' } });
-    engine.notify('item/started', { threadId: 'th', itemId: 'item_1', item: { type: 'commandExecution' } });
+    // app-server puts the id on the item; itemId is not part of item/started.
+    engine.notify('item/started', { threadId: 'th', item: { id: 'item_1', type: 'commandExecution', status: 'inProgress' } });
     guard.turns.get('th').lastAt = Date.now() - 700000;
     guard._check('th');
     assert.strictEqual(engine.requests.length, 0);
     assert.ok(guard.turns.has('th'));
+    assert.ok(guard.turns.get('th').open.has('item_1'));
+  });
+
+  await test('a long-running sub-agent wait is not mistaken for a silent turn', async () => {
+    const { engine, guard } = makeGuard();
+    engine.activeTurns.set('th', 't1');
+    engine.notify('turn/started', { threadId: 'th', turn: { id: 't1' } });
+    engine.notify('item/started', { threadId: 'th', item: { id: 'item_wait', type: 'collabAgentToolCall', tool: 'wait', status: 'inProgress' } });
+    guard.turns.get('th').lastAt = Date.now() - 700000;
+    guard._check('th');
+    assert.strictEqual(engine.requests.length, 0);
+    assert.ok(guard.turns.get('th').open.has('item_wait'));
+  });
+
+  await test('a completed sub-agent wait releases the watchdog again', async () => {
+    const { engine, guard } = makeGuard();
+    engine.activeTurns.set('th', 't1');
+    engine.notify('turn/started', { threadId: 'th', turn: { id: 't1' } });
+    engine.notify('item/started', { threadId: 'th', item: { id: 'item_wait', type: 'collabAgentToolCall', tool: 'wait', status: 'inProgress' } });
+    engine.notify('item/completed', { threadId: 'th', item: { id: 'item_wait', type: 'collabAgentToolCall', tool: 'wait', status: 'completed' } });
+    assert.strictEqual(guard.turns.get('th').open.size, 0);
+    guard.turns.get('th').lastAt = Date.now() - 700000;
+    guard._check('th');
+    await new Promise((r) => setImmediate(r));
+    assert.strictEqual(engine.requests.length, 1);
+    assert.strictEqual(engine.requests[0].method, 'turn/interrupt');
   });
 
   if (failures.length) {

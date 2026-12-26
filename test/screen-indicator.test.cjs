@@ -18,7 +18,7 @@ const { spawnSync } = require('child_process');
 
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cocode-indicator-'));
 process.env.CODEX_AGENT_HOME = tmpHome;
-const { ActivityTracker, ScreenIndicator, resolveIndicator, glowSupported, PIP_DIR, NOTICE_LEAD_MS, NOTICE_MS } = require('../src/main/screen-indicator.cjs');
+const { ActivityTracker, ScreenIndicator, resolveIndicator, glowSupported, PIP_DIR, NOTICE_MS } = require('../src/main/screen-indicator.cjs');
 
 const ROOT = path.join(__dirname, '..');
 const read = (f) => fs.readFileSync(path.join(ROOT, f), 'utf-8');
@@ -271,17 +271,22 @@ function fakeElectron({ throwOnCreate = false, withShortcut = false } = {}) {
       this.visible = false;
       this.destroyed = false;
       this.webContents = {
-        once: (ev, fn) => { if (ev === 'did-finish-load') this.onLoad = fn; },
+        once: (ev, fn) => { if (ev === 'did-finish-load') this.onLoad = fn; if (ev === 'page-title-updated') this.onTitle = fn; },
+        on: (ev, fn) => { if (ev === 'page-title-updated') this.onTitle = fn; },
         executeJavaScript: (code) => { this.calls.push(code); return Promise.resolve(); }
       };
       made.push(this);
     }
+    on(ev, fn) { if (ev === 'page-title-updated') this.onTitle = fn; }
+    /** Pretend the page pressed its one button. */
+    press(action) { if (this.onTitle) this.onTitle({}, `cocode-screen:${action}:${this.calls.length}`); }
     setIgnoreMouseEvents(v) { this.calls.push(['ignoreMouse', v]); }
     setAlwaysOnTop(v, level) { this.calls.push(['top', v, level]); }
     setVisibleOnAllWorkspaces(v, o) { this.calls.push(['workspaces', v, o]); }
     setContentProtection(v) { this.calls.push(['protect', v]); }
     setBounds() {}
     loadFile(f) { this.file = f; }
+    loadURL(u) { this.url = u; }
     showInactive() { this.calls.push(['show']); this.visible = true; }
     isVisible() { return this.visible; }
     hide() { this.visible = false; }
@@ -307,23 +312,84 @@ function fakeEsc({ supported = true } = {}) {
   return w;
 }
 
+/**
+ * The main-process session, faked: a real one would touch the profile on disk
+ * and has its own tests (screen-session / screen-access).
+ */
+function fakeScreenControl() {
+  const sc = {
+    stops: [], resumes: 0, pauseWrites: [], yields: [], mode: null, state: null, reason: null, updatedAt: 0,
+    activity: [], activityCalls: 0,
+    session: {
+      stop(reason) { sc.stops.push(reason); sc.state = 'stopped'; sc.reason = reason; return { state: 'stopped', reason }; },
+      resume() { sc.resumes++; sc.state = 'running'; sc.reason = null; return { state: 'running' }; },
+      snapshot() {
+        return sc.mode ? { mode: sc.mode, state: sc.state || 'running', reason: sc.reason || null, updatedAt: sc.updatedAt || 0 } : null;
+      }
+    },
+    yieldSession(reason) {
+      sc.yields.push(reason);
+      sc.state = 'yielded';
+      sc.reason = reason;
+      return { state: 'yielded', reason };
+    },
+    async cursorActivity() {
+      sc.activityCalls++;
+      return sc.activity.length ? sc.activity.shift() : null;
+    },
+    setPaused(v) { sc.pauseWrites.push(v); if (v) sc.session.stop('paused_by_user'); else sc.session.resume(); return v; }
+  };
+  return sc;
+}
+
 /** An indicator wired to fakes. `quiet` skips the heads-up, as for a run that follows another closely. */
-function rig({ settings = {}, supported = true, quiet = false, electronOpts = {}, escOpts = {}, fullscreenWatcher = null, holdEsc = false } = {}) {
+function rig({ settings = {}, supported = true, quiet = false, electronOpts = {}, escOpts = {}, fullscreenWatcher = null, holdEsc = false, screenControl = fakeScreenControl(), guide = undefined, guideFile = '', yieldFile = '', fallbackFile = '' } = {}) {
   const sent = [];
   const e = fakeElectron(electronOpts);
   const esc = fakeEsc(escOpts);
   const clock = { t: 1e12 };
   const ind = new ScreenIndicator({
     electron: e.electron, getSettings: () => ({ screenControl: { indicator: 'auto', ...settings } }), send: (c, p) => sent.push([c, p]),
-    supported, now: () => clock.t, createEscWatcher: esc.create, t: (x) => x,
+    supported, now: () => clock.t, createEscWatcher: esc.create,
+    t: (x, args) => (Array.isArray(args) ? args.reduce((acc, v, i) => acc.split(`{${i}}`).join(String(v)), x) : x),
     createFullscreenWatcher: fullscreenWatcher || (() => ({ start: () => true, stop() {} })),
-    holdEsc
+    holdEsc, screenControl, guide, guideFile, yieldFile, fallbackFile
   });
   if (quiet) ind.lastEnd = clock.t;
-  return { ind, sent, esc, clock, ...e };
+  return { ind, sent, esc, clock, screenControl: screenControl === undefined ? null : screenControl, ...e };
 }
 
+/** Bring the control bar up now instead of after the heads-up (it is armed on a timer). */
+function showBar({ ind, made }) {
+  clearTimeout(ind.controlTimer);
+  ind.controlTimer = null;
+  ind._ensureControlSafely();
+  ind._applyControl();
+  return made.find((w) => w === ind.control);
+}
+
+const barCalls = (w, needle) => w.calls.some((c) => typeof c === 'string' && c.includes(needle));
+
+/** A rig whose session grant is takeover: single Esc yields only there. */
+function takeoverRig(opts = {}) {
+  const screenControl = opts.screenControl || fakeScreenControl();
+  screenControl.mode = 'takeover';
+  return rig({ ...opts, screenControl });
+}
+
+/** What the card's page was last told to show. */
+function cardView(w) {
+  const last = w.calls.filter((c) => typeof c === 'string' && c.includes('setCard(')).pop();
+  return last ? JSON.parse(last.slice(last.indexOf('setCard(') + 8, -1)) : {};
+}
+const barText = (w) => cardView(w).title || '';
+
 const lit = (w) => w.calls.some((c) => typeof c === 'string' && /classList\.toggle\('on',true\)/.test(c));
+/** What the light is doing NOW: the last 'on' class the page was told to set. */
+const lastLit = (w) => {
+  const hits = w.calls.filter((c) => typeof c === 'string' && /classList\.toggle\('on',(?:true|false)\)/.test(c));
+  return hits.length ? /classList\.toggle\('on',true\)/.test(hits[hits.length - 1]) : false;
+};
 const idle = (w, on) => w.calls.some((c) => typeof c === 'string' && new RegExp(`classList\\.toggle\\('idle',${on}\\)`).test(c));
 
 test('the overlay holds still while the model thinks, and moves again for the next action', () => {
@@ -348,7 +414,6 @@ test('the tracker pauses the overlay when the gap between actions gets long', as
   assert.ok(idle(made[0], true), 'the sweep notices the silence and pauses the edge');
   ind.dispose();
 });
-const noticeShown = (w) => w.calls.some((c) => typeof c === 'string' && /classList\.add\('notice'\)/.test(c));
 
 const isBarWin = (w) => w.calls.some((c) => c[0] === 'top' && c[2] === 'status');
 
@@ -493,64 +558,335 @@ test('which conversations are working is part of what the page is told, and foll
   ind.dispose();
 });
 
-test('the first run opens with a notice, and the glow follows a moment later', async () => {
+test('the first run opens with the light and one heads-up, in the card', async () => {
   const { ind, made, esc } = rig({ electronOpts: { withShortcut: true } });
   ind.onNotification('item/started', call('a'));
   const mains = made.filter((w) => !isBarWin(w));
   assert.strictEqual(made.length, process.platform === 'darwin' ? 4 : 2, 'windows exist for the notice');
   made.forEach((w) => w.onLoad());
   const primary = mains[0];
-  assert.ok(noticeShown(primary), 'the notice is on the main display');
-  assert.ok(!noticeShown(mains[1]), 'and only there');
-  assert.ok(!lit(primary), 'the glow has not started yet');
-  assert.ok(primary.calls.some((c) => typeof c === 'string' && c.includes('AI 即将操作你的屏幕')));
-  assert.ok(primary.calls.some((c) => typeof c === 'string' && c.includes('Esc')), 'it says how to stop the glow');
+  assert.ok(lit(primary), 'the light is on at once, so a short task cannot miss it');
   assert.strictEqual(esc.started, 1, 'Esc is watched for the whole run');
-  await new Promise((r) => setTimeout(r, NOTICE_LEAD_MS + 150));
-  assert.ok(lit(primary), 'the glow comes in after the notice');
+  await new Promise((r) => setTimeout(r, 400));
+  assert.ok(ind.control && ind.control.visible, 'the card does not wait for the heads-up: it is the heads-up');
+  let v = cardView(ind.control);
+  assert.deepStrictEqual([v.title, v.detail, v.folded], ['正在后台操作窗口', '双击 Esc 停止屏幕操作', false]);
+  ind._clearNotice();
+  v = cardView(ind.control);
+  assert.deepStrictEqual([v.detail, v.folded], ['正在点击', true], 'then it folds by itself');
+  assert.ok(lit(primary), 'and the light stays on while the run goes on');
   ind.dispose();
 });
 
-test('Esc during the heads-up cancels the glow before it ever appears and switches to the preview', () => {
-  const { ind, made, sent, esc, shortcuts } = rig({ electronOpts: { withShortcut: true } });
+test('a short run still shows the light and lets it fade out before hiding', async () => {
+  const r = rig({ quiet: true });
+  const { ind, made } = r;
+  ind.onNotification('item/started', call('a'));
+  const main = made.find((w) => !isBarWin(w));
+  main.onLoad();
+  assert.ok(lit(main), 'the light is on while the task runs');
+  ind.tracker.reset();
+  assert.strictEqual(main.visible, true, 'the fade-out plays instead of an immediate hide');
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  assert.strictEqual(main.visible, false, 'the window hides after the fade');
+  ind.dispose();
+});
+
+test('user input disconnects takeover: the session yields, the light goes out, and 继续 brings it back', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cocode-yield-'));
+  const yieldFile = path.join(dir, 'screen-yield.json');
+  const sc = fakeScreenControl();
+  sc.mode = 'takeover';
+  const r = rig({ quiet: true, screenControl: sc, yieldFile, holdEsc: true, electronOpts: { withShortcut: true } });
+  const { ind, made, shortcuts } = r;
+  ind.onNotification('item/started', call('a'));
+  const main = made.find((w) => !isBarWin(w));
+  main.onLoad();
+  assert.ok(shortcuts.has('Escape'), 'Esc is held while the agent drives');
+  assert.ok(lit(main));
+
+  fs.writeFileSync(yieldFile, JSON.stringify({ reason: 'user_input', at: Date.now() }));
+  assert.strictEqual(ind._readYieldRequest(), true);
+  assert.deepStrictEqual(sc.yields, ['user_input'], 'the session hears the same reason');
+  assert.strictEqual(ind.screenState, 'yielded');
+  assert.strictEqual(shortcuts.has('Escape'), false, 'the keyboard belongs to the user again');
+  assert.ok(!lastLit(main), 'the operating light goes out with the agent\'s control');
+  const hud = ind.hud;
+  hud.onLoad();
+  assert.strictEqual(hudView(hud).tone, 'yield');
+  assert.ok(hudView(hud).action.includes('你已接管键鼠'), 'the HUD says who took over');
+  const bar = showBar(r);
+  assert.ok(barCalls(bar, '你动键鼠已让行，点击继续'));
+
+  bar.press('resume');
+  assert.strictEqual(ind.screenState, 'running');
+  assert.ok(shortcuts.has('Escape'), '继续 re-arms the shortcut');
+  assert.ok(lastLit(main), 'and the light comes back');
+  fs.rmSync(dir, { recursive: true, force: true });
+  ind.dispose();
+});
+
+test('takeover yields on the first event after an explicitly quiet native stream', async () => {
+  const sc = fakeScreenControl();
+  sc.mode = 'takeover';
+  sc.activity = [
+    { monitorActive: true, lastUserInputAgeMs: null },
+    { monitorActive: true, lastUserInputAgeMs: 7 }
+  ];
+  const r = rig({ quiet: true, screenControl: sc });
+  const { ind } = r;
+  ind.onNotification('item/started', call('a'));
+  await ind._pollUserInput();
+  assert.deepStrictEqual(sc.yields, []);
+  r.clock.t += 100;
+  await ind._pollUserInput();
+  assert.deepStrictEqual(sc.yields, ['user_input']);
+  assert.strictEqual(ind.activityTimer, null);
+  ind.dispose();
+});
+
+test('takeover polls the driver activity and yields on a new physical input in a thinking gap', async () => {
+  const sc = fakeScreenControl();
+  sc.mode = 'takeover';
+  sc.activity = [
+    { x: 10, y: 20, lastUserInputAgeMs: 9000, yieldLatched: false },
+    { x: 10, y: 20, lastUserInputAgeMs: 9400, yieldLatched: false },
+    { x: 10, y: 20, lastUserInputAgeMs: 20, yieldLatched: true }
+  ];
+  const r = rig({ quiet: true, screenControl: sc });
+  const { ind } = r;
+  ind.onNotification('item/started', call('a'));
+  assert.ok(ind.activityTimer, 'takeover with a running screen task polls the quiet cursor activity');
+
+  await ind._pollUserInput();
+  r.clock.t += 500;
+  await ind._pollUserInput();
+  assert.deepStrictEqual(sc.yields, [], 'an unchanged clock and the first baseline are not an input');
+
+  r.clock.t += 500;
+  await ind._pollUserInput();
+  assert.deepStrictEqual(sc.yields, ['user_input'], 'a younger input age disconnects the agent');
+  assert.strictEqual(ind.screenState, 'yielded');
+  assert.strictEqual(ind.activityTimer, null, 'polling stops once control is handed back');
+  ind.dispose();
+});
+
+test('a null activity reading is not an input and reseeds the baseline', async () => {
+  const sc = fakeScreenControl();
+  sc.mode = 'takeover';
+  sc.activity = [
+    { x: 10, y: 20, lastUserInputAgeMs: 9000, yieldLatched: false },
+    { x: 10, y: 20, lastUserInputAgeMs: null, yieldLatched: false },
+    { x: 10, y: 20, lastUserInputAgeMs: 9000, yieldLatched: false },
+    { x: 10, y: 20, lastUserInputAgeMs: 9400, yieldLatched: false },
+    { x: 10, y: 20, lastUserInputAgeMs: 20, yieldLatched: true }
+  ];
+  const r = rig({ quiet: true, screenControl: sc });
+  const { ind } = r;
+  ind.onNotification('item/started', call('a'));
+
+  await ind._pollUserInput();
+  r.clock.t += 500;
+  await ind._pollUserInput();
+  assert.deepStrictEqual(sc.yields, [], 'null is no reading, not an input at 0ms');
+  r.clock.t += 500;
+  await ind._pollUserInput();
+  r.clock.t += 500;
+  await ind._pollUserInput();
+  assert.deepStrictEqual(sc.yields, [], 'the post-null reading is a fresh baseline, not a stale comparison');
+  r.clock.t += 500;
+  await ind._pollUserInput();
+  assert.deepStrictEqual(sc.yields, ['user_input'], 'a younger age after the new baseline is a real input');
+  ind.dispose();
+});
+
+test('an older driver without the activity fields stops the poll instead of spawning forever', async () => {
+  const sc = fakeScreenControl();
+  sc.mode = 'takeover';
+  sc.cursorActivity = async () => ({ supported: false, lastUserInputAgeMs: null });
+  const r = rig({ quiet: true, screenControl: sc });
+  r.ind.onNotification('item/started', call('a'));
+  assert.ok(r.ind.activityTimer);
+  for (let i = 0; i < 5; i++) await r.ind._pollUserInput();
+  assert.strictEqual(r.ind.activityTimer, null, 'five unsupported reads retire the watch');
+  assert.deepStrictEqual(sc.yields, []);
+  r.ind.dispose();
+});
+
+test('the input watch only runs in takeover', () => {
+  const r = rig({ quiet: true });
+  r.ind.onNotification('item/started', call('a'));
+  assert.strictEqual(r.ind.activityTimer, null, 'window-level work has no hands-off contract');
+  r.ind.dispose();
+});
+
+test('turning the grant off ends the glow and the run indicator even if the turn runs on', () => {
+  const sc = fakeScreenControl();
+  sc.mode = 'takeover';
+  const r = rig({ quiet: true, screenControl: sc });
+  r.ind.onNotification('item/started', call('a'));
+  const main = r.made.find((w) => !isBarWin(w));
+  main.onLoad();
+  assert.ok(lit(main));
+  sc.mode = 'off';
+  assert.strictEqual(r.ind._syncFromSession(), false);
+  assert.strictEqual(r.ind.tracker.active, false, 'no screen work is left under a withdrawn grant');
+  assert.ok(!lastLit(main), 'the light goes out with the grant');
+  r.ind.dispose();
+});
+
+test('a stop from outside (the pill or a spoken 停止) takes the bar path: light out, shortcut released', () => {
+  const sc = fakeScreenControl();
+  sc.mode = 'takeover';
+  const r = rig({ quiet: true, screenControl: sc, holdEsc: true, electronOpts: { withShortcut: true } });
+  const { ind, made, shortcuts } = r;
+  ind.onNotification('item/started', call('a'));
+  const main = made.find((w) => !isBarWin(w));
+  main.onLoad();
+  assert.ok(shortcuts.has('Escape'));
+  sc.state = 'stopped';
+  sc.reason = 'stopped_by_user';
+  assert.strictEqual(ind._syncFromSession(), true);
+  assert.strictEqual(ind.screenState, 'stopped');
+  assert.strictEqual(shortcuts.has('Escape'), false, 'the key belongs to the user again');
+  assert.ok(!lastLit(main), 'the light goes out');
+  assert.deepStrictEqual(sc.pauseWrites, [true], 'the relay is told to refuse');
+  const bar = showBar(r);
+  assert.ok(barCalls(bar, '已停止'));
+  ind.dispose();
+});
+
+test('a mode switch clears the double-press window instead of stopping the new mode', () => {
+  const sc = fakeScreenControl();
+  sc.mode = 'window';
+  const r = rig({ quiet: true, holdEsc: true, electronOpts: { withShortcut: true }, screenControl: sc });
+  const { ind, shortcuts, clock, sent } = r;
+  ind.onNotification('item/started', call('a'));
+  shortcuts.get('Escape')();
+  assert.strictEqual(ind.screenState, 'running');
+  clock.t += 300;
+  sc.mode = 'takeover';
+  ind._syncFromSession();
+  shortcuts.get('Escape')();
+  assert.ok(!sent.some(([c]) => c === 'screen:force-stop'), 'the second press belongs to a new mode, not a double press');
+  assert.strictEqual(ind.screenState, 'yielded');
+  assert.deepStrictEqual(sc.yields, ['user_esc']);
+  ind.dispose();
+});
+
+test('a stale yield request is ignored after a newer grant or resume', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cocode-yield-stale-'));
+  const yieldFile = path.join(dir, 'screen-yield.json');
+  const sc = fakeScreenControl();
+  sc.mode = 'takeover';
+  sc.updatedAt = 2000;
+  const r = rig({ quiet: true, screenControl: sc, yieldFile });
+  r.ind.onNotification('item/started', call('a'));
+  fs.writeFileSync(yieldFile, JSON.stringify({ reason: 'user_input', at: 1000 }));
+  assert.strictEqual(r.ind._readYieldRequest(), false, 'the session already moved past this request');
+  assert.deepStrictEqual(sc.yields, []);
+  r.ind.dispose();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('window mode never yields: one Esc does nothing, two stop the task', () => {
+  const r = rig({ holdEsc: true, electronOpts: { withShortcut: true } });
+  const { ind, made, shortcuts, clock, screenControl, sent } = r;
+  ind.onNotification('item/started', call('a'));
+  made.filter((w) => !isBarWin(w)).forEach((w) => w.onLoad());
+  const card = showBar(r);
+  assert.strictEqual(cardView(card).detail, '双击 Esc 停止屏幕操作', 'window mode promises only the double-press stop, not a yield');
+  shortcuts.get('Escape')();
+  assert.strictEqual(ind.screenState, 'running', 'one Esc does not hand control back in window mode');
+  assert.deepStrictEqual(screenControl.yields, []);
+  assert.ok(shortcuts.has('Escape'), 'the shortcut stays held so the second press can stop');
+  clock.t += 300;
+  shortcuts.get('Escape')();
+  assert.ok(sent.some(([c, p]) => c === 'screen:force-stop' && p.paused === true), 'the double press still stops');
+  assert.strictEqual(ind.screenState, 'stopped');
+  assert.deepStrictEqual(screenControl.yields, [], 'window mode never enters yielded');
+  ind.dispose();
+});
+
+test('Esc during the heads-up hands the key back, and the light stays as it was', () => {
+  const r = takeoverRig({ electronOpts: { withShortcut: true } });
+  const { ind, made, sent, shortcuts } = r;
   ind.onNotification('item/started', call('a'));
   made.forEach((w) => w.onLoad());
-  assert.ok(shortcuts.has('Escape'), 'for these few seconds Esc is also a shortcut, so the promise holds everywhere');
+  assert.strictEqual(hudView(ind.hud).action, '按 Esc 让行，双击 Esc 停止', 'the HUD says how to take it back');
+  assert.ok(shortcuts.has('Escape'), 'the heads-up held Esc, so its promise holds everywhere');
   shortcuts.get('Escape')();
-  assert.strictEqual(shortcuts.has('Escape'), false, 'and it is given back at once');
-  assert.ok(!made.some(lit), 'the glow never showed');
-  assert.deepStrictEqual(sent[sent.length - 1][1], { active: true, glow: false, pip: true, threads: ['t1'] });
-  assert.ok(made[0].calls.some((c) => typeof c === 'string' && c.includes('已改用画中画')), 'one short line says what happened');
-  assert.ok(esc.stopped >= 1, 'no need to keep watching');
+  assert.strictEqual(shortcuts.has('Escape'), false, 'the first press gives Esc back, so the user\'s own app receives it');
+  assert.strictEqual(ind.screenState, 'yielded', 'a yield, not a pause');
+  assert.deepStrictEqual(sent[sent.length - 1][1], { active: true, glow: true, pip: false, threads: ['t1'] },
+    'nothing about the grant or the preview changes');
+  const bar = showBar(r);
+  assert.ok(bar && bar.visible, 'the control bar takes over from the heads-up');
+  assert.ok(barCalls(bar, '已让行，点击继续'));
   ind.dispose();
 });
-
-test('Esc while the glow is on (seen by the watcher) drops it and shows the preview', async () => {
-  const { ind, made, sent, esc } = rig({ quiet: true });
+test('Esc while the light is up (seen by the watcher) is still only a yield', () => {
+  const r = takeoverRig({ quiet: true });
+  const { ind, made, sent, esc } = r;
   ind.onNotification('item/started', call('a'));
   made.forEach((w) => w.onLoad());
   assert.ok(lit(made[0]));
   esc.onEsc();
-  const last = made[0].calls.filter((c) => typeof c === 'string').pop();
-  assert.ok(/classList\.toggle\('on',false\)/.test(last), 'the light fades out');
-  assert.deepStrictEqual(sent[sent.length - 1][1], { active: true, glow: false, pip: true, threads: ['t1'] });
+  assert.ok(lit(made[0]), 'the light stays: hiding the preview is its own setting, not part of yielding');
+  assert.strictEqual(ind.screenState, 'yielded');
+  assert.deepStrictEqual(sent[sent.length - 1][1], { active: true, glow: true, pip: false, threads: ['t1'] });
+  assert.ok(!sent.some(([c]) => c === 'screen:force-stop'), 'a yield is not a stop');
+  ind.dispose();
+});
+test('two Esc within a second stop the task through the session; one alone does not', () => {
+  const r = takeoverRig({ quiet: true });
+  const { ind, sent, esc, clock, screenControl } = r;
+  esc.onEsc();
+  assert.strictEqual(sent.length, 0, 'Esc with nothing running does nothing');
+  ind.onNotification('item/started', call('a'));
+  esc.onEsc();
+  assert.ok(!sent.some(([c]) => c === 'screen:force-stop'), 'one press only yields');
+  clock.t += 400;
+  esc.onEsc();
+  const stopped = sent.find(([c]) => c === 'screen:force-stop');
+  assert.ok(stopped, 'the second press inside a second stops');
+  assert.strictEqual(stopped[1].paused, true);
+  assert.deepStrictEqual(screenControl.stops, ['paused_by_user', 'stopped_by_user'],
+    'the session stops, and the reason the user sees is the last one written');
+  assert.deepStrictEqual(screenControl.pauseWrites, [true], 'the relay is told to refuse');
+  const indicator = sent.filter(([c]) => c === 'screen:indicator').pop()[1];
+  assert.deepStrictEqual({ glow: indicator.glow, pip: indicator.pip }, { glow: false, pip: false },
+    'the light goes; there is no grant change, so nothing falls back to the preview');
+  assert.strictEqual(ind.screenState, 'stopped');
   ind.dispose();
 });
 
-test('Esc does nothing when nothing is running, and only counts once per run', () => {
-  const { ind, sent, esc } = rig({ quiet: true });
-  esc.onEsc();
-  assert.strictEqual(sent.length, 0);
+test('a second press outside the window starts a new yield instead of stopping', () => {
+  const r = takeoverRig({ quiet: true });
+  const { ind, esc, clock, screenControl } = r;
   ind.onNotification('item/started', call('a'));
-  const before = sent.length;
   esc.onEsc();
+  clock.t += 1200;
   esc.onEsc();
-  assert.strictEqual(sent.length - before, 1, 'the second press changes nothing');
+  assert.deepStrictEqual(screenControl.stops, [], '1 second is the whole window');
+  assert.strictEqual(ind.screenState, 'yielded');
+  ind.dispose();
+});
+
+test('one press seen by both the shortcut and the watcher is not a double press', () => {
+  const r = takeoverRig({ quiet: true, holdEsc: true, electronOpts: { withShortcut: true } });
+  const { ind, shortcuts, esc, clock, screenControl } = r;
+  ind.onNotification('item/started', call('a'));
+  shortcuts.get('Escape')();
+  clock.t += 20;
+  esc.onEsc();
+  assert.deepStrictEqual(screenControl.stops, [], 'the same physical press must not stop the run');
+  assert.strictEqual(ind.screenState, 'yielded');
   ind.dispose();
 });
 
 test('the preview takes over only for the run in which Esc was pressed', () => {
-  const { ind, sent, esc, clock } = rig({ quiet: true });
+  const { ind, sent, esc, clock } = takeoverRig({ quiet: true });
   ind.onNotification('item/started', call('a'));
   esc.onEsc();
   ind.onNotification('turn/completed', { threadId: 't1' });
@@ -566,7 +902,7 @@ test('a run soon after the last one gets no second notice', () => {
   const { ind, made } = rig({ quiet: true });
   ind.onNotification('item/started', call('a'));
   made.forEach((w) => w.onLoad());
-  assert.ok(!noticeShown(made[0]));
+  assert.strictEqual(ind.notice, null);
   assert.ok(lit(made[0]), 'straight to the glow');
   ind.dispose();
 });
@@ -579,23 +915,26 @@ test('the notice is gone after five seconds at most, and Esc is released with it
   assert.ok(shortcuts.has('Escape'));
   ind._clearNotice();
   assert.strictEqual(shortcuts.has('Escape'), false);
-  assert.ok(made[0].calls.filter((c) => typeof c === 'string').pop().includes("classList.remove('notice')"));
+  assert.strictEqual(ind.notice, null);
   ind.dispose();
 });
 
-test('macOS holds Esc for as long as the glow is up, and the first press ends it', () => {
-  const { ind, made, sent, esc, shortcuts } = rig({ holdEsc: true, electronOpts: { withShortcut: true } });
+test('macOS holds Esc while the light is up, and the first press gives it back', () => {
+  const r = takeoverRig({ holdEsc: true, electronOpts: { withShortcut: true } });
+  const { ind, made, sent, esc, shortcuts } = r;
   ind.onNotification('item/started', call('a'));
   made.forEach((w) => w.onLoad());
   assert.strictEqual(esc.started, 0, 'no key-state polling: it needs Input Monitoring and never saw Esc');
   ind._clearNotice();
   assert.ok(shortcuts.has('Escape'), 'still held after the notice, so the on-screen promise holds');
   shortcuts.get('Escape')();
-  assert.strictEqual(shortcuts.has('Escape'), false, 'given back at the first press');
-  assert.deepStrictEqual(sent[sent.length - 1][1], { active: true, glow: false, pip: true, threads: ['t1'] });
+  assert.strictEqual(shortcuts.has('Escape'), false, 'the press releases it at once: the app underneath needs Esc');
+  assert.strictEqual(ind.screenState, 'yielded');
+  assert.deepStrictEqual(sent[sent.length - 1][1], { active: true, glow: true, pip: false, threads: ['t1'] });
+  const bar = showBar(r);
+  assert.ok(barCalls(bar, '已让行，点击继续'), 'the bar is the way back, since a second press cannot be seen here');
   ind.dispose();
 });
-
 test('macOS releases Esc when the run ends, and also for a quiet follow-up run', () => {
   const { ind, made, shortcuts } = rig({ holdEsc: true, quiet: true, electronOpts: { withShortcut: true } });
   ind.onNotification('item/started', call('a'));
@@ -685,11 +1024,263 @@ test('without Screen Recording on macOS the preview keeps the screenshots', asyn
   ind.dispose();
 });
 
-test('without the glow there is no notice and no Esc to watch', () => {
-  const { ind, made, esc } = rig({ settings: { indicator: 'pip' } });
+test('without the glow there is no notice and no Esc to watch, only the preview and its bar', () => {
+  const { ind, esc } = rig({ settings: { indicator: 'pip' } });
   ind.onNotification('item/started', call('a'));
-  assert.strictEqual(made.length, 0);
-  assert.strictEqual(esc.started, 0);
+  assert.strictEqual(ind.mode.glow, false);
+  assert.ok(ind.mode.pip, 'the preview is what shows');
+  assert.strictEqual(esc.started, 0, 'with no shortcut there is nothing to watch');
+  ind.dispose();
+});
+heading('\nscreen indicator: the control bar and the stop\n');
+
+test('the bar is there for the whole run, with a stop button that stops the task', () => {
+  const r = rig({ quiet: true });
+  const { ind, sent, screenControl } = r;
+  ind.onNotification('item/started', call('a'));
+  const bar = showBar(r);
+  assert.strictEqual(bar.visible, true, 'a run under way always has its stop on screen');
+  assert.ok(barCalls(bar, '"正在操作窗口"'));
+  assert.ok(barCalls(bar, '"停止"'), 'the button says what it does');
+  assert.strictEqual(ind.owns(bar), true, 'it is our window, never mistaken for the app being driven');
+  assert.ok(!bar.calls.some((c) => c[0] === 'ignoreMouse'), 'unlike the glow, it takes the mouse it needs');
+  bar.press('stop');
+  assert.ok(sent.some(([c, p]) => c === 'screen:force-stop' && p.paused === true), 'the renderer hears it too');
+  assert.deepStrictEqual(screenControl.pauseWrites, [true], 'the relay now refuses, without losing the mode');
+  assert.strictEqual(screenControl.stops[screenControl.stops.length - 1], 'stopped_by_user');
+  assert.strictEqual(ind.screenState, 'stopped');
+  assert.ok(barCalls(bar, '"已停止"'), 'the bar says it stopped');
+  assert.ok(barCalls(bar, '"继续屏幕操作"'), 'and keeps the way back');
+  ind.dispose();
+});
+
+test('the bar says whole-screen fallback while window mode borrows the screen', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cocode-fallback-bar-'));
+  const fallbackFile = path.join(dir, 'screen-fallback.json');
+  try {
+    fs.writeFileSync(fallbackFile, JSON.stringify({ active: true, until: 1e12 + 60000, code: 'window_gone', at: 1e12 }));
+    const r = rig({ quiet: true, fallbackFile });
+    r.ind.onNotification('item/started', {
+      threadId: 't1',
+      item: { type: 'mcpToolCall', server: 'cua-driver', tool: 'get_window_state', id: 'w1', arguments: { pid: 42, window_id: 7, app_name: '微信' } }
+    });
+    const bar = showBar(r);
+    assert.deepStrictEqual([barText(bar), cardView(bar).detail], ['正在操作 微信', '窗口级 · 全屏兜底'], 'the bar says the screen is borrowed, not taken over');
+
+    fs.writeFileSync(fallbackFile, JSON.stringify({ active: true, until: 1e12 - 1000, code: 'window_gone', at: 1e12 }));
+    r.ind.desktopFallback = null;
+    r.ind._applyControl();
+    assert.strictEqual(cardView(bar).detail, '正在查看窗口', 'an expired fallback is just window mode again');
+    r.ind.dispose();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the bar says window mode or takeover mode, and the two read differently', () => {
+  const windowRun = rig({ quiet: true });
+  windowRun.ind.onNotification('item/started', {
+    threadId: 't1',
+    item: { type: 'mcpToolCall', server: 'cua-driver', tool: 'get_window_state', id: 'w1', arguments: { pid: 42, window_id: 7, app_name: '微信' } }
+  });
+  const windowBar = showBar(windowRun);
+  const windowText = barText(windowBar);
+  assert.strictEqual(windowText, '正在操作 微信', 'a window call says window mode and names the app');
+  windowRun.ind.dispose();
+
+  const takeoverRun = rig({ quiet: true });
+  takeoverRun.ind.onNotification('item/started', {
+    threadId: 't1',
+    item: { type: 'mcpToolCall', server: 'cua-driver', tool: 'get_desktop_state', id: 'd1', arguments: { display_id: 1 } }
+  });
+  const takeoverBar = showBar(takeoverRun);
+  const takeoverText = barText(takeoverBar);
+  assert.strictEqual(takeoverText, '接管中', 'a desktop call says takeover');
+  assert.notStrictEqual(windowText, takeoverText, 'the two modes must not read as the same thing');
+  takeoverRun.ind.dispose();
+});
+
+test('the bar follows the latest call: desktop scope, display ids and apps reported by results', () => {
+  const r = rig({ quiet: true });
+  const { ind, made } = r;
+  const started = (id, tool, args) => ({ threadId: 't1', item: { type: 'mcpToolCall', server: 'cua-driver', tool, id, arguments: args } });
+  const completed = (id, tool, args, result) => ({ threadId: 't1', item: { type: 'mcpToolCall', server: 'cua-driver', tool, id, arguments: args, status: 'completed', result } });
+
+  ind.onNotification('item/started', started('w1', 'click', { pid: 42, window_id: 7, target: { app: '微信' } }));
+  const bar = showBar(r);
+  assert.strictEqual(barText(bar), '正在操作 微信', 'target.app names the app');
+
+  ind.onNotification('item/completed', completed('w2', 'get_window_state', { pid: 42, window_id: 7 }, {
+    structuredContent: { app_name: '备忘录' }
+  }));
+  assert.strictEqual(barText(bar), '正在操作 备忘录', 'the tool result can name the app');
+
+  ind.onNotification('item/started', started('d1', 'click', { scope: 'desktop', x: 10, y: 20 }));
+  assert.strictEqual(barText(bar), '接管中', 'scope:"desktop" is takeover mode');
+
+  ind.onNotification('item/started', started('d2', 'click', { display_id: 2, x: 10, y: 20 }));
+  assert.strictEqual(barText(bar), '接管中', 'a display id is takeover mode');
+
+  ind.onNotification('item/started', started('d3', 'run_steps', {
+    steps: [{ tool: 'click', args: { pid: 42, window_id: 7 } }, { get_desktop_state: {} }]
+  }));
+  assert.strictEqual(barText(bar), '接管中', 'a batch that reads the desktop runs in takeover mode');
+
+  ind.onNotification('item/started', started('w3', 'get_window_state', { pid: 42, window_id: 7, app: 'Notes' }));
+  assert.strictEqual(barText(bar), '正在操作 Notes', 'a window call goes back to window mode');
+  assert.ok(made.includes(bar));
+  ind.dispose();
+});
+
+test('the card folds and opens by hand, and opens itself when there is something to say', () => {
+  const r = rig({ quiet: true });
+  const { ind, clock } = r;
+  ind.onNotification('item/started', call('a'));
+  const card = showBar(r);
+  const folded = () => cardView(card).folded;
+  assert.strictEqual(folded(), true, 'a follow-up run starts small');
+  assert.strictEqual(cardView(card).action, 'stop', 'the stop is there in both shapes');
+  card.press('unfold');
+  assert.strictEqual(folded(), false);
+  ind.onNotification('item/started', call('b'));
+  assert.strictEqual(folded(), false, 'the next action does not fold what the user opened');
+  card.press('fold');
+  assert.strictEqual(folded(), true);
+  ind._onEsc();
+  assert.deepStrictEqual([folded(), cardView(card).detail], [false, '再按一次 Esc 停止']);
+  clock.t += 1100;
+  ind._applyControl();
+  assert.strictEqual(folded(), true, 'and back to the user\'s choice');
+  card.press('stop');
+  assert.deepStrictEqual([folded(), cardView(card).title], [false, '已停止'], 'a stop is always spelled out');
+  card.press('fold');
+  assert.strictEqual(folded(), true, 'even then it can be put away');
+  ind.dispose();
+});
+
+test('clicks beside the card go through; on it, or when in doubt, they do not', () => {
+  const r = rig({ quiet: true });
+  const { ind, electron } = r;
+  let point = { x: 0, y: 0 };
+  electron.screen.getCursorScreenPoint = () => point;
+  ind.onNotification('item/started', call('a'));
+  const card = showBar(r);
+  const through = () => { const c = card.calls.filter((x) => Array.isArray(x) && x[0] === 'ignoreMouse').at(-1); return Boolean(c && c[1]); };
+  assert.strictEqual(through(), false, 'before the page has said where the card is');
+  const { x, y } = card.opts;
+  card.onTitle({}, 'cocode-screen:area:290,24,86,48:1');
+  assert.strictEqual(through(), true);
+  point = { x: x + 300, y: y + 40 };
+  ind._trackControlPointer();
+  assert.strictEqual(through(), false);
+  point = { x: x + 100, y: y + 40 };
+  ind._trackControlPointer();
+  assert.strictEqual(through(), true);
+  ind.dispose();
+  assert.strictEqual(ind.controlPointerTimer, null, 'nothing is polled once the card is gone');
+});
+
+test('the card stays clear of the desktop preview in the same corner', () => {
+  const r = rig({ quiet: true, settings: { indicator: 'pip' } });
+  r.ind.onNotification('item/started', call('a'));
+  const at = { x: 1014, y: 644, width: 432, height: 288 };
+  r.ind.pipWindow.getBounds = () => at;
+  const b = r.ind._controlLayout();
+  assert.ok(b.y + b.height <= at.y, 'the stop button is never under the preview');
+  r.ind.dispose();
+});
+
+test('a stop in preview-only mode does not build a light it never had', () => {
+  const r = rig({ quiet: true, settings: { indicator: 'pip' } });
+  const { ind } = r;
+  ind.onNotification('item/started', call('a'));
+  const bar = showBar(r);
+  bar.press('stop');
+  assert.strictEqual(ind.screenState, 'stopped');
+  assert.strictEqual(ind.glowWindows.size, 0, 'no glow window is created just to hide it');
+  ind.dispose();
+});
+
+test('a stop drops what was queued, and gives the keyboard back', async () => {
+  const r = rig({ quiet: true, holdEsc: true, electronOpts: { withShortcut: true } });
+  const { ind, shortcuts, made } = r;
+  ind.onNotification('item/started', call('a'));
+  made.forEach((w) => w.onLoad());
+  const bar = showBar(r);
+  assert.ok(shortcuts.has('Escape'), 'the run was holding Esc');
+  let fired = 0;
+  ind.noticeTimer = setTimeout(() => { fired++; }, 40);
+  ind.leadTimer = setTimeout(() => { fired++; }, 40);
+  ind.escBypassTimer = setTimeout(() => { fired++; }, 40);
+  ind.doubleEscTimer = setTimeout(() => { fired++; }, 40);
+  bar.press('stop');
+  assert.strictEqual(ind.noticeTimer, null);
+  assert.strictEqual(ind.leadTimer, null);
+  assert.strictEqual(ind.escBypassTimer, null);
+  assert.strictEqual(ind.doubleEscTimer, null);
+  assert.strictEqual(shortcuts.has('Escape'), false, 'the key belongs to the user again');
+  await new Promise((resolve) => setTimeout(resolve, 90));
+  assert.strictEqual(fired, 0, 'nothing that was queued may run after a stop');
+  ind.dispose();
+});
+
+test('continuing after a stop clears the pause and leaves the grant as it was', () => {
+  const r = rig({ quiet: true });
+  const { ind, screenControl, esc, clock } = r;
+  ind.onNotification('item/started', call('a'));
+  const bar = showBar(r);
+  bar.press('stop');
+  assert.strictEqual(ind.screenState, 'stopped');
+  clock.t += 200;
+  bar.press('resume');
+  assert.strictEqual(ind.screenState, 'stopped', 'the second click of a double click does not undo the stop');
+  assert.deepStrictEqual(screenControl.pauseWrites, [true]);
+  clock.t += 1000;
+  bar.press('resume');
+  assert.ok(esc.started >= 2, 'the quiet watcher is started again after a stop released it');
+  assert.deepStrictEqual(screenControl.pauseWrites, [true, false], 'the pause file is cleared');
+  assert.strictEqual(screenControl.resumes, 1, 'and the session runs again');
+  assert.strictEqual(ind.screenState, 'running');
+  assert.ok(barCalls(bar, '"正在操作窗口"'), 'the bar goes back to offering the stop');
+  assert.strictEqual(ind.owns(bar), true, 'still our window');
+  ind.dispose();
+});
+
+test('after a yield the bar offers the way back, and pressing it resumes', () => {
+  const r = takeoverRig({ quiet: true, holdEsc: true, electronOpts: { withShortcut: true } });
+  const { ind, shortcuts, screenControl } = r;
+  ind.onNotification('item/started', call('a'));
+  ind._onEsc();
+  assert.strictEqual(ind.screenState, 'yielded');
+  assert.strictEqual(shortcuts.has('Escape'), false);
+  const bar = showBar(r);
+  assert.ok(barCalls(bar, '"已让行，点击继续"'));
+  bar.press('resume');
+  assert.strictEqual(ind.screenState, 'running');
+  assert.ok(!screenControl.pauseWrites.includes(true), 'a yield never paused anything');
+  assert.ok(shortcuts.has('Escape'), 'the shortcut is held again');
+  ind.dispose();
+});
+
+test('the relay can still borrow Esc for the one press it sends to an app', async () => {
+  const r = rig({ holdEsc: true, electronOpts: { withShortcut: true } });
+  const { ind, shortcuts } = r;
+  ind.onNotification('item/started', call('a'));
+  assert.ok(shortcuts.has('Escape'));
+  ind._bypassEscOnce();
+  assert.strictEqual(shortcuts.has('Escape'), false, 'the AI\'s own Esc reaches the app it is driving');
+  await new Promise((resolve) => setTimeout(resolve, 760));
+  assert.ok(shortcuts.has('Escape'), 'and the shortcut comes back while the run still wants it');
+  ind.dispose();
+});
+
+test('a stop also releases the borrowed Esc and does not take it back', async () => {
+  const { ind, shortcuts } = rig({ holdEsc: true, electronOpts: { withShortcut: true } });
+  ind.onNotification('item/started', call('a'));
+  ind._bypassEscOnce();
+  ind.stopScreen('stopped_by_user');
+  await new Promise((resolve) => setTimeout(resolve, 760));
+  assert.strictEqual(shortcuts.has('Escape'), false, 'a queued bypass must not re-arm the key after a stop');
   ind.dispose();
 });
 
@@ -924,7 +1515,7 @@ test('the glow page cannot take input or run anything', () => {
   assert.ok(!/\son[a-z]+\s*=/i.test(html), 'no inline event handlers');
   assert.ok(!/\brequire\(|\bprocess\./.test(js), 'the page script stays in the sandbox');
   assert.ok(!/\brequire\(|\bprocess\./.test(read('src/shared/glow-motion.js')), 'and so does the motion it loads');
-  assert.ok(/prefers-reduced-motion/.test(html));
+  assert.ok(/prefers-reduced-motion/.test(read('src/renderer/glow.js')));
   assert.ok(/reduce\.matches/.test(js), 'reduced motion keeps the band still');
 });
 
@@ -1057,7 +1648,543 @@ test('the glow page loads the shared motion before its own script', () => {
   const motion = html.indexOf('src="../shared/glow-motion.js"');
   assert.ok(motion > 0 && motion < html.indexOf('src="glow.js"'));
   const keyframes = [...html.matchAll(/@keyframes ([\w-]+)/g)].map((m) => m[1]);
-  assert.deepStrictEqual(keyframes, ['notice-life'], 'no CSS animation left on the light to fight the frames glow.js writes');
+  assert.deepStrictEqual(keyframes, [], 'no CSS animation left on the light to fight the frames glow.js writes');
+});
+
+
+heading('\nscreen indicator: the takeover HUD at the top of the screen\n');
+
+/** The latest view the HUD page was told to show. */
+function hudView(w) {
+  const calls = w.calls.filter((c) => typeof c === 'string' && c.includes('setHud('));
+  for (let i = calls.length - 1; i >= 0; i--) {
+    const m = /setHud\((\{.*\})\)/.exec(calls[i]);
+    if (!m) continue;
+    try { return JSON.parse(m[1]); } catch (_) {}
+  }
+  return null;
+}
+
+test('takeover shows a click-through HUD with the current action at the top of the screen', () => {
+  const sc = fakeScreenControl();
+  sc.mode = 'takeover';
+  const r = rig({ quiet: true, screenControl: sc });
+  r.ind.onNotification('item/started', {
+    threadId: 't1',
+    item: { type: 'mcpToolCall', server: 'cua-driver', tool: 'click', id: 'h1', arguments: { scope: 'desktop', x: 10, y: 20, app: '微信' } }
+  });
+  const hud = r.ind.hud;
+  assert.ok(hud, 'a takeover run gets the top HUD');
+  assert.notStrictEqual(hud, r.ind.control, 'separate from the stop bar');
+  assert.strictEqual(hud.opts.focusable, false, 'it never takes keyboard focus');
+  assert.ok(hud.calls.some((c) => Array.isArray(c) && c[0] === 'ignoreMouse' && c[1] === true), 'never blocks the pointer');
+  assert.ok(hud.calls.some((c) => Array.isArray(c) && c[0] === 'workspaces' && c[1] === true));
+  assert.strictEqual(hud.visible, true);
+  assert.ok(hud.calls.some((c) => Array.isArray(c) && c[0] === 'protect' && c[1] === true), 'kept out of captures');
+  assert.strictEqual(hud.opts.y, 34, 'the window starts right under the menu bar; the page leaves the gap above the pill');
+  assert.strictEqual(hud.opts.x, Math.round((1470 - 760) / 2), 'centred on the display');
+  hud.onLoad();
+  const view = hudView(hud);
+  assert.strictEqual(view.modeLabel, 'AI 正在接管你的电脑');
+  assert.strictEqual(view.action, '正在点击 · 微信');
+  assert.strictEqual(view.voiceActive, false);
+  assert.strictEqual(r.ind.owns(hud), true);
+  r.ind.dispose();
+});
+
+test('no HUD in window mode; takeover keeps it even for a window-scoped call', () => {
+  const win = rig({ quiet: true });
+  win.ind.onNotification('item/started', {
+    threadId: 't1',
+    item: { type: 'mcpToolCall', server: 'cua-driver', tool: 'click', id: 'h2', arguments: { pid: 42, window_id: 7, x: 1, y: 2, app_name: '微信' } }
+  });
+  assert.strictEqual(win.ind.hud, null, 'window mode keeps only the glow and stop bar');
+  win.ind.dispose();
+
+  const sc = fakeScreenControl();
+  sc.mode = 'takeover';
+  const take = rig({ quiet: true, screenControl: sc });
+  take.ind.onNotification('item/started', {
+    threadId: 't1',
+    item: { type: 'mcpToolCall', server: 'cua-driver', tool: 'get_window_state', id: 'h3', arguments: { pid: 42, window_id: 7, app_name: '备忘录' } }
+  });
+  assert.ok(take.ind.hud && take.ind.hud.visible, 'takeover keeps the HUD even when the latest call names one window');
+  take.ind.hud.onLoad();
+  assert.strictEqual(hudView(take.ind.hud).action, '正在查看窗口 · 备忘录');
+  take.ind.dispose();
+});
+
+test('the HUD follows the display_id the latest call names, and returns to primary without one', () => {
+  const sc = fakeScreenControl();
+  sc.mode = 'takeover';
+  const r = rig({ quiet: true, screenControl: sc });
+  const started = (id, tool, args) => ({ threadId: 't1', item: { type: 'mcpToolCall', server: 'cua-driver', tool, id, arguments: args } });
+  r.ind.onNotification('item/started', started('md1', 'get_desktop_state', { display_id: 2 }));
+  assert.strictEqual(r.ind.hudBounds, '2050,25,760,264', 'centred on display 2 (x=1470 + (1920-760)/2)');
+  r.ind._ensureControlSafely();
+  r.ind._applyControl();
+  assert.strictEqual(r.ind.controlBounds, '2990,984,400,96', 'the stop bar moves to the target display too (bottom-right)');
+  r.ind.onNotification('item/started', started('md2', 'run_steps', { steps: [{ click: { display_id: 1, x: 1, y: 2 } }] }));
+  assert.strictEqual(r.ind.hudBounds, '355,34,760,264', 'display 1 is the fake primary (0 + (1470-760)/2, workArea.y 34)');
+  assert.strictEqual(r.ind.controlBounds, '1070,860,400,96', 'the stop bar follows back to the primary display');
+  r.ind.onNotification('item/started', started('md3', 'click', { pid: 42, window_id: 7, x: 1, y: 2 }));
+  assert.strictEqual(r.ind.hudBounds, '355,34,760,264', 'a call without a display falls back to the primary display');
+  r.ind.dispose();
+});
+
+test('the dictation line appears under the action and clears when recording ends', () => {
+  const sc = fakeScreenControl();
+  sc.mode = 'takeover';
+  const r = rig({ quiet: true, screenControl: sc });
+  r.ind.onNotification('item/started', {
+    threadId: 't1',
+    item: { type: 'mcpToolCall', server: 'cua-driver', tool: 'type_text', id: 'h4', arguments: { scope: 'desktop', text: 'hi', app: '备忘录' } }
+  });
+  const hud = r.ind.hud;
+  hud.onLoad();
+  assert.strictEqual(hudView(hud).action, '正在输入文字 · 备忘录');
+  r.ind.setVoiceHud({ active: true, text: '' });
+  assert.strictEqual(hudView(hud).voiceActive, true);
+  assert.strictEqual(hudView(hud).voiceText, '正在聆听…');
+  r.ind.setVoiceHud({ active: true, text: '帮我打开微信' });
+  assert.strictEqual(hudView(hud).voiceActive, true);
+  assert.strictEqual(hudView(hud).voiceText, '帮我打开微信');
+  r.ind.setVoiceHud({ active: false, text: '' });
+  assert.strictEqual(hudView(hud).voiceActive, false);
+  r.ind.dispose();
+});
+
+/** Did the page get told to fold up since its last update? */
+const folded = (w) => {
+  const calls = w.calls.filter((c) => typeof c === 'string' && /setHud\(|hudLeave\(/.test(c));
+  return calls.length > 0 && calls[calls.length - 1].includes('hudLeave(');
+};
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test('the dictation line comes through the shared reporter, and voice keeps the HUD up after the run', async () => {
+  const sc = fakeScreenControl();
+  sc.mode = 'takeover';
+  const r = rig({ quiet: true, screenControl: sc });
+  r.ind.onNotification('item/started', {
+    threadId: 't1',
+    item: { type: 'mcpToolCall', server: 'cua-driver', tool: 'get_desktop_state', id: 'h5', arguments: {} }
+  });
+  const hud = r.ind.hud;
+  hud.onLoad();
+  require('../src/main/screen-indicator.cjs').reportVoiceHud({ active: true, text: '向下滚动' });
+  assert.strictEqual(hudView(hud).voiceText, '向下滚动');
+  r.ind.setVoiceHud({ active: false, text: '' });
+
+  r.ind._yield();
+  assert.strictEqual(hudView(hud).tone, 'yield');
+  assert.ok(hudView(hud).action.includes('已让行'));
+  r.ind.stopScreen('stopped_by_user');
+  assert.strictEqual(hudView(hud).tone, 'stop');
+  assert.strictEqual(hudView(hud).action, '已停止');
+  r.ind.tracker.reset();
+  assert.strictEqual(r.ind.tracker.active, false);
+  assert.strictEqual(folded(hud), false, 'it waits a moment: the next sentence may be about to start');
+  await wait(800);
+  assert.strictEqual(folded(hud), true, 'then the pill folds up');
+  assert.strictEqual(hud.visible, true, 'on screen until it has');
+  await wait(500);
+  assert.strictEqual(hud.visible, false, 'nothing is showing and nobody is dictating: the HUD goes away with the run');
+
+  r.ind.setVoiceHud({ active: true, text: '打开微信' });
+  assert.strictEqual(hud.visible, true, 'dictation alone keeps the takeover HUD visible');
+  assert.strictEqual(folded(hud), false, 'and opens the pill again');
+  r.ind.setVoiceHud({ active: false, text: '' });
+  await wait(300);
+  r.ind.setVoiceHud({ active: true, text: '' });
+  await wait(600);
+  assert.strictEqual(folded(hud), false, 'a pause between two sentences does not close it');
+  r.ind.setVoiceHud({ active: false, text: '' });
+  await wait(1300);
+  assert.strictEqual(hud.visible, false);
+  assert.strictEqual(r.ind.tracker.active, false);
+  r.ind.dispose();
+});
+
+test('withdrawing the grant folds the HUD without waiting, a full-screen app hides it at once', async () => {
+  const watch = {};
+  const sc = fakeScreenControl();
+  sc.mode = 'takeover';
+  const r = rig({ quiet: true, screenControl: sc, fullscreenWatcher: (opts) => { watch.onChange = opts.onChange; return { start: () => true, stop() {} }; } });
+  r.ind.onNotification('item/started', {
+    threadId: 't1',
+    item: { type: 'mcpToolCall', server: 'cua-driver', tool: 'click', id: 'g1', arguments: { scope: 'desktop', x: 1, y: 2 } }
+  });
+  const hud = r.ind.hud;
+  hud.onLoad();
+  watch.onChange(true);
+  assert.strictEqual(hud.visible, false, 'nothing is drawn over a full-screen app, not even a farewell');
+  assert.strictEqual(folded(hud), true, 'and the hidden page is at rest');
+  watch.onChange(false);
+  assert.strictEqual(hud.visible, true);
+  assert.strictEqual(folded(hud), false);
+
+  sc.mode = 'off';
+  r.ind._syncFromSession();
+  assert.strictEqual(folded(hud), true, 'the user took the grant back: no lingering');
+  await wait(500);
+  assert.strictEqual(hud.visible, false);
+  r.ind.dispose();
+  assert.strictEqual(hud.destroyed, true);
+  assert.strictEqual(r.ind.hudTimer, null, 'no timer is left behind');
+});
+
+test('the HUD is told about each action once, and rests while the model thinks', () => {
+  const sc = fakeScreenControl();
+  sc.mode = 'takeover';
+  const r = rig({ quiet: true, screenControl: sc });
+  const started = (id) => ({ threadId: 't1', item: { type: 'mcpToolCall', server: 'cua-driver', tool: 'click', id, arguments: { scope: 'desktop', x: 1, y: 2, app: '微信' } } });
+  r.ind.onNotification('item/started', started('b1'));
+  const hud = r.ind.hud;
+  hud.onLoad();
+  const updates = () => hud.calls.filter((c) => typeof c === 'string' && c.includes('setHud(')).length;
+  assert.strictEqual(hudView(hud).busy, true);
+  assert.strictEqual(hudView(hud).beat, 'b1');
+  const before = updates();
+  r.ind._applyHud();
+  r.ind._applyControl();
+  assert.strictEqual(updates(), before, 'redrawing the same state sends nothing');
+  r.ind.onNotification('item/started', started('b2'));
+  assert.strictEqual(updates(), before + 1);
+  assert.strictEqual(hudView(hud).beat, 'b2', 'the same action again is still a new beat');
+  r.ind._onIdle(true);
+  assert.strictEqual(hudView(hud).busy, false);
+  assert.strictEqual(hudView(hud).action, '等待下一步…');
+  r.ind._onIdle(false);
+  r.ind._yield();
+  assert.strictEqual(hudView(hud).busy, false, 'the agent has handed the screen back');
+  r.ind.dispose();
+});
+
+/** An open takeover session with its HUD loaded and the buttons at (500,20)-(640,50) of the window. */
+function sessionRig(ui = {}) {
+  const r = takeoverRig({ quiet: true });
+  r.pointer = { x: 0, y: 0 };
+  r.electron.screen.getCursorScreenPoint = () => r.pointer;
+  r.ind.setTakeoverHud({ active: true, mic: 'on', turn: false, ...ui });
+  const hud = r.ind.hud;
+  hud.onLoad();
+  for (const name of ['focus', 'setFocusable']) hud[name] = (v) => { hud.calls.push([name, v]); };
+  r.hud = hud;
+  r.say = (action, data = '') => hud.onTitle({}, `cocode-hud:${action}:${data}:${hud.calls.length}`);
+  r.say('tools', '500,20,140,30');
+  r.over = (x, y) => { r.pointer = { x: r.ind.hudFrame.x + x, y: r.ind.hudFrame.y + y }; r.ind._trackHudPointer(); };
+  r.passThrough = () => hud.calls.filter((c) => Array.isArray(c) && c[0] === 'ignoreMouse').at(-1)[1];
+  return r;
+}
+
+test('a takeover session keeps the HUD up between tasks, with its own buttons instead of the stop bar', () => {
+  const r = sessionRig();
+  let v = hudView(r.hud);
+  assert.strictEqual(r.hud.visible, true, 'nothing has been operated yet');
+  assert.strictEqual(v.modeLabel, '接管模式');
+  assert.strictEqual(v.action, '说出你想做的事');
+  assert.deepStrictEqual([v.tools.mic, v.tools.run, v.tools.typing], ['on', 'idle', false]);
+  r.ind.setTakeoverHud({ active: true, mic: 'off', turn: false });
+  assert.strictEqual(hudView(r.hud).action, '麦克风已关闭，可以打字');
+  r.ind.setTakeoverHud({ active: true, mic: 'on', turn: true });
+  v = hudView(r.hud);
+  assert.strictEqual(v.action, '正在思考…');
+  assert.strictEqual(v.tools.run, 'stop');
+  r.ind.onNotification('item/started', call('s1'));
+  r.ind._ensureControlSafely();
+  assert.ok(!r.ind.control || !r.ind.control.visible, 'one bar, not two');
+  r.ind.setTakeoverHud({ active: false });
+  assert.strictEqual(hudView(r.hud).tools, null);
+  r.ind.dispose();
+});
+
+test('only the HUD buttons take the mouse, and never while the agent drives the pointer', () => {
+  const r = sessionRig();
+  r.over(100, 30);
+  assert.strictEqual(r.passThrough(), true, 'the text of the pill lets clicks through');
+  r.over(560, 30);
+  assert.strictEqual(r.passThrough(), false, 'the buttons can be pressed');
+  const item = { type: 'mcpToolCall', server: 'cua-driver', tool: 'click', id: 'p1', arguments: { scope: 'desktop', x: 1, y: 2 } };
+  r.ind.onNotification('item/started', { threadId: 't1', item });
+  assert.strictEqual(r.passThrough(), true, 'an agent click aimed under the buttons reaches the app');
+  r.ind.onNotification('item/completed', { threadId: 't1', item });
+  assert.strictEqual(r.passThrough(), false);
+  r.ind.onNotification('item/started', { threadId: 't1', item: { ...item, id: 'p2', tool: 'get_window_state' } });
+  assert.strictEqual(r.passThrough(), false, 'looking does not move the pointer');
+  r.ind.dispose();
+});
+
+test('the HUD buttons stop and resume here, and hand microphone and exit to the page', () => {
+  const r = sessionRig({ turn: true });
+  r.ind.onNotification('item/started', call('b1'));
+  r.say('stop');
+  assert.deepStrictEqual(r.screenControl.stops.at(-1), 'stopped_by_user');
+  assert.strictEqual(hudView(r.hud).tools.run, 'resume');
+  assert.strictEqual(r.hud.visible, true, 'stopping keeps listening');
+  r.say('resume');
+  assert.strictEqual(hudView(r.hud).tools.run, 'resume', 'a double click on stop stays a stop');
+  r.clock.t += 1000;
+  r.say('resume');
+  assert.strictEqual(hudView(r.hud).tools.run, 'stop');
+  r.say('mic');
+  r.say('exit');
+  assert.deepStrictEqual(r.sent.filter((m) => m[0] === 'screen:takeover-action').map((m) => m[1].action), ['mic', 'exit']);
+  r.ind.dispose();
+});
+
+test('typing borrows the keyboard and returns it before the text is sent', async () => {
+  const r = sessionRig();
+  r.say('type');
+  assert.strictEqual(hudView(r.hud).tools.typing, true);
+  assert.ok(r.hud.calls.some((c) => c[0] === 'setFocusable' && c[1] === true) && r.hud.calls.some((c) => c[0] === 'focus'));
+  assert.strictEqual(r.passThrough(), false);
+  const run = r.hud.webContents.executeJavaScript;
+  r.hud.webContents.executeJavaScript = (code) => (code.includes('hudTakeText') ? Promise.resolve(' 打开日历 ') : run(code));
+  r.say('send');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepStrictEqual(r.sent.at(-1), ['screen:takeover-action', { action: 'send', text: '打开日历' }]);
+  assert.strictEqual(hudView(r.hud).tools.typing, false);
+  assert.ok(r.hud.calls.some((c) => c[0] === 'setFocusable' && c[1] === false));
+  assert.strictEqual(r.hud.visible, true);
+  r.say('type');
+  r.ind._onEsc();
+  assert.strictEqual(hudView(r.hud).tools.typing, false, 'Esc leaves the field and nothing else');
+  assert.deepStrictEqual(r.screenControl.yields, []);
+  r.ind.dispose();
+});
+
+test('listening alone does not watch for a user takeover; operating does', () => {
+  const r = sessionRig();
+  r.ind.setVoiceHud({ active: true, text: '' });
+  assert.strictEqual(r.ind.activityTimer, null, 'moving the mouse while idle takes nothing back');
+  r.ind.onNotification('item/started', call('w1'));
+  assert.ok(r.ind.activityTimer);
+  r.ind.dispose();
+});
+
+test('in takeover the heads-up is a line in the HUD, then the action takes its place', () => {
+  const r = takeoverRig();
+  r.ind.onNotification('item/started', call('n1'));
+  r.ind.hud.onLoad();
+  assert.strictEqual(hudView(r.ind.hud).action, '按 Esc 让行，双击 Esc 停止');
+  r.ind._clearNotice();
+  assert.strictEqual(hudView(r.ind.hud).action, '正在点击');
+  r.ind.dispose();
+});
+
+test('dictation does not bring up the HUD outside takeover mode', () => {
+  const r = rig({ quiet: true });
+  r.ind.setVoiceHud({ active: true, text: '打开微信' });
+  assert.strictEqual(r.ind.hud, null);
+  r.ind.dispose();
+});
+
+
+test('the HUD carries clamped mic level and phase, and keeps the old dictation path working', () => {
+  const sc = fakeScreenControl();
+  sc.mode = 'takeover';
+  const r = rig({ quiet: true, screenControl: sc });
+  r.ind.onNotification('item/started', {
+    threadId: 't1',
+    item: { type: 'mcpToolCall', server: 'cua-driver', tool: 'click', id: 'h6', arguments: { scope: 'desktop', x: 1, y: 2, app: '微信' } }
+  });
+  const hud = r.ind.hud;
+  hud.onLoad();
+
+  r.ind.setVoiceHud({ active: true, text: '帮我打开微信' });
+  let v = hudView(hud);
+  assert.strictEqual(v.voiceActive, true);
+  assert.strictEqual(v.voiceText, '帮我打开微信');
+  assert.strictEqual(v.voicePhase, 'listening', 'missing phase falls back to listening while active');
+  assert.strictEqual(v.voiceLevel, 0, 'missing level falls back to zero');
+
+  r.ind.setVoiceHud({ active: true, text: '', level: 0.7, phase: 'hearing' });
+  v = hudView(hud);
+  assert.strictEqual(v.voiceLevel, 0.7);
+  assert.strictEqual(v.voicePhase, 'hearing');
+  assert.strictEqual(v.voiceText, '正在聆听…', 'hearing with no text keeps the listening prompt');
+
+  r.ind.setVoiceHud({ active: true, text: '旧转写', level: 1, phase: 'transcribing' });
+  v = hudView(hud);
+  assert.strictEqual(v.voiceLevel, 1);
+  assert.strictEqual(v.voicePhase, 'transcribing');
+  assert.strictEqual(v.voiceText, '正在识别…', 'transcribing gets its own status text');
+
+  r.ind.setVoiceHud({ active: true, text: '', level: 1.8, phase: 'transcribing' });
+  assert.strictEqual(hudView(hud).voiceLevel, 1, 'level clamps above one');
+  r.ind.setVoiceHud({ active: true, text: '', level: -0.4, phase: 'nope' });
+  v = hudView(hud);
+  assert.strictEqual(v.voiceLevel, 0, 'level clamps below zero');
+  assert.strictEqual(v.voicePhase, 'listening', 'an unknown phase falls back to listening');
+  r.ind.setVoiceHud({ active: true, text: '', level: '0.5', phase: 42 });
+  v = hudView(hud);
+  assert.strictEqual(v.voiceLevel, 0, 'a non-numeric level is invalid');
+  assert.strictEqual(v.voicePhase, 'listening');
+  r.ind.setVoiceHud({ active: true, text: '转写结果', level: NaN, phase: 'hearing' });
+  v = hudView(hud);
+  assert.strictEqual(v.voiceLevel, 0, 'NaN is not a usable level');
+  assert.strictEqual(v.voicePhase, 'hearing');
+  assert.strictEqual(v.voiceText, '转写结果');
+
+  r.ind.setVoiceHud({ active: false, text: '旧文字', level: 0.9, phase: 'transcribing' });
+  v = hudView(hud);
+  assert.strictEqual(v.voiceActive, false);
+  assert.strictEqual(v.voiceLevel, 0);
+  assert.strictEqual(v.voicePhase, 'idle');
+  assert.strictEqual(v.voiceText, '');
+  r.ind.dispose();
+});
+
+test('a streaming reply fills the HUD, truncates and clears, and the window keeps its size', () => {
+  const sc = fakeScreenControl();
+  sc.mode = 'takeover';
+  const r = rig({ quiet: true, screenControl: sc });
+  r.ind.onNotification('item/started', {
+    threadId: 't1',
+    item: { type: 'mcpToolCall', server: 'cua-driver', tool: 'click', id: 'h7', arguments: { scope: 'desktop', x: 1, y: 2, app: '微信' } }
+  });
+  const hud = r.ind.hud;
+  hud.onLoad();
+  assert.strictEqual(r.ind.hudBounds, '355,34,760,264', 'room for a reply from the start');
+
+  r.ind.setReplyHud({ active: true, text: '好的，正在帮你…' });
+  let v = hudView(hud);
+  assert.strictEqual(v.replyActive, true);
+  assert.strictEqual(v.replyText, '好的，正在帮你…');
+  assert.strictEqual(v.action, '正在点击 · 微信', 'the action line is unchanged by a reply');
+  assert.strictEqual(r.ind.hudBounds, '355,34,760,264', 'the page grows the pill; the window stays');
+
+  r.ind.setReplyHud({ active: true, text: "  第一行\n\n\n\n第二行  " + 'x'.repeat(500) });
+  v = hudView(hud);
+  assert.strictEqual(v.replyText.length, 400, 'reply text is capped at 400 characters');
+  assert.ok(v.replyText.startsWith('第一行\n\n第二行'), 'outer whitespace is trimmed and excess blank lines collapse');
+
+  r.ind.setReplyHud({ active: true, text: '   ' });
+  v = hudView(hud);
+  assert.strictEqual(v.replyText, '');
+  assert.strictEqual(r.ind.hudBounds, '355,34,760,264', 'a closing reply is not cut off by a shrinking window');
+
+  r.ind.setReplyHud({ active: true, text: '好的' });
+  r.ind.setReplyHud({ active: false, text: '不要显示' });
+  v = hudView(hud);
+  assert.strictEqual(v.replyActive, false);
+  assert.strictEqual(v.replyText, '');
+  assert.strictEqual(hud.visible, true, 'clearing the reply leaves the action HUD up');
+  r.ind.dispose();
+});
+
+test('the reply reporter reaches setReplyHud, stopping clears it, and dispose unsubscribes', async () => {
+  const mod = require('../src/main/screen-indicator.cjs');
+  const sc = fakeScreenControl();
+  sc.mode = 'takeover';
+  const r = rig({ quiet: true, screenControl: sc });
+  r.ind.onNotification('item/started', {
+    threadId: 't1',
+    item: { type: 'mcpToolCall', server: 'cua-driver', tool: 'click', id: 'h8', arguments: { scope: 'desktop', x: 1, y: 2, app: '微信' } }
+  });
+  const hud = r.ind.hud;
+  hud.onLoad();
+
+  let calls = 0;
+  const original = r.ind.setReplyHud.bind(r.ind);
+  r.ind.setReplyHud = (payload) => { calls++; return original(payload); };
+  mod.reportReplyHud({ active: true, text: '第一段' });
+  assert.strictEqual(calls, 1);
+  assert.strictEqual(hudView(hud).replyActive, true);
+  assert.strictEqual(hudView(hud).replyText, '第一段');
+  mod.reportReplyHud({ active: true, text: '第一段，继续' });
+  assert.strictEqual(calls, 2);
+  assert.strictEqual(hudView(hud).replyText, '第一段，继续');
+
+  r.ind.stopScreen('stopped_by_user');
+  assert.strictEqual(hudView(hud).replyActive, false, 'stopping clears the reply');
+  assert.strictEqual(hudView(hud).replyText, '');
+  assert.strictEqual(hudView(hud).tone, 'stop', 'the stop tone is preserved');
+
+  mod.reportReplyHud({ active: true, text: '第二次' });
+  assert.strictEqual(calls, 3);
+  r.ind.tracker.reset();
+  await wait(1300);
+  assert.strictEqual(hud.visible, false, 'a reply alone does not change the HUD visibility rule');
+
+  r.ind.dispose();
+  mod.reportReplyHud({ active: true, text: 'dispose 之后' });
+  assert.strictEqual(calls, 3, 'dispose removes the module-level subscription');
+  assert.strictEqual(r.ind.reply.active, false, 'dispose clears the stored reply');
+});
+
+test('the HUD page is self-contained, embeds the CoCode orb icon, and handles motion preferences', () => {
+  const { HUD_HTML } = require('../src/main/screen-indicator.cjs');
+  assert.strictEqual(typeof HUD_HTML, 'string');
+  assert.ok(HUD_HTML.includes('window.setHud'), 'the page exposes setHud');
+  assert.ok(/<img id="orbLogo" src="data:image\/png;base64,[A-Za-z0-9+/=]+"/.test(HUD_HTML), 'the CoCode orb icon is embedded as a data URI');
+  assert.strictEqual((HUD_HTML.match(/class="bar"/g) || []).length, 9, 'nine waveform bars');
+  assert.ok(HUD_HTML.includes('prefers-reduced-motion: reduce'), 'reduced motion is honoured');
+  assert.ok(HUD_HTML.includes('textContent'), 'reply text is written with textContent');
+  assert.ok(!HUD_HTML.includes('innerHTML'), 'no HTML injection path for reply text');
+  assert.ok(!/(?:src|href)=["']https?:\/\//i.test(HUD_HTML), 'no external resources');
+  assert.ok(!HUD_HTML.includes('${'), 'all template expressions are resolved');
+});
+
+heading('\nscreen indicator: the Guide layer (point, never click)\n');
+
+function fakeGuide() {
+  const g = {
+    shown: [], cleared: 0, disposed: 0, win: { kind: 'guide-window' },
+    show({ annotations }) { g.shown.push(annotations); },
+    clear() { g.cleared++; g.shown.length = 0; },
+    owns(w) { return w === g.win; },
+    dispose() { g.disposed++; }
+  };
+  return g;
+}
+
+test('guide annotations from the relay file are drawn, and stop/dispose clean them up', () => {
+  const g = fakeGuide();
+  const guideFile = path.join(tmpHome, 'guide-test.json');
+  fs.writeFileSync(guideFile, JSON.stringify({ annotations: [{ x: 100, y: 200, text: '在这里' }] }));
+  const r = rig({ quiet: true, guide: g, guideFile });
+  r.ind._readGuideFile();
+  assert.deepStrictEqual(g.shown[0], [{ x: 100, y: 200, text: '在这里' }]);
+  assert.strictEqual(r.ind.owns(g.win), true, 'the guide window counts as ours');
+
+  r.ind.showGuide([]);
+  assert.ok(g.cleared >= 1, 'an empty list clears the guide');
+  r.ind.onNotification('item/started', {
+    threadId: 't1',
+    item: { type: 'mcpToolCall', server: 'cua-driver', tool: 'click', id: 'g1', arguments: { pid: 1, window_id: 2 } }
+  });
+  r.ind.showGuide([{ x: 1, y: 2, text: 'a' }]);
+  assert.strictEqual(g.shown.length > 0, true);
+  r.ind.stopScreen('stopped_by_user');
+  const afterStop = g.cleared;
+  assert.ok(afterStop >= 2, 'stopping the screen task clears stale pointers');
+  r.ind.dispose();
+  assert.ok(g.disposed >= 1, 'dispose releases the guide');
+  assert.strictEqual(r.ind.owns(g.win), false, 'after dispose it is no longer ours');
+});
+
+test('late guides cannot outlive a grant or reappear after handoff, and physical pixels convert once', () => {
+  const g = fakeGuide();
+  const sc = fakeScreenControl();
+  sc.mode = 'takeover';
+  let revision = 4;
+  sc.session.snapshot = () => ({ mode: sc.mode, state: sc.state || 'running', revision });
+  const guideFile = path.join(tmpHome, 'guide-grant-test.json');
+  const r = rig({ quiet: true, guide: g, guideFile, screenControl: sc });
+  r.ind.e.screen.screenToDipPoint = ({ x, y }) => ({ x: x / 2, y: y / 2 });
+  fs.writeFileSync(guideFile, JSON.stringify({ revision, physicalPixels: true, annotations: [{ x: -200, y: 400, text: '这里' }] }));
+  r.ind._readGuideFile();
+  assert.deepStrictEqual(g.shown[0], [{ x: -100, y: 200, text: '这里' }]);
+  revision++;
+  r.ind._readGuideFile();
+  assert.strictEqual(g.shown.length, 1);
+  r.ind._onUserYield();
+  assert.strictEqual(g.shown.length, 0);
+  fs.writeFileSync(guideFile, JSON.stringify({ revision, annotations: [{ x: 1, y: 2 }] }));
+  r.ind._readGuideFile();
+  assert.strictEqual(g.shown.length, 0);
+  r.ind.dispose();
 });
 
 runAll().then(() => {

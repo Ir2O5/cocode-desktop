@@ -111,7 +111,8 @@
         return;
       }
       pinStage('');
-      if (want && bridge) {
+      // Built-in themes are painted by applyTheme() (shared/color-themes.js).
+      if (want && bridge && !window.ColorThemes?.find(want)) {
         try {
           const found = (await bridge.themes()).find((t) => t.id === want && !t.error) || runtimeThemes.get(want);
           next = found ? window.DshTheme.revalidate(found) : null;

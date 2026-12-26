@@ -1,9 +1,11 @@
 'use strict';
 
 class VoiceCapture extends AudioWorkletProcessor {
-  constructor() {
+  constructor(options) {
     super();
-    this.size = Math.round(sampleRate * .08);
+    // Five blocks give an exact 200 ms cloud packet. At 80 ms the first
+    // complete packet was not available until the third block (240 ms).
+    this.size = Math.round(sampleRate * (options?.processorOptions?.cloudTakeover ? .04 : .08));
     this.frame = new Float32Array(this.size);
     this.used = 0;
     this.stopped = false;

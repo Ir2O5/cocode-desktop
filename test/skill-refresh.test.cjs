@@ -7,6 +7,8 @@ const path = require('path');
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cocode-skill-refresh-'));
 process.env.CODEX_AGENT_HOME = home;
 const { Engine } = require('../src/main/engine.cjs');
+const { QUEUE_DIR } = require('../src/main/render-queue.cjs');
+const { BACKGROUND_DIR } = require('../src/main/claude-engine/runtime.cjs');
 
 (async () => {
   let passed = 0;
@@ -53,9 +55,15 @@ const { Engine } = require('../src/main/engine.cjs');
   calls.length = 0;
   const policy = { type: 'workspaceWrite', writableRoots: ['/q'] };
   await engine.request('turn/start', { threadId: 'test', sandboxPolicy: policy }, 1000);
-  assert.deepStrictEqual(calls.at(-1).params.sandboxPolicy.writableRoots, ['/q'], 'no coordinator: nothing extra is writable');
+  assert.deepStrictEqual(calls.at(-1).params.sandboxPolicy.writableRoots, ['/q', QUEUE_DIR, BACKGROUND_DIR],
+    'every default turn can write the render queue and bgjob store, but no skill folder without the coordinator');
   passed++;
-  console.log('  ok without the coordinator a turn gains no writable folder');
+  console.log('  ok without the coordinator a turn gains only the app scratch folders');
+  const granted = engine._withWritableRoots({ sandboxPolicy: { type: 'workspaceWrite', writableRoots: [BACKGROUND_DIR, '/q'] } });
+  assert.deepStrictEqual(granted.sandboxPolicy.writableRoots, [BACKGROUND_DIR, '/q', QUEUE_DIR], 'a root already granted is not repeated');
+  assert.strictEqual(engine._withWritableRoots({ sandboxPolicy: { type: 'readOnly' } }).sandboxPolicy.writableRoots, undefined, 'other permission levels are untouched');
+  passed++;
+  console.log('  ok scratch roots are deduplicated and other permission levels are left alone');
   calls.length = 0;
   await engine.request('turn/interrupt', { threadId: 'test' }, 1000);
   assert.deepStrictEqual(calls.map((c) => c.method), ['turn/interrupt']);

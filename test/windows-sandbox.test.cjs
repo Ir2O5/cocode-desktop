@@ -11,6 +11,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { pathToFileURL } = require('url');
+const { isReleaseCheckout } = require('./artifact-policy.cjs');
 
 const cases = [];
 const test = (name, fn) => cases.push({ name, fn });
@@ -96,14 +97,27 @@ test('Gemini: the shell patch wraps the spawn in codex sandbox and fails closed'
 });
 
 test('win-sandbox builds a codex sandbox call with unelevated mode and writable roots', () => {
-  const { wrapperFor } = require('../src/main/win-sandbox.cjs');
-  const app = { isPackaged: false };
-  const w = wrapperFor(app, ['-c', 'sandbox_mode="workspace-write"'], ['C:\\work\\out']);
-  assert.ok(path.basename(w.executable).startsWith('codex'));
-  assert.strictEqual(w.args[0], 'sandbox');
-  assert.ok(w.args.includes('windows.sandbox="unelevated"'));
-  assert.ok(w.args.includes('sandbox_workspace_write.writable_roots=["C:\\\\work\\\\out"]'));
+  const { sandboxArgs } = require('../src/main/win-sandbox.cjs');
+  const args = sandboxArgs(['-c', 'sandbox_mode="workspace-write"'], ['C:\\work\\out']);
+  assert.strictEqual(args[0], 'sandbox');
+  assert.deepStrictEqual(args.slice(1, 3), ['-c', 'sandbox_mode="workspace-write"']);
+  assert.ok(args.includes('windows.sandbox="unelevated"'));
+  assert.ok(args.includes('sandbox_workspace_write.writable_roots=["C:\\\\work\\\\out"]'));
+  assert.ok(!args.includes('--ask-for-approval'));
 });
+
+if (!isReleaseCheckout()) {
+  console.log('  skip win-sandbox executable lookup (public snapshots do not ship the Codex binary; release checks cover it)');
+} else {
+  test('win-sandbox locates the bundled Codex executable for wrapperFor', () => {
+    const { wrapperFor } = require('../src/main/win-sandbox.cjs');
+    const w = wrapperFor({ isPackaged: false }, ['-c', 'sandbox_mode="workspace-write"'], ['C:\\work\\out']);
+    assert.ok(path.basename(w.executable).startsWith('codex'));
+    assert.strictEqual(w.args[0], 'sandbox');
+    assert.ok(w.args.includes('windows.sandbox="unelevated"'));
+    assert.ok(w.args.includes('sandbox_workspace_write.writable_roots=["C:\\\\work\\\\out"]'));
+  });
+}
 
 test('Claude: Windows runs bash through PowerShell with the sandbox env', () => {
   const runtime = require('../src/main/claude-engine/runtime.cjs');

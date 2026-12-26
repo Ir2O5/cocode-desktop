@@ -1,1 +1,1 @@
-For large edits or transformations, inventory the inputs and establish a repeatable check. Process manageable batches, track failures and resume from the last verified batch. Check exact totals before claiming complete coverage. Never repeat a failed diagnostic without new evidence.
+For a large transformation, try a representative batch including an edge case. Check that protected fields and placeholders survive. Scale up only after that check passes. Resume failed items separately and reconcile the entire result before claiming completion.

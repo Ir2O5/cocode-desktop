@@ -21,70 +21,250 @@ const MAX_ENTRIES = 20000;
 const MAX_DEPTH = 6;
 const MAX_RESULTS = 200;
 
+function withMeta(list, complete) {
+  Object.defineProperty(list, 'complete', { value: complete, enumerable: false });
+  return list;
+}
+
+function relativeIfInside(root, target) {
+  const rel = path.relative(root, target);
+  return rel && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel) ? rel : null;
+}
+
+function allowedRelative(root, target) {
+  const rel = relativeIfInside(root, target);
+  if (!rel) return false;
+  const parts = rel.split(path.sep);
+  if (parts.some((part) => part.startsWith('.'))) return false;
+  return !parts.slice(0, -1).some((part) => SKIP_DIRS.has(part));
+}
+
+const newestFirst = (a, b) => Number(b.mtimeMs) - Number(a.mtimeMs);
+
+function keepBest(explicit, inferred, complete) {
+  explicit.sort(newestFirst);
+  inferred.sort(newestFirst);
+  const results = explicit.concat(inferred);
+  if (results.length > MAX_RESULTS) {
+    results.length = MAX_RESULTS;
+    complete = false;
+  }
+  return withMeta(results, complete);
+}
+
 /**
- * Files under `root` that belong to this turn (newest first).
- *
- * A plain "modified since the turn started" scan also picks up everything the
- * user edits in the same folder while the agent works, so a file only counts when
- * it is new (born during the turn) or when the agent reported it explicitly
- * (`include`: diff paths, fileChange items, paths passed to MCP tools).
- *
- * @param {string} root
- * @param {number} sinceMs
- * @param {{include?: string[], onlyAgent?: boolean}} [opts]
+ * Files under `root` that belong to this turn (newest first). The returned
+ * array keeps the old shape; `.complete` reports whether traversal hit a cap.
+ * Explicitly reported paths are checked first (validated with realpath and
+ * file type, but not limited by directory depth) and keep their result slots
+ * ahead of files found by directory traversal.
  */
 function scan(root, sinceMs, opts = {}) {
-  const include = new Set((opts.include || []).map((p) => path.resolve(p)));
+  const start = path.resolve(root);
+  const includes = Array.isArray(opts.include) ? opts.include : [];
   const onlyAgent = opts.onlyAgent !== false;
-  // Born-during-the-turn files that another conversation already owns are not
-  // ours, unless this turn reported touching them itself.
   const foreign = opts.threadId ? claimedByOthers(opts.threadId, sinceMs) : new Set();
-  const results = [];
+  const explicit = [], inferred = [], seenReal = new Set(), includedPaths = new Set();
+  let complete = true;
+  let rootReal;
+  try { rootReal = fs.realpathSync(start); } catch (_) { return withMeta([], true); }
+
+  for (const raw of includes) {
+    if (typeof raw !== 'string') continue;
+    const target = path.resolve(raw);
+    if (includedPaths.has(target) || !allowedRelative(start, target)) continue;
+    includedPaths.add(target);
+    try {
+      const real = fs.realpathSync(target);
+      if (!allowedRelative(rootReal, real) || seenReal.has(real)) continue;
+      const st = fs.statSync(real);
+      if (!st.isFile() || st.mtimeMs < sinceMs) continue;
+      seenReal.add(real);
+      explicit.push({ path: target, rel: path.relative(start, target), size: st.size, mtimeMs: st.mtimeMs, created: st.birthtimeMs >= sinceMs });
+    } catch (_) {}
+  }
+
   let visited = 0;
   (function walk(dir, depth) {
-    if (depth > MAX_DEPTH || visited > MAX_ENTRIES) return;
+    if (depth > MAX_DEPTH) { complete = false; return; }
     let entries;
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch (_) {
-      return;
-    }
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return; }
     for (const e of entries) {
-      if (++visited > MAX_ENTRIES) return;
+      if (visited >= MAX_ENTRIES) { complete = false; return; }
+      visited++;
       if (e.name.startsWith('.')) continue;
       const p = path.join(dir, e.name);
       if (e.isDirectory()) {
-        if (!SKIP_DIRS.has(e.name)) walk(p, depth + 1);
-      } else if (e.isFile()) {
-        try {
-          const st = fs.statSync(p);
-          if (st.mtimeMs < sinceMs) continue;
-          const listed = include.has(path.resolve(p));
-          const born = st.birthtimeMs >= sinceMs;
-          // Existing files the agent never reported are somebody else's edit.
-          if (onlyAgent && !listed && !born) continue;
-          if (!listed && foreign.has(path.resolve(p))) continue;
-          results.push({ path: p, rel: path.relative(root, p), size: st.size, mtimeMs: st.mtimeMs, created: born });
-        } catch (_) {}
+        if (SKIP_DIRS.has(e.name)) continue;
+        if (depth >= MAX_DEPTH) { complete = false; continue; }
+        walk(p, depth + 1);
+        continue;
       }
+      if (!e.isFile()) continue;
+      const resolved = path.resolve(p);
+      if (includedPaths.has(resolved)) continue;
+      try {
+        const real = fs.realpathSync(p);
+        if (!allowedRelative(rootReal, real) || seenReal.has(real)) continue;
+        const st = fs.statSync(real);
+        if (st.mtimeMs < sinceMs) continue;
+        const born = st.birthtimeMs >= sinceMs;
+        if (onlyAgent && !born) continue;
+        if (foreign.has(resolved)) continue;
+        seenReal.add(real);
+        inferred.push({ path: p, rel: path.relative(start, p), size: st.size, mtimeMs: st.mtimeMs, created: born });
+      } catch (_) {}
     }
-  })(root, 0);
-  return results.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, MAX_RESULTS);
+  })(start, 0);
+
+  return keepBest(explicit, inferred, complete);
+}
+
+async function scanAsync(root, sinceMs, opts = {}) {
+  const start = path.resolve(root);
+  const includes = Array.isArray(opts.include) ? opts.include : [];
+  const onlyAgent = opts.onlyAgent !== false;
+  const signal = opts.signal;
+  const abort = () => {
+    if (!signal || !signal.aborted) return;
+    const err = new Error('扫描已取消');
+    err.name = 'AbortError';
+    throw err;
+  };
+  const rethrowAbort = (err) => { if (err && err.name === 'AbortError') throw err; };
+  const checked = async (promise) => { const value = await promise; abort(); return value; };
+  abort();
+  let rootReal;
+  try { rootReal = await checked(fs.promises.realpath(start)); } catch (err) { rethrowAbort(err); return withMeta([], true); }
+  const foreign = opts.threadId ? await claimedByOthersAsync(opts.threadId, sinceMs, signal, abort) : new Set();
+  abort();
+  const explicit = [], inferred = [], seenReal = new Set(), includedPaths = new Set();
+  let complete = true;
+
+  for (const raw of includes) {
+    abort();
+    if (typeof raw !== 'string') continue;
+    const target = path.resolve(raw);
+    if (includedPaths.has(target) || !allowedRelative(start, target)) continue;
+    includedPaths.add(target);
+    try {
+      const real = await checked(fs.promises.realpath(target));
+      if (!allowedRelative(rootReal, real) || seenReal.has(real)) continue;
+      const st = await checked(fs.promises.stat(real));
+      if (!st.isFile() || st.mtimeMs < sinceMs) continue;
+      seenReal.add(real);
+      explicit.push({ path: target, rel: path.relative(start, target), size: st.size, mtimeMs: st.mtimeMs, created: st.birthtimeMs >= sinceMs });
+    } catch (err) { rethrowAbort(err); }
+  }
+
+  const queue = [{ dir: start, depth: 0 }];
+  let next = 0, visited = 0, lastYield = Date.now();
+  const tick = async () => {
+    abort();
+    if (Date.now() - lastYield < 8) return;
+    await new Promise((resolve) => setImmediate(resolve));
+    lastYield = Date.now();
+    abort();
+  };
+  while (next < queue.length) {
+    await tick();
+    const { dir, depth } = queue[next++];
+    if (depth > MAX_DEPTH) { complete = false; continue; }
+    let entries;
+    try { entries = await checked(fs.promises.readdir(dir, { withFileTypes: true })); } catch (err) { rethrowAbort(err); continue; }
+    for (const e of entries) {
+      abort();
+      if (visited >= MAX_ENTRIES) { complete = false; queue.length = next; break; }
+      visited++;
+      if (e.name.startsWith('.')) continue;
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        if (SKIP_DIRS.has(e.name)) continue;
+        if (depth >= MAX_DEPTH) { complete = false; continue; }
+        queue.push({ dir: p, depth: depth + 1 });
+        continue;
+      }
+      if (!e.isFile()) continue;
+      if (includedPaths.has(p)) continue;
+      try {
+        const real = await checked(fs.promises.realpath(p));
+        if (!allowedRelative(rootReal, real) || seenReal.has(real)) continue;
+        const st = await checked(fs.promises.stat(real));
+        if (st.mtimeMs < sinceMs) continue;
+        const born = st.birthtimeMs >= sinceMs;
+        if (onlyAgent && !born) continue;
+        if (foreign.has(p)) continue;
+        seenReal.add(real);
+        inferred.push({ path: p, rel: path.relative(start, p), size: st.size, mtimeMs: st.mtimeMs, created: born });
+      } catch (err) { rethrowAbort(err); }
+      await tick();
+    }
+  }
+
+  return keepBest(explicit, inferred, complete);
 }
 
 const storeFile = (threadId) => path.join(STORE_DIR, `${String(threadId).replace(/[^\w-]/g, '')}.json`);
 
+/** Only files that still exist on disk belong in the outputs list. */
+function isExistingFile(file) {
+  if (typeof file !== 'string' || !file.trim()) return false;
+  try { return fs.statSync(file).isFile(); } catch (_) { return false; }
+}
+
+function filterExisting(list) {
+  return (Array.isArray(list) ? list : []).filter((o) => o && isExistingFile(o.path));
+}
+
+function existingPaths(paths) {
+  if (!Array.isArray(paths)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const p of paths.slice(0, 5000)) {
+    if (seen.has(p) || !isExistingFile(p)) continue;
+    seen.add(p);
+    out.push(p);
+  }
+  return out;
+}
+
 function load(threadId) {
+  let list;
   try {
-    return JSON.parse(fs.readFileSync(storeFile(threadId), 'utf-8'));
+    list = JSON.parse(fs.readFileSync(storeFile(threadId), 'utf-8'));
   } catch (_) {
     return [];
   }
+  if (!Array.isArray(list)) return [];
+  const alive = filterExisting(list);
+  if (alive.length !== list.length) {
+    try { save(threadId, alive); } catch (_) {}
+  }
+  return alive;
 }
 
 function save(threadId, list) {
+  const alive = filterExisting(list).slice(0, MAX_RESULTS);
   ensureDir(STORE_DIR);
-  writeFileAtomic(storeFile(threadId), JSON.stringify(list.slice(0, MAX_RESULTS)));
+  writeFileAtomic(storeFile(threadId), JSON.stringify(alive));
+  return alive;
+}
+
+function otherStores(names, threadId) {
+  const own = path.basename(storeFile(threadId));
+  return names.filter((name) => name.endsWith('.json') && name !== own);
+}
+
+function* recentClaims(raw, sinceMs) {
+  let list;
+  try { list = JSON.parse(raw); } catch (_) { return; }
+  if (!Array.isArray(list)) return;
+  for (const o of list) {
+    if (!o || typeof o.path !== 'string' || !o.path.trim()) continue;
+    let mtime;
+    try { mtime = Number(o.mtimeMs); } catch (_) { continue; }
+    if (mtime >= sinceMs) yield o.path;
+  }
 }
 
 /**
@@ -94,18 +274,40 @@ function save(threadId, list) {
  * survives the other conversation being closed, so they settle ownership.
  */
 function claimedByOthers(threadId, sinceMs) {
-  const own = `${String(threadId).replace(/[^\w-]/g, '')}.json`;
   const out = new Set();
   let names = [];
   try { names = fs.readdirSync(STORE_DIR); } catch (_) { return out; }
-  for (const name of names) {
-    if (!name.endsWith('.json') || name === own) continue;
-    let list;
-    try { list = JSON.parse(fs.readFileSync(path.join(STORE_DIR, name), 'utf-8')); } catch (_) { continue; }
-    if (!Array.isArray(list)) continue;
-    for (const o of list) {
-      if (o && typeof o.path === 'string' && Number(o.mtimeMs) >= sinceMs) out.add(path.resolve(o.path));
+  for (const name of otherStores(names, threadId)) {
+    let raw;
+    try { raw = fs.readFileSync(path.join(STORE_DIR, name), 'utf-8'); } catch (_) { continue; }
+    for (const file of recentClaims(raw, sinceMs)) {
+      if (isExistingFile(file)) out.add(path.resolve(file));
     }
+  }
+  return out;
+}
+
+async function claimedByOthersAsync(threadId, sinceMs, signal, abort) {
+  const out = new Set();
+  let names;
+  try { names = await fs.promises.readdir(STORE_DIR); } catch (_) { abort(); return out; }
+  const stores = otherStores(names, threadId);
+  // Limit both open stores and outstanding stats to one per worker.
+  const batchSize = 4;
+  for (let i = 0; i < stores.length; i += batchSize) {
+    abort();
+    await Promise.all(stores.slice(i, i + batchSize).map(async (name) => {
+      let raw;
+      try { raw = await fs.promises.readFile(path.join(STORE_DIR, name), { encoding: 'utf8', signal }); }
+      catch (_) { abort(); return; }
+      abort();
+      for (const file of recentClaims(raw, sinceMs)) {
+        abort();
+        try {
+          if ((await fs.promises.stat(file)).isFile()) out.add(path.resolve(file));
+        } catch (_) {}
+      }
+    }));
   }
   return out;
 }
@@ -209,4 +411,4 @@ async function preview(file, roots, officeRuntimeDir) {
   return { ...base, kind: 'unsupported' };
 }
 
-module.exports = { scan, load, save, preview, isInside, claimedByOthers, decodeText };
+module.exports = { scan, scanAsync, load, save, preview, isInside, claimedByOthers, decodeText, isExistingFile, filterExisting, existingPaths };

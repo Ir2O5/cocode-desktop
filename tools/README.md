@@ -17,14 +17,15 @@ CODEXAGENT_ELECTRON=$(which node) ./tools/bin/ocr shot.png
 
 | Command | What it does | Needs |
 |---|---|---|
-| `websearch` | Search the web (Exa public MCP endpoint, Bing RSS as fallback). Returns titles, URLs, page excerpts. | `[sandbox_workspace_write] network_access = true` |
+| `websearch` | Search the web. Default chain: anonymous Exa MCP → CoCode `/v1/search` (DeepSeek, only when the app has set `COCODE_SEARCH_URL` + `COCODE_SEARCH_TOKEN` for a signed-in account, via the loopback gateway) → Bing RSS. A personal key skips the account service: Exa from `EXA_API_KEY` or `<config dir>/exa.json`, DeepSeek from `DEEPSEEK_API_KEY`; Settings also injects `COCODE_SEARCH_PROVIDER` + `COCODE_SEARCH_OWN_KEY`. Supports `--since/--until`, `--lang/--country`, `--json`, `-o FILE`, and repeated `-q` / `--queries FILE` for batch searches. Returns titles, URLs, page excerpts. | `[sandbox_workspace_write] network_access = true` |
+| `literature` | Search scholarly literature. PubMed is the default (free, no key, strong nutrition/medicine coverage); `--source openalex` adds citation counts and abstracts, `all` merges both. Returns title, authors, journal, year, DOI/PMID and URL. | same as `websearch` |
 | `webfetch` | Read one page as plain text (`--start N` for the next part, `-o FILE` to save raw bytes such as a PDF). Runs on the bundled Electron's OpenSSL, so it works inside the Windows sandbox where Schannel-based `curl.exe` / `Invoke-WebRequest` cannot finish HTTPS, and it never stops for input. | same as `websearch` |
 | `ocr` | Read text out of an image using the OS OCR engine. | system OCR language pack on Windows; `tesseract` on Linux |
 | `edit` | Replace an exact substring in a file. Refuses zero or multiple matches. | nothing |
 | `bgjob` | Background jobs for every channel, shaped like the Claude channel's `bash_background` / `bash_output` / `bash_kill`: `bgjob start` returns a job id at once, `bgjob output ID --until-exit / --wait-for REGEX` reads new output with the exit code, `bgjob kill`, `bgjob list`. Jobs are recorded in the shared jobs.json (`COCODE_BG_DIR`) the app's background panel reads. Works inside the Windows sandbox (no IPC or pipes, supervisor started through Start-Process). | `COCODE_BG_DIR` writable |
 | `dsh` | DeepSeek Harness plugin commands (`dsh plugin add github:owner/repo`, `list`, `update`, `remove`). Hands the request to the app, which downloads, asks the user and installs (`src/main/plugin-installer.cjs`). | the app running; not in read-only mode |
 
-The first three exist for the same reason: **codex's own hosted tools do not work on
+`websearch`, `literature` and `webfetch` exist for the same reason: **codex's own hosted tools do not work on
 third-party channels.** `web_search` is an OpenAI-hosted capability with no
 backend elsewhere, and MCP tools are wrapped in an OpenAI-only `namespace` shape
 the router will not accept from a flattened channel. A shell command has neither
@@ -45,6 +46,8 @@ tools/
   bin/                 what goes on PATH
     websearch          sh wrapper (macOS / Linux)
     websearch.cmd      cmd wrapper (Windows)
+    literature         sh wrapper (macOS / Linux)
+    literature.cmd     cmd wrapper (Windows)
     ocr                sh wrapper (macOS / Linux)
     ocr.cmd            cmd wrapper (Windows)
     edit               sh wrapper (macOS / Linux)
@@ -54,6 +57,7 @@ tools/
     office-pdf-windows.exe  WinRT PDF and image OCR helper (AnyCPU)
   lib/
     websearch.cjs      search implementation (Exa, Bing RSS fallback)
+    literature.cjs     PubMed / OpenAlex scholarly search
     edit.cjs           exact-string replace, atomic write
     ocr.cjs            platform dispatcher for OCR
     ocr-windows.ps1    legacy manual diagnostic, not used by `ocr`
@@ -185,8 +189,37 @@ origin at bottom-left, matching Vision:
 [{"text": "上下文窗口", "confidence": 0.94, "box": {"x": 0.62, "y": 0.91, "w": 0.18, "h": 0.02}}]
 ```
 
+**`literature`** — numbered papers with authors, journal, year, DOI/PMID,
+citation count when OpenAlex supplied it, and an abstract when the source has
+one. PubMed is the default; `--source openalex` adds citation-ranked results,
+`--year 2020-2026` bounds the publication date:
+
+```
+literature search -n 5 "ultra-processed food obesity"
+literature search --source all --year 2020-2026 "ultra-processed food obesity"
+literature search --type review --format bibtex -o review.bib "ultra-processed food"
+```
+
+`--type review|meta-analysis|rct|clinical-trial` filters PubMed publication
+types; OpenAlex uses its `review` type and title/abstract keywords. `--format
+json|bibtex|ris` with `-o FILE` exports references for Zotero, EndNote or a
+reference manager; `--no-abstract` trims abstracts from text and export output.
+Set `NCBI_API_KEY` to raise PubMed's unauthenticated rate limit.
+
 **`websearch`** — numbered list, then a one-line reminder that these are sources
-and not an answer:
+and not an answer. For research-style gathering, limit the date range and export
+JSON or a batch file:
+
+```
+websearch --since 2024 --lang zh --json -o news.json "AI 芯片"
+websearch --queries queries.txt -n 8 -o results.json
+```
+
+`--since` accepts `2024`, `2024-06`, `2024-06-01` or `30d`. `--until` accepts
+the same date forms. Exa does not expose a date/language parameter through its
+MCP schema, so `--since/--until` filter the returned dates locally and keep
+results whose date is missing; `--lang/--country` apply to the Bing fallback.
+The same output follows:
 
 ```
 2 条结果（Exa）

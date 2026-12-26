@@ -1,5 +1,7 @@
 'use strict';
 
+const { randomUUID } = require('node:crypto');
+
 const APPROVAL_METHODS = new Set([
   'item/commandExecution/requestApproval',
   'item/fileChange/requestApproval',
@@ -147,6 +149,9 @@ class ApprovalHub {
     this.resolved.delete(key);
     if (!APPROVAL_METHODS.has(method)) return false;
     const view = approvalView(key, method, params, extra);
+    // Engine request numbers can be reissued after a restart. A delayed tap
+    // from the phone must apply only to the card the user actually saw.
+    view.requestKey = randomUUID();
     this.pending.set(key, { raw: id, view, method, params, at: Date.now() });
     this.notify('approval_request', view);
     this.sweep();
@@ -187,12 +192,16 @@ class ApprovalHub {
     if (this.pending.delete(key)) this.notify('approval_resolved', { id: key, by });
   }
 
-  respond(id, decision, by) {
+  respond(id, decision, by, requestKey) {
     const key = String(id);
+    this.sweep();
     const row = this.pending.get(key);
     if (!row) {
       if (this.resolved.has(key)) throw new HttpError(409, 'already_resolved', '这个请求已经在电脑上处理了');
       throw new HttpError(404, 'not_found', '这个审批已经过期');
+    }
+    if (requestKey !== undefined && requestKey !== row.view.requestKey) {
+      throw new HttpError(409, 'approval_replaced', '审批内容已更新，请重新查看');
     }
     const result = approvalResult(row.method, row.params, decision);
     this.pending.delete(key);
@@ -210,7 +219,7 @@ class ApprovalHub {
       throw new HttpError(410, 'request_gone', '这个请求已失效，任务可能已经结束');
     }
     this.resolved.set(key, { by, at: Date.now() });
-    this.notify('approval_resolved', { id: key, by, decision });
+    this.notify('approval_resolved', { id: key, requestKey: row.view.requestKey, by, decision });
     return { ok: true, id: key, decision };
   }
 

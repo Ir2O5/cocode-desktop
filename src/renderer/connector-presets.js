@@ -20,9 +20,8 @@ window.ConnectorPresets = function (tr) {
   const bearer = (preset, source, steps) => remote({
     badge: tr('需要访问令牌'), requiresBearer: true, ...preset
   }, source, steps);
-  const google = (name, service, title, category, desc, bullets) => bearer({
-    name, title, category, desc, bullets,
-    icon: category === 'social' ? 'megaphone' : 'file',
+  const google = (name, service, title, category, icon, desc, bullets) => bearer({
+    name, title, category, icon, desc, bullets,
     url: `https://${service}mcp.googleapis.com/mcp/v1`
   }, 'https://developers.google.com/workspace/guides/configure-mcp-servers?hl=zh-CN', [
     tr('在 Google Cloud 的个人模式或组织项目中启用对应 MCP，并使用标记为「供 AI 智能体使用」的 OAuth 客户端。'),
@@ -43,9 +42,9 @@ window.ConnectorPresets = function (tr) {
   });
 
   return [
-    google('gmail', 'gmail', 'Gmail', 'mail', tr('搜索邮件、阅读会话、整理草稿和标签（Google 官方）'), [tr('邮件搜索'), tr('草稿'), tr('标签')]),
+    google('gmail', 'gmail', 'Gmail', 'mail', 'mail', tr('搜索邮件、阅读会话、整理草稿和标签（Google 官方）'), [tr('邮件搜索'), tr('草稿'), tr('标签')]),
     bearer({
-      name: 'outlook-work-iq', title: 'Outlook / Microsoft 365', category: 'mail', icon: 'file',
+      name: 'outlook-work-iq', title: 'Outlook / Microsoft 365', category: 'mail', icon: 'mailOpen',
       url: 'https://workiq.svc.cloud.microsoft/mcp', badge: tr('企业账号 · 访问令牌'),
       desc: tr('通过 Microsoft Work IQ 访问工作邮箱、日历、Teams 和文件'),
       bullets: [tr('工作邮箱'), tr('日历'), 'Teams']
@@ -54,7 +53,7 @@ window.ConnectorPresets = function (tr) {
       tr('由管理员配置 Microsoft Entra 应用并同意 Work IQ 委托权限。把签发给 Work IQ 的访问令牌填入下方，不要填 Microsoft Graph 令牌或账号密码。')
     ]),
     community({
-      name: 'netease-mail', title: tr('网易邮箱（163 / 126 / yeah.net）'), category: 'mail', zone: 'domestic', icon: 'file',
+      name: 'netease-mail', title: tr('网易邮箱（163 / 126 / yeah.net）'), category: 'mail', zone: 'domestic', icon: 'inbox',
       desc: tr('通过本机 IMAP 桥读取网易邮件，不连接邮箱大师应用本身'),
       bullets: ['IMAP', tr('邮件搜索'), tr('默认只读')],
       args: ['--from', 'git+https://github.com/huaiwen/NetEaseEmailConnector.git@v0.2.3', 'netease-email-connector', 'stdio'],
@@ -63,9 +62,9 @@ window.ConnectorPresets = function (tr) {
       tr('在网易邮箱的网页版开启 IMAP，生成客户端授权码。用仓库说明中的本机向导配置邮箱，选只读；不要把授权码发给智能体。'),
       tr('完成本机向导并安装 uv 后再保存。本入口读取该向导的本地配置，不会读取网易邮箱大师里的账号或自动授权。')
     ]),
-    google('google-chat', 'chat', 'Google Chat', 'social', tr('搜索会话、阅读工作区消息（Google 官方）'), [tr('会话'), tr('工作区消息')]),
+    google('google-chat', 'chat', 'Google Chat', 'social', 'messageDots', tr('搜索会话、阅读工作区消息（Google 官方）'), [tr('会话'), tr('工作区消息')]),
     community({
-      name: 'discord-readonly', title: tr('Discord（只读机器人）'), category: 'social', zone: 'international', icon: 'megaphone',
+      name: 'discord-readonly', title: tr('Discord（只读机器人）'), category: 'social', zone: 'international', icon: 'users',
       command: 'node', args: ['<到 index.mjs 的绝对路径>'], env: { DISCORD_TOKEN: '' },
       desc: tr('通过社区只读桥访问机器人获准读取的 Discord 频道，不发送消息'),
       bullets: ['Discord', tr('频道'), tr('只读')]
@@ -73,11 +72,11 @@ window.ConnectorPresets = function (tr) {
       tr('按项目说明在本机安装依赖，将参数替换为 index.mjs 的绝对路径。'),
       tr('在 Discord 开发者后台创建机器人，只授予需要的频道读取权限。填机器人 Token，不使用个人账号令牌。')
     ]),
-    google('google-drive', 'drive', 'Google Drive', 'docs', tr('搜索云端硬盘和读取文件（Google 官方）'), [tr('云盘'), tr('文件搜索')]),
-    google('google-docs', 'docs', 'Google Docs', 'docs', tr('读取和创建 Google 文档（Google 官方）'), [tr('文档'), tr('内容提取')]),
-    google('google-sheets', 'sheets', 'Google Sheets', 'docs', tr('读取和更新 Google 表格数据（Google 官方）'), [tr('表格'), tr('数据整理')]),
-    google('google-slides', 'slides', 'Google Slides', 'docs', tr('读取 Google 幻灯片及页面内容（Google 官方）'), [tr('演示文稿'), tr('页面')]),
-    google('google-calendar', 'calendar', 'Google Calendar', 'office', tr('查询 Google 日历和管理日程（Google 官方）'), [tr('日历'), tr('日程')]),
+    google('google-drive', 'drive', 'Google Drive', 'docs', 'cloud', tr('搜索云端硬盘和读取文件（Google 官方）'), [tr('云盘'), tr('文件搜索')]),
+    google('google-docs', 'docs', 'Google Docs', 'docs', 'fileText', tr('读取和创建 Google 文档（Google 官方）'), [tr('文档'), tr('内容提取')]),
+    google('google-sheets', 'sheets', 'Google Sheets', 'docs', 'sheetHeader', tr('读取和更新 Google 表格数据（Google 官方）'), [tr('表格'), tr('数据整理')]),
+    google('google-slides', 'slides', 'Google Slides', 'docs', 'slides', tr('读取 Google 幻灯片及页面内容（Google 官方）'), [tr('演示文稿'), tr('页面')]),
+    google('google-calendar', 'calendar', 'Google Calendar', 'office', 'calendar', tr('查询 Google 日历和管理日程（Google 官方）'), [tr('日历'), tr('日程')]),
     remote({
       name: 'notion-remote', title: tr('Notion（官方远程）'), category: 'docs', icon: 'book',
       url: 'https://mcp.notion.com/mcp',
@@ -85,7 +84,7 @@ window.ConnectorPresets = function (tr) {
       bullets: [tr('页面'), tr('数据库'), tr('搜索')]
     }, 'https://developers.notion.com/guides/mcp/build-mcp-client'),
     remote({
-      name: 'feishu-docs', title: tr('飞书云文档（官方远程）'), category: 'docs', zone: 'domestic', icon: 'file',
+      name: 'feishu-docs', title: tr('飞书云文档（官方远程）'), category: 'docs', zone: 'domestic', icon: 'pageTurn',
       url: '', badge: tr('需要服务地址'),
       desc: tr('连接飞书开放平台生成的云文档 MCP 地址，无需运行本地 Node 连接器'),
       bullets: [tr('云文档'), tr('搜索'), tr('评论')]
@@ -94,19 +93,19 @@ window.ConnectorPresets = function (tr) {
       tr('只在下方填写平台为该应用生成的地址。地址可能包含访问凭据，请不要分享给他人。')
     ]),
     remote({
-      name: 'github-readonly', title: tr('GitHub（只读）'), category: 'dev', icon: 'branch',
+      name: 'github-readonly', title: tr('GitHub（只读）'), category: 'dev', icon: 'eye',
       url: 'https://api.githubcopilot.com/mcp/readonly', approvalMode: '',
       desc: tr('通过 GitHub 服务端的只读模式查看仓库、Issue 和 PR'),
       bullets: [tr('只读'), tr('仓库'), 'PR']
     }, 'https://github.com/github/github-mcp-server/blob/main/docs/server-configuration.md'),
     remote({
-      name: 'linear-readonly', title: tr('Linear（只读）'), category: 'office', icon: 'list',
+      name: 'linear-readonly', title: tr('Linear（只读）'), category: 'office', icon: 'chart',
       url: 'https://mcp.linear.app/mcp/readonly', approvalMode: '',
       desc: tr('查询 Linear 的工单、项目和评论，只开放官方只读工具'),
       bullets: [tr('只读'), tr('工单'), tr('项目')]
     }, 'https://linear.app/docs/mcp'),
     remote({
-      name: 'atlassian', title: 'Jira / Confluence', category: 'office', icon: 'briefcase',
+      name: 'atlassian', title: 'Jira / Confluence', category: 'office', icon: 'board',
       url: 'https://mcp.atlassian.com/v2/mcp',
       desc: tr('通过 Atlassian 官方远程服务查询工单和团队知识库'),
       bullets: ['Jira', 'Confluence', 'OAuth']
@@ -118,7 +117,7 @@ window.ConnectorPresets = function (tr) {
       bullets: [tr('任务'), tr('项目'), tr('待办')]
     }, 'https://developer.todoist.com/api/v1/'),
     remote({
-      name: 'microsoft-learn', title: 'Microsoft Learn', category: 'dev', zone: 'general', icon: 'book',
+      name: 'microsoft-learn', title: 'Microsoft Learn', category: 'dev', zone: 'general', icon: 'cap',
       url: 'https://learn.microsoft.com/api/mcp', needsSetup: false, approvalMode: '', badge: tr('免登录'),
       desc: tr('查询微软官方文档与代码示例，适合 PowerShell、Office 和 Azure 开发'),
       bullets: [tr('文档'), tr('代码示例'), tr('只读')]
@@ -134,7 +133,7 @@ window.ConnectorPresets = function (tr) {
         link: docs('https://developers.google.com/youtube/v3/getting-started') }
     },
     remote({
-      name: 'mux', title: 'Mux Video / Data', category: 'media', icon: 'play',
+      name: 'mux', title: 'Mux Video / Data', category: 'media', icon: 'pulse',
       url: 'https://mcp.mux.com', badge: tr('需要服务凭证'),
       headers: { Authorization: '' },
       desc: tr('查询 Mux 视频资产、播放质量和直播活动（官方远程）'),
@@ -144,7 +143,7 @@ window.ConnectorPresets = function (tr) {
       tr('按官方指南把 Token ID 与 Secret 组成 Basic 凭证，填入下方 Authorization 请求头。')
     ]),
     remote({
-      name: 'figma-desktop', title: tr('Figma（桌面版）'), category: 'design', icon: 'image',
+      name: 'figma-desktop', title: tr('Figma（桌面版）'), category: 'design', icon: 'penTool',
       url: 'http://127.0.0.1:3845/mcp', badge: tr('需开启桌面服务'),
       desc: tr('读取当前 Figma 设计、截图与变量，从本机 Dev Mode 连接'),
       bullets: [tr('设计稿'), tr('截图'), 'Dev Mode']
@@ -153,7 +152,7 @@ window.ConnectorPresets = function (tr) {
       tr('Figma 保持打开时再保存连接器。桌面服务不支持写入画布，不使用受客户端准入限制的远程端点。')
     ]),
     {
-      name: 'adobe-express-developer', title: tr('Adobe Express（插件开发）'), category: 'design', zone: 'international', icon: 'book',
+      name: 'adobe-express-developer', title: tr('Adobe Express（插件开发）'), category: 'design', zone: 'international', icon: 'palette',
       transport: 'stdio', command: 'npx', args: ['-y', '@adobe/express-developer-mcp'],
       desc: tr('检索 Adobe Express 插件开发文档和 SDK 类型，不直接编辑设计稿'),
       bullets: ['SDK', tr('设计开发'), tr('官方文档')],
@@ -161,7 +160,7 @@ window.ConnectorPresets = function (tr) {
       guide: { steps: [tr('首次启用会下载 Adobe 官方 npm 包。')], link: docs('https://developer.adobe.com/express/add-ons/docs/guides/getting-started/local-development/mcp-server') }
     },
     community({
-      name: 'blender', title: 'Blender', category: 'animation', icon: 'image',
+      name: 'blender', title: 'Blender', category: 'animation', icon: 'cube',
       args: ['mcp-for-blender==2.5.2'],
       env: { BLENDER_HOST: '127.0.0.1', BLENDER_MCP_SAFE_MODE: '1' },
       desc: tr('通过本机社区插件处理 3D 场景、材质和渲染'),

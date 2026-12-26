@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { CONFIG_DIR, CODEX_HOME, writeFileAtomic } = require('./paths.cjs');
-const { FAMILIES, MODEL_EFFORT_LEVELS, MODEL_DEFAULT_EFFORTS, familyOf, instructionsFor, catalogFor } = require('./model-profiles.cjs');
+const { FAMILIES, MODEL_EFFORT_LEVELS, MODEL_DEFAULT_EFFORTS, familyOf, instructionsFor, catalogInstructionsFor, catalogFor } = require('./model-profiles.cjs');
 const { catalogRoutes } = require('./gemini-effort.cjs');
 const { resolveThinkingLang, languageDirective } = require('./thinking-language.cjs');
 const { loadSettings } = require('./settings.cjs');
@@ -78,19 +78,97 @@ function persistentMessagesFrom(models) {
   return out;
 }
 
-/** Template entry and persistent-mode messages, cached per codex binary (size + mtime). */
+/** Ultra sends the bundled model's `multi_agent_reasoning_effort` (Astra: xhigh). */
+function multiAgentEffortFrom(models) {
+  const out = {};
+  for (const model of models) {
+    const effort = model && model.multi_agent_reasoning_effort;
+    if (typeof effort === 'string' && effort) out[String(model.slug).toLowerCase()] = effort;
+  }
+  return out;
+}
+
+/** Match a picker id or a dated/prefixed alias to its bundled model entry. */
+function multiAgentEffortFor(slug, table) {
+  const id = String(slug || '').split(/[/:]/).pop().trim().toLowerCase();
+  if (!id) return null;
+  const match = Object.keys(table)
+    .filter((key) => id === key || id.startsWith(`${key}-`))
+    .sort((a, b) => b.length - a.length)[0];
+  return match ? table[match] : null;
+}
+
+/**
+ * Every bundled model entry, plus the legacy GPT-5.5 template. The template is
+ * only a fallback for ids the binary does not ship: cloning it for a bundled
+ * model drops that model's tool mode, Response Lite flag and experimental
+ * tools, which changes how Codex drives it.
+ */
 function loadTemplate(binary) {
   const st = fs.statSync(binary);
   const signature = `${st.size}:${st.mtimeMs}`;
   try {
     const cached = JSON.parse(fs.readFileSync(TEMPLATE_CACHE, 'utf-8'));
-    if (cached.signature === signature && cached.entry && cached.persistent) return cached;
+    if (cached.signature === signature && cached.entry && cached.entries && cached.persistent && cached.multiAgent) return cached;
   } catch (_) {}
   const models = extractBuiltinModels(binary);
-  const entry = models.find((m) => m.slug === PREFERRED_TEMPLATE) || models[models.length - 1];
+  const entries = Object.fromEntries(models.map((model) => [model.slug, model]));
+  const entry = entries[PREFERRED_TEMPLATE] || models[models.length - 1];
   const persistent = persistentMessagesFrom(models);
-  writeFileAtomic(TEMPLATE_CACHE, JSON.stringify({ signature, entry, persistent }));
-  return { entry, persistent };
+  const multiAgent = multiAgentEffortFrom(models);
+  writeFileAtomic(TEMPLATE_CACHE, JSON.stringify({ signature, entry, entries, persistent, multiAgent }));
+  return { entry, entries, persistent, multiAgent };
+}
+
+// Tools CoCode's app-server and renderer can service today. Async user
+// messages arrive as agentMessage items with delivery="async"; the transcript
+// renders them and the user can answer in the composer.
+//
+// `literature_search_query` stays out for a different reason: codex 0.177.4
+// derives a `web.run` schema that its own backend rejects with HTTP 400
+// ("Function 'web.run' is reserved for use by this model and must match the
+// configured schema", openai/codex#67627). Re-adding it breaks the whole turn,
+// including a bare "Reply only OK". This is not a missing CoCode backend.
+const SAFE_EXPERIMENTAL_TOOLS = new Set([
+  'request_user_input_async',
+  'send_message_to_user_async',
+  'clock',
+  'multi_agent_v2_in_code_mode'
+]);
+
+// GPT-6.0/6.1 bundle the old tool name. Codex 0.177.4 exposes the new name,
+// and the app-server answers `unsupported call` for the old one, so normalize
+// it before filtering. The behaviour is the same async agentMessage.
+const EXPERIMENTAL_TOOL_ALIASES = {
+  send_user_message_async: 'send_message_to_user_async'
+};
+
+// Shorthand families the gateway offers without the bundled model's suffix.
+const BUILTIN_ALIASES = {
+  'gpt-6.3': 'gpt-6.3-astra',
+  'gpt-6.2': 'gpt-6.2-sol',
+  'gpt-6.1': 'gpt-6.1-sol',
+  'gpt-6.0': 'gpt-6-sol',
+  'gpt-6': 'gpt-6-sol',
+  'gpt-5.6': 'gpt-5.6-sol'
+};
+
+/**
+ * Resolve an offered id to the matching bundled entry. Provider prefixes,
+ * date snapshots and effort suffixes must not make a sibling inherit another
+ * model's prompt or tool mode.
+ */
+function builtinSlugFor(slug, entries) {
+  const id = String(slug || '').split(/[/:]/).pop().trim().toLowerCase()
+    .replace(/--cocode-effort-\w+$/, '')
+    .replace(/(?:-(?:\d{4}-\d{2}-\d{2}|\d{8}|none|minimal|low|medium|high|xhigh|max|ultra|persistent|fast|tiered|latest))+$/, '');
+  if (!id) return '';
+  if (entries[id]) return id;
+  const prefixed = Object.keys(entries)
+    .filter((key) => id.startsWith(`${key}-`))
+    .sort((a, b) => b.length - a.length)[0];
+  if (prefixed) return prefixed;
+  return entries[BUILTIN_ALIASES[id]] ? BUILTIN_ALIASES[id] : '';
 }
 
 function readCatalogSlugs() {
@@ -101,20 +179,36 @@ function readCatalogSlugs() {
   }
 }
 
-/** Record the exact model ids the provider just returned. */
-function writeOfferedSlugs(slugs) {
+/** Keep the legacy id list readable by previous clients. */
+function writeOfferedSlugs(slugs, rows = slugs) {
   const models = [...new Set((Array.isArray(slugs) ? slugs : []).filter(Boolean))];
   if (!models.length) return;
-  writeFileAtomic(OFFERED_FILE, JSON.stringify({ models, at: Date.now() }));
+  const routing = require('./subagent-tiers.cjs').routingModels(rows);
+  writeFileAtomic(OFFERED_FILE, JSON.stringify({ models, routing, at: Date.now() }));
 }
 
-/** The provider's last offered ids; falls back to the current catalog for old installs. */
-function readOfferedSlugs() {
+function readOfferedModels() {
+  const { routingModels } = require('./subagent-tiers.cjs');
   try {
     const parsed = JSON.parse(fs.readFileSync(OFFERED_FILE, 'utf-8'));
-    if (Array.isArray(parsed.models) && parsed.models.length) return parsed.models.filter(Boolean);
+    if (Array.isArray(parsed.models) && parsed.models.length) {
+      const byId = new Map(routingModels(parsed.routing).map((row) => [row.id, row]));
+      return routingModels(parsed.models.map((id) => byId.get(id) || id));
+    }
   } catch (_) {}
-  return readCatalogSlugs();
+  return routingModels(readCatalogSlugs());
+}
+
+function readOfferedSlugs() {
+  return readOfferedModels().map((row) => row.id);
+}
+
+// Catalog order is optimized for tool visibility. Roles must follow provider
+// order, and must not learn stale extras kept solely to resume conversations.
+function catalogDelegation(settings, ids) {
+  const available = new Set(ids);
+  const offered = readOfferedModels().filter((row) => available.has(row.id));
+  return promptStore.subagentPrompt(settings, ids, { routing: offered.length ? offered : ids, channel: 'codex' });
 }
 
 // Codex 0.174 exposes up to 16 spawn_agent model overrides and takes the
@@ -123,11 +217,15 @@ function readOfferedSlugs() {
 // to, and push models announced for retirement to the end; every model stays
 // in the catalog and the main picker.
 const SPAWN_MODEL_SHORTLIST = [
+  /^GPT-6\.3-Astra$/i,
   /^GPT-6\.2-Astra$/i,
   /^GPT-6\.2-Sol$/i,
   /^Deepseek-v4\.1-flash$/i,
   /^Gemini-4-carbon$/i,
-  /^Claude-Sonnet-5\.5$/i
+  /^Claude-Sonnet-5\.6$/i,
+  /^Claude-Opus-5\.6$/i,
+  /^Claude-Sonnet-5\.5$/i,
+  /^Claude-Opus-5\.5$/i
 ];
 
 // Google has announced this model for retirement. It remains selectable as the
@@ -206,6 +304,12 @@ function promptSignature(settings, models = null) {
   // changed, so they must invalidate the catalog too.
   hash.update('\0mounts\0');
   hash.update(JSON.stringify((settings && settings.promptMounts) || {}));
+  for (const slug of models || readOfferedSlugs()) {
+    const family = familyOf(slug);
+    if (family.id === 'claude') continue;
+    const note = promptStore.activeRemoteNote(family, slug, settings);
+    if (note) hash.update(JSON.stringify(['remote-note-v1', slug, note]));
+  }
   // Custom instructions are baked into the same prompt, so editing them must
   // rebuild the catalog — otherwise the change would only land after a manual
   // restart, which is exactly the "it does nothing" feeling being fixed here.
@@ -214,7 +318,7 @@ function promptSignature(settings, models = null) {
   // The delegation policy names the configured child model and concurrency, so
   // switching either has to rebuild the catalog instead of keeping the old text.
   hash.update('\0subagents\0');
-  hash.update(promptStore.subagentPrompt(settings || loadSettings(), models || readOfferedSlugs()));
+  hash.update(catalogDelegation(settings || loadSettings(), models || readOfferedSlugs()));
   // Per-family catalog overrides (including the effort levels) are baked into the
   // same file, so editing model-profiles.cjs has to invalidate it as well.
   hash.update('\0families\0');
@@ -235,16 +339,139 @@ function promptSignature(settings, models = null) {
 
 /** Settings baked into the catalog; a change means a rewrite (and an engine restart). */
 function readCatalogOptions() {
-  let promptHash = null;
-  try {
-    promptHash = JSON.parse(fs.readFileSync(STATE_FILE, 'utf-8')).promptHash || null;
-  } catch (_) {}
+  let state = {};
+  try { state = JSON.parse(fs.readFileSync(STATE_FILE, 'utf-8')) || {}; } catch (_) {}
+  const promptHash = state.promptHash || null;
+  // A model can cap the configured window (6.3 Astra stops at 872K). Compare
+  // the setting that produced the catalog, not the capped value, or every
+  // turn looks like a context change and restarts the engine.
+  const configured = state.contextWindow != null && Number.isFinite(Number(state.contextWindow))
+    ? Number(state.contextWindow)
+    : null;
   try {
     const m = JSON.parse(fs.readFileSync(CATALOG_FILE, 'utf-8')).models[0];
-    return { contextWindow: m.context_window || null, multiAgent: m.multi_agent_version === 'v2', promptHash };
+    return { contextWindow: configured ?? (m.context_window || null), multiAgent: m.multi_agent_version === 'v2', promptHash };
   } catch (_) {
-    return { contextWindow: null, multiAgent: false, promptHash };
+    return { contextWindow: configured, multiAgent: false, promptHash };
   }
+}
+
+/**
+ * Build the catalog entries from a loaded template without touching disk, so
+ * tests can verify model selection against a fixed sample and release checks
+ * can still exercise the real bundled binary.
+ */
+function buildCatalog(builtin, slugs, settings) {
+  const unique = [...new Set((slugs || []).filter(Boolean))];
+  if (!unique.length) return null;
+  const { contextWindow, multiAgent } = settings || {};
+  const windowCaps = {};
+  const fallback = builtin.entry;
+  const persistentBySlug = builtin.persistent || {};
+  const multiAgentEffortBySlug = builtin.multiAgent || {};
+  // The delegation policy lives next to the shared rules; it is empty when the
+  // user switched sub-agents off, so a disabled feature costs no tokens.
+  const delegation = catalogDelegation(settings, unique);
+  const shared = [promptStore.systemPrompt(settings), delegation].filter(Boolean).join('\n\n');
+  // GPT keeps its bundled prompt. A user's shared system override still
+  // applies, but the bundled generic rules do not replace the official one.
+  const gptBase = [promptStore.userSystemPrompt(settings), delegation].filter(Boolean).join('\n\n');
+  // Read the signature before building, so the stored hash describes exactly the
+  // prompt files and language this catalog was built from.
+  const signature = promptSignature(settings, unique);
+  const models = unique.map((slug, i) => {
+    const family = familyOf(slug);
+    const fields = catalogFor(slug);
+    const officialSlug = family.id === 'openai' ? builtinSlugFor(slug, builtin.entries) : '';
+    const official = officialSlug ? builtin.entries[officialSlug] : null;
+    const template = official || fallback;
+    const officialTemplate = official && official.model_messages ? official.model_messages.instructions_template : '';
+    const templateMessages = { ...(template.model_messages || {}) };
+    delete templateMessages.instructions_template;
+    const multiAgentEffort = multiAgent ? multiAgentEffortFor(slug, multiAgentEffortBySlug) : null;
+    const messages = {
+      ...templateMessages,
+      instructions_template: officialTemplate
+        ? catalogInstructionsFor(gptBase, slug, settings, process.platform, officialTemplate)
+        : instructionsFor(shared, slug, settings, process.platform)
+    };
+    // A bundled model carries the official multi-agent role text. With the
+    // switch off there are no collaboration tools, so remove the role too.
+    if (!multiAgent) delete messages.multi_agent;
+    // Persistent instructions on 6.0/6.1 still name the old async tool.
+    if (typeof messages.persistent_instructions === 'string') {
+      messages.persistent_instructions = messages.persistent_instructions
+        .replace(/\bsend_user_message_async\b/g, 'send_message_to_user_async');
+    }
+    if (family.promptVariants && fields.supported_reasoning_levels?.some((l) => l.effort === 'persistent')) {
+      const key = promptStore.promptModelId(family, slug).toLowerCase();
+      const persistent = persistentBySlug[key];
+      if (persistent) {
+        if (!messages.persistent_instructions) Object.assign(messages, persistent);
+        if (family.persistentPrompt && settings?.promptMounts?.models?.[family.id] !== false) {
+          const supplement = fs.readFileSync(path.join(__dirname, 'prompts', 'models', family.persistentPrompt), 'utf8');
+          if (!String(messages.persistent_instructions || '').includes('CoCode long-task continuity')) {
+            messages.persistent_instructions = [messages.persistent_instructions, supplement.trim()].filter(Boolean).join('\n\n');
+          }
+        }
+      }
+    }
+    // Index into the bundled catalog stops at 872K for 6.3 Astra. A larger
+    // user setting must not make auto-compaction wait past the real limit.
+    const officialMax = official ? Number(template.max_context_window) || 0 : 0;
+    if (officialMax > 0) windowCaps[slug] = officialMax;
+    const configured = Number(contextWindow) || officialMax || 0;
+    const effectiveContext = officialMax > 0 ? Math.min(configured, officialMax) : contextWindow;
+    // Keep audio only when the bundled entry declares it and the codex
+    // app-server can carry localAudio (GPT-6.3 Astra today). Other models
+    // keep the text/image surface until their transport is wired.
+    const inputModalities = Array.isArray(template.input_modalities)
+      ? template.input_modalities.filter((modality) => modality !== 'audio'
+        || Boolean(official && Array.isArray(official.input_modalities) && official.input_modalities.includes('audio')))
+      : ['text', 'image'];
+    const experimentalTools = Array.isArray(template.experimental_supported_tools)
+      ? [...new Set(template.experimental_supported_tools
+        .map((tool) => EXPERIMENTAL_TOOL_ALIASES[tool] || tool)
+        .filter((tool) => SAFE_EXPERIMENTAL_TOOLS.has(tool)
+          && (tool !== 'multi_agent_v2_in_code_mode' || Boolean(multiAgent))))]
+      : [];
+    return {
+      ...template,
+      // Per-family overrides win over the bundled entry (see model-profiles.cjs).
+      // catalogFor() includes model-specific reasoning levels as well.
+      ...fields,
+      // Ultra is resolved by codex to the bundled model's multi-agent effort.
+      // With sub-agents off it stays null, so Ultra falls back to max instead
+      // of quietly sending a lower ordinary level.
+      multi_agent_reasoning_effort: multiAgentEffort || null,
+      // The bundled model carries its own tool mode, Response Lite flag,
+      // experimental tools and model messages. Keep them: cloning GPT-5.5
+      // put a code-mode model back on the direct tool surface.
+      model_messages: messages,
+      experimental_supported_tools: experimentalTools,
+      input_modalities: inputModalities,
+      // CoCode writes one compact_prompt for every model (codex-config.cjs).
+      // The official hash describes OpenAI's own compaction format, so a
+      // model switch would trigger a needless checkpoint compaction.
+      comp_hash: fallback.comp_hash,
+      supports_search_tool: Boolean(family.searchTool),
+      slug,
+      display_name: slug,
+      description: '',
+      context_window: effectiveContext,
+      max_context_window: effectiveContext,
+      auto_compact_token_limit: null,
+      visibility: 'list',
+      priority: i,
+      upgrade: null,
+      availability_nux: null,
+      // v2 gives the model the `collaboration` tools (spawn_agent, followup_task…).
+      // Omitted metadata falls back to the feature flags, which are off; copying
+      // the template's v2 here made "sub-agents off" still advertise the tools.
+      multi_agent_version: multiAgent ? 'v2' : undefined
+    };
+  });
+  return { models, signature, contextWindow: contextWindow ?? null, windowCaps };
 }
 
 /**
@@ -252,67 +479,15 @@ function readCatalogOptions() {
  * null when it could not be built (codex then falls back to its defaults).
  */
 function writeCatalog(binary, slugs, settings) {
-  const unique = [...new Set(slugs.filter(Boolean))];
+  const unique = [...new Set((slugs || []).filter(Boolean))];
   if (!unique.length) return null;
-  const { contextWindow, multiAgent } = settings || {};
   try {
     const builtin = loadTemplate(binary);
-    const template = builtin.entry;
-    const persistentBySlug = builtin.persistent || {};
-    const templateMessages = { ...template.model_messages };
-    delete templateMessages.persistent_instructions;
-    delete templateMessages.persistent_turn_budget;
-    // The delegation policy lives next to the shared rules; it is empty when the
-    // user switched sub-agents off, so a disabled feature costs no tokens.
-    const instructions = [promptStore.systemPrompt(settings), promptStore.subagentPrompt(settings, readOfferedSlugs())]
-      .filter(Boolean)
-      .join('\n\n');
-    // Read the signature before building, so the stored hash describes exactly the
-    // prompt files and language this catalog was built from.
-    const signature = promptSignature(settings);
-    const models = unique.map((slug, i) => {
-      const family = familyOf(slug);
-      const fields = catalogFor(slug);
-      const messages = { ...templateMessages, instructions_template: instructionsFor(instructions, slug, settings) };
-      if (family.promptVariants && fields.supported_reasoning_levels?.some((l) => l.effort === 'persistent')) {
-        const key = promptStore.promptModelId(family, slug).toLowerCase();
-        const persistent = persistentBySlug[key];
-        if (persistent) {
-          Object.assign(messages, persistent);
-          if (family.persistentPrompt && settings?.promptMounts?.models?.[family.id] !== false) {
-            const supplement = fs.readFileSync(path.join(__dirname, 'prompts', 'models', family.persistentPrompt), 'utf8');
-            messages.persistent_instructions = [persistent.persistent_instructions, supplement.trim()].filter(Boolean).join('\n\n');
-          }
-        }
-      }
-      return {
-        ...template,
-        // Per-family overrides win over the GPT-shaped template (see model-profiles.cjs).
-        // catalogFor() includes model-specific reasoning levels as well.
-        ...fields,
-        // Family-specific prompt notes. Persistent-mode instructions and the 24h
-        // turn budget come from the bundled entry for this model, not from the
-        // GPT-5.5 template; without them a persistent turn has no deadline.
-        model_messages: messages,
-        supports_search_tool: Boolean(family.searchTool),
-        slug,
-        display_name: slug,
-        description: '',
-        context_window: contextWindow,
-        max_context_window: contextWindow,
-        auto_compact_token_limit: null,
-        visibility: 'list',
-        priority: i,
-        upgrade: null,
-        availability_nux: null,
-        // v2 gives the model the `collaboration` tools (spawn_agent, followup_task…).
-        // Omitted metadata falls back to the feature flags, which are off; copying
-        // the template's v2 here made "sub-agents off" still advertise the tools.
-        multi_agent_version: multiAgent ? 'v2' : undefined
-      };
-    });
-    writeFileAtomic(CATALOG_FILE, JSON.stringify({ models }), 0o600);
-    writeFileAtomic(STATE_FILE, JSON.stringify({ promptHash: signature, at: Date.now() }));
+    const built = buildCatalog(builtin, unique, settings);
+    if (!built) return null;
+    writeFileAtomic(CATALOG_FILE, JSON.stringify({ models: built.models }), 0o600);
+    writeFileAtomic(STATE_FILE, JSON.stringify({ promptHash: built.signature, contextWindow: built.contextWindow, at: Date.now() }));
+    require('./context-windows.cjs').setCatalogCaps(built.windowCaps);
     return CATALOG_FILE;
   } catch (err) {
     console.error('[catalog] failed to build model catalog:', err.message);
@@ -320,4 +495,4 @@ function writeCatalog(binary, slugs, settings) {
   }
 }
 
-module.exports = { CATALOG_FILE, readCatalogSlugs, readOfferedSlugs, writeOfferedSlugs, resolveCatalogSlug, readCatalogOptions, writeCatalog, promptSignature, prioritizeSpawnModels, SPAWN_MODEL_SHORTLIST, RETIRED_SPAWN_MODELS };
+module.exports = { CATALOG_FILE, readCatalogSlugs, readOfferedModels, readOfferedSlugs, writeOfferedSlugs, resolveCatalogSlug, readCatalogOptions, buildCatalog, writeCatalog, promptSignature, prioritizeSpawnModels, SPAWN_MODEL_SHORTLIST, RETIRED_SPAWN_MODELS };

@@ -72,7 +72,7 @@ test('sidebar distinguishes loading and failure from genuinely empty saved histo
   const source = appSource();
   const S = {
     projects: [], projectsStatus: 'loading', threadsStatus: 'loading',
-    engine: { status: 'starting' }, search: '', threadLists: {},
+    engine: { status: 'starting' }, search: '', threadLists: {}, threadLimits: {}, threadHasMore: {},
     worktreeOwner: new Map(), runningThreads: new Set()
   };
   const tree = {
@@ -85,7 +85,7 @@ test('sidebar distinguishes loading and failure from genuinely empty saved histo
   let projects = [{ id: 'project', path: '/workspace', exists: true }];
   const history = [{ id: 'saved-thread', cwd: '/workspace' }];
   const context = vm.createContext({
-    S, $: () => tree, tr: (s) => s,
+    S, THREAD_PAGE: 50, $: () => tree, tr: (s) => s,
     h: (_tag, data, ...children) => ({ data, children: children.filter(Boolean) }),
     document: { body: { classList: { contains: () => false } } },
     requestAnimationFrame: () => 1, cancelAnimationFrame: () => {},
@@ -137,11 +137,11 @@ test('bulk refresh coalesces project paints without hiding slow results or repla
   const source = appSource();
   const projects = Array.from({ length: 40 }, (_, i) => ({ id: `p${i}`, path: `/${i}`, exists: true }));
   const S = { projects, projectsStatus: 'ready', threadsStatus: 'loading', engine: { status: 'ready' },
-    threadLists: {}, worktreeOwner: new Map(), runningThreads: new Set() };
+    threadLists: {}, threadLimits: {}, threadHasMore: {}, worktreeOwner: new Map(), runningThreads: new Set() };
   const frames = new Map(), paints = [];
   let frameId = 0, block = null, generation = 1;
   const ctx = vm.createContext({
-    S, $: () => ({ scrollTop: 0 }), UNCATEGORIZED_KEY: '_uncategorized', worktreeFoldersFor: async () => [],
+    S, THREAD_PAGE: 50, $: () => ({ scrollTop: 0 }), UNCATEGORIZED_KEY: '_uncategorized', worktreeFoldersFor: async () => [],
     listThreadsByActivity: async ({ cwd }) => {
       const name = `generation ${generation}`;
       if (block && cwd === '/39') await block;

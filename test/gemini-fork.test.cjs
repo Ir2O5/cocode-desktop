@@ -107,6 +107,10 @@ test('Gemini ACP applies notes on a model switch or edit, not on every message',
   const store = require('../src/main/prompt-store.cjs');
   const { FAMILIES } = require('../src/main/model-profiles.cjs');
   const dir = store.materialize('gemini', FAMILIES);
+  const builtin = (name) => fs.readFileSync(path.join(__dirname, '../src/main/prompts/models/gemini', name + '.md'), 'utf8').trim();
+  const carbon = builtin('carbon');
+  const neon = builtin('neon');
+  assert.ok(carbon && neon && carbon !== neon);
   const send = async (model, input) => {
     await f.begin(f.root, input, model);
     const blocks = f.calls.findLast((c) => c.method === 'session/prompt').p.prompt;
@@ -114,17 +118,21 @@ test('Gemini ACP applies notes on a model switch or edit, not on every message',
     assert.equal(blocks.at(-1).text, input);
     return blocks.slice(0, -1).map((b) => b.text).join('\n');
   };
-  assert.match(await send('Gemini-4-carbon', 'one'), /reproduce a finding/);
+  const context = (notes) => `<cocode_context>\nCurrent model notes (replace any previous model notes):\n${notes}\n</cocode_context>`;
+  assert.equal(await send('Gemini-4-carbon', 'one'), context(carbon));
   assert.equal(await send('Gemini-4-carbon', 'two'), '');
-  assert.match(await send('Gemini-4-neon', 'three'), /identifiers, units and order/);
+  assert.equal(await send('Gemini-4-neon', 'three'), context(neon));
   fs.writeFileSync(path.join(dir, 'Gemini-4-neon.md'), 'EDITED NEON');
   assert.match(await send('Gemini-4-neon', 'four'), /EDITED NEON/);
-  assert.doesNotMatch(await send('Gemini-4-carbon', 'five'), /EDITED NEON/);
+  assert.equal(await send('Gemini-4-carbon', 'five'), context(carbon));
   await f.begin(f.root, 'six', 'Gemini-4-neon');
   await f.end(f.root, '', { stopReason: 'cancelled' });
   assert.match(await send('Gemini-4-neon', 'retry'), /EDITED NEON/);
   assert.match(await send('gemini-unmapped', 'fallback'), /Previous model notes no longer apply/);
-  assert.doesNotMatch(JSON.stringify(f.engine._turns(f.root)), /EDITED NEON|reproduce a finding/);
+  const history = JSON.stringify(f.engine._turns(f.root));
+  for (const note of [carbon, neon, 'EDITED NEON']) {
+    assert.ok(!history.includes(JSON.stringify(note).slice(1, -1)), 'model notes leaked into history');
+  }
 });
 
 test('selected prefix survives reopening, new prompts and fork-of-fork; parent is unchanged', async () => {

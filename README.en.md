@@ -102,7 +102,7 @@ These clips show the desktop app in its light theme, using sample projects and c
 - **Sub-Agent Routing & Custom Roles**: Provides three-tier cross-channel routing (`quick` / `standard` / `deep`), supports custom role definitions under `~/.codex-agent/agents/*.md` (compatible with Claude Code and Gemini CLI role files), and enforces single-level delegation to prevent recursive spawning.
 - **CoBot Workbench**: Supports multiple CoBots with distinct avatars, personas, versioned per-bot memories, workspace bounds, group chat coordination, identity-verified peer consultations, pre-run policy gates (`cobot-policy.json`), and local scheduled tasks (with a 6-hour catch-up window on restart).
 - **Connectors & Extensions**: Hot-loads local stdio or Streamable HTTP MCP servers, integrates WeCom via QR-code authorization using `@wecom/cli`, and hosts sandboxed DeepSeek Harness plugins (`dsh`).
-- **Local Privacy & Optional Desktop Control**: Includes offline voice input (`SenseVoice-Small` via sherpa-onnx WASM for Chinese, English, Japanese, Korean and Cantonese, transcribed locally), layered local memory with offline WordNet-derived lexicon recall, optional allowlisted background GUI control via [Cua Driver](https://github.com/trycua/cua) (gated behind Full Access and explicit confirmation), and non-intrusive global `Esc` cancellation.
+- **Local Privacy & Optional Desktop Control**: Includes offline voice input (`SenseVoice-Small` via sherpa-onnx WASM for Chinese, English, Japanese, Korean and Cantonese, transcribed locally; the runtime is downloaded from the official GitHub Release on first use and then cached), layered local memory with offline WordNet-derived lexicon recall, optional allowlisted background GUI control via [Cua Driver](https://github.com/trycua/cua) (gated behind Full Access and explicit confirmation), and non-intrusive global `Esc` cancellation.
 
 ---
 
@@ -145,7 +145,6 @@ pnpm start
 
 ```sh
 pnpm office:install    # Install pure-JS Office read/write dependencies (exceljs, docx, pdf-lib, pptxgenjs, etc.)
-pnpm voice:prepare     # Download and verify offline speech runtime and SenseVoice-Small weights
 pnpm test              # Run full Node test suite (platform-specific tests may require local binaries/environments)
 ```
 

@@ -58,7 +58,6 @@ test('the server manifest carries the driver for all six platforms', () => {
 test('a new server manifest reaches clients within minutes despite the CDN', () => {
   // Cloudflare keeps /tools/manifest.json for hours; the query bucket bypasses that.
   assert.ok(/v=\$\{Math\.floor\(Date\.now\(\) \/ MANIFEST_TTL_MS\)\}/.test(read('src/main/native-tools.cjs')));
-  assert.ok(/SERVER_HOST="\$\{1:-172\.96\.19\.225\}"/.test(read('native-tools/deploy-to-server.sh')), 'deploys to the cocode.one host');
 });
 
 test('nothing is fetched from Cua\'s own installer any more', () => {
@@ -79,7 +78,7 @@ test('the installed component is found and preferred', () => {
 test('macOS runs it embedded so the permissions are CoCode\'s', () => {
   assert.deepStrictEqual(sc.launchArgs('/x/cua-driver', true).slice(1), process.platform === 'darwin'
     ? ['mcp', '--embedded', '--direct', '--host-bundle-id', 'com.cocode.desktop']
-    : ['mcp']);
+    : ['mcp', '--embedded', '--direct']);
   if (process.platform === 'darwin') {
     const env = sc.mcpServer({ screenControl: { enabled: true } }).env;
     assert.strictEqual(env.CUA_DRIVER_EMBEDDED, '1', 'only the exact value 1 enables embedded mode');
@@ -93,8 +92,9 @@ test('a driver from Cua\'s own installer keeps its old launch mode', () => {
 });
 
 test('CoCode asks for the macOS permissions itself', () => {
-  const src = read('src/main/screen-control.cjs');
+  const src = read('src/main/permission-health.cjs');
   assert.ok(/isTrustedAccessibilityClient\(true\)/.test(src), 'accessibility prompt for CoCode');
+  assert.ok(/permissionGuide\(\)\.start\(\{ mode: mode === 'takeover' \? 'takeover' : 'setup'/.test(read('src/main/ipc/connectors.cjs')), 'screen control uses the step-by-step guide');
   assert.ok(/getMediaAccessStatus\('screen'\)/.test(src), 'screen recording status of CoCode');
   assert.ok(!/permissions', 'grant'/.test(src), 'no CuaDriver.app permission flow');
 });
@@ -102,6 +102,12 @@ test('CoCode asks for the macOS permissions itself', () => {
 process.stdout.write('\nscreen control: settings page\n');
 
 const SEC = read('src/renderer/security.js');
+
+test('screen-control copy keeps takeover out of its own mode', () => {
+  assert.ok(!SEC.includes('接管模式：点侧栏底部'), 'the page intro describes screen control only');
+  assert.ok(!SEC.includes('同时管屏幕操作和接管模式'), 'the master switch describes its own component');
+  assert.ok(!SEC.includes('屏幕操作和接管都不能操作它'), 'the app deny list is described without naming either mode');
+});
 
 test('turning it on installs the component first, with a progress bar', () => {
   assert.ok(/if \(on && !st\.installed\)/.test(SEC) && /await api\.screen\.install\(\)/.test(SEC));

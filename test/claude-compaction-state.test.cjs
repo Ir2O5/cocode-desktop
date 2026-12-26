@@ -65,6 +65,7 @@ async function compact(h, sessionID) {
     assert.strictEqual(out.prompt, undefined, 'the default template must not be replaced');
     assert.strictEqual(out.context.length, 1);
     assert.ok(/user's own words/.test(out.context[0]));
+    assert.ok(/Keep every file path, directory and file name mentioned in this session verbatim/.test(out.context[0]));
     assert.ok(/error/i.test(out.context[0]));
   });
 

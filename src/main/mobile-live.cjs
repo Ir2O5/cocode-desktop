@@ -59,7 +59,10 @@ class LiveMobileTurns {
       if (!value.text && old?.text) item.text = old.text;
       if (!value.output && old?.output) item.output = old.output;
     } else if (method === 'item/agentMessage/delta' || /item\/reasoning\/(?:summaryTextDelta|textDelta)$/.test(method)) {
-      item = { ...old, id, type: method.includes('reasoning') ? 'reasoning' : 'agentMessage',
+      const type = method.includes('reasoning') ? 'reasoning' : 'agentMessage';
+      // Only the prefix is retained for reconnects. Live delivery is separate.
+      if (old?.streaming && old.type === type && old.text?.length === MAX_DELTA) return;
+      item = { ...old, id, type,
         text: ((old?.text || '') + String(params.delta || '')).slice(0, MAX_DELTA), streaming: true };
     } else if (method === 'item/commandExecution/outputDelta' && old) {
       item = { ...old, output: ((old.output || '') + String(params.delta || '')).slice(-8000) };

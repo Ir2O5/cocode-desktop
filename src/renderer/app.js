@@ -7,7 +7,7 @@
  */
 (function () {
   const tr = window.I18N.t;
-  const { $, h, on, esc, icon, popover, dialog, toast, relativeTime, basename, diffStats, renderDiff, splitDiffByFile, contextMenu } = window.UI;
+  const { $, h, on, esc, icon, popover, closePopover, dialog, toast, relativeTime, basename, diffStats, renderDiff, splitDiffByFile, contextMenu } = window.UI;
   const api = window.agent;
 
   const PERMISSIONS = {
@@ -47,6 +47,8 @@
 
   // English shows the raw level name: "Extra high" overflowed the picker.
   const EFFORT_LABELS = { none: tr('无'), minimal: tr('最低'), low: tr('低'), medium: tr('中'), high: tr('高'), xhigh: window.I18N.lang === 'en' ? 'xhigh' : tr('极高'), max: tr('最高'), ultra: tr('超高'), persistent: '∞', default: tr('默认') };
+  let pillEffortState = null;
+  let pillEffortRoller = null;
   // A model may rename a level (two-state families: 不思考 / 思考). The label rides
   // along with the model list, so the picker never has to guess the family.
   function effortLabel(model, effort) {
@@ -62,6 +64,8 @@
   ];
   const SUGGESTED_SKILLS = ['office-pdf', 'office-word', 'office-excel', 'office-ppt'];
 
+  const THREAD_PAGE = 50;
+
   const S = {
     settings: null,
     auth: null,
@@ -73,6 +77,10 @@
     threadLists: {}, // projectId -> Thread[]
     collapsed: new Set(),
     expandedLists: new Set(),
+    // A project loads its newest page first; 'all' means "加载更早的对话" finished.
+    threadLimits: {},
+    threadHistoryLoading: new Set(),
+    threadHasMore: {},
     activeProjectId: null,
     activeThreadId: null,
     // Conversations started by a scheduled task, so the sidebar can mark them.
@@ -80,6 +88,11 @@
     // Permission picked in the composer before the first message: it belongs to
     // that draft conversation, not to the global default in 设置.
     draftPermissionMode: null,
+    // Screen grant of the draft conversation (off / window); takeover is S.takeover.
+    // null follows the last global choice; a draft send pins it to the thread.
+    draftScreenMode: null,
+    // The draft has already shown (and the user accepted) the screen notice.
+    draftScreenRiskShown: false,
     // A new draft gets a new identity so an in-flight send cannot consume it.
     draftFast: { enabled: false },
     views: new Map(), // threadId -> TView
@@ -98,7 +111,7 @@
     readyWaiters: [],
     engineGeneration: 0,
     knownWindows: {}, // model id -> effective context window reported by codex
-    learnedWindows: {}, // model id -> real window stated by the provider (context-windows.cjs)
+    learnedWindows: {}, // model id -> provider or catalog cap (context-windows.cjs)
     attachments: [],
     quotes: [],
     annotations: [],
@@ -108,6 +121,7 @@
   };
   window.AppState = S;
   let backgroundTasks = null;
+  let takeover = null; // features/takeover.js, wired at the end of this file
   let suggMotion = null;
 
 
@@ -119,6 +133,9 @@
     document.body.classList.add(`platform-${api.platform}`);
     window.I18N.apply();
     [S.settings, S.info] = await Promise.all([api.getSettings(), api.appInfo()]);
+    // Captured before onboarding can finish the profile, so the one-time release
+    // notice knows whether this launch is a fresh install or an upgrade.
+    S.freshInstall = !S.settings.lastSeenReleaseVersion && !(S.settings.profile && S.settings.profile.completed);
     applyTheme();
     // Desktop pet and plugin colour theme; nothing waits on them.
     refreshPlugins().catch((err) => console.warn('[plugins]', err));
@@ -170,9 +187,23 @@
     api.on.agentMessageReceived?.((entry) => {
       const view = S.views.get(entry?.threadId);
       if (!view) return;
-      rememberPeerMessage(view, entry);
-      if (view.loaded && view.id === S.activeThreadId) window.ThreadRender.renderPeerInbox(view, { follow: true });
+      const active = rememberPeerMessage(view, entry);
+      if (view.loaded && view.id === S.activeThreadId) {
+        if (active) scheduleTurnRender(view.id, active.id);
+        window.ThreadRender.renderPeerInbox(view, { follow: true });
+      }
     });
+    if (api.on.screenForceStop) {
+      api.on.screenForceStop(() => {
+        takeover?.cancelPending();
+        // Double Esc pauses the screen tools only. The turn keeps running and the
+        // grant is unchanged; the relay hands the model a tool error it can read.
+        if (api.screen && typeof api.screen.setPaused === 'function') {
+          api.screen.setPaused(true).catch(() => {});
+        }
+        // Pausing is deliberate (double Esc or the pill); no toast.
+      });
+    }
     api.on.serverRequest(onServerRequest);
     api.on.authChanged(() => { refreshAuth(); window.Automations.changed(); });
     api.on.menu(onMenuCommand);
@@ -197,10 +228,14 @@
     api.on.retryUpdate((p) => onRetryUpdate(p));
     api.on.retryRecovered((p) => onRetryRecovered(p));
     api.on.retryExhausted((p) => onRetryExhausted(p));
-    // Windows learned from provider rejections, and the compact-and-retry that follows one.
-    if (typeof api.on.contextWindows === 'function') api.on.contextWindows((w) => { S.learnedWindows = w || {}; });
+    // Pick up catalog changes before resuming threads on a restarted engine.
+    const updateWindows = (w) => {
+      S.learnedWindows = w || {};
+      if (S.booted) renderContextRing();
+    };
+    if (typeof api.on.contextWindows === 'function') api.on.contextWindows(updateWindows);
     if (typeof api.on.contextRecovery === 'function') api.on.contextRecovery((p) => onContextRecovery(p));
-    if (typeof api.contextWindows === 'function') api.contextWindows().then((w) => { S.learnedWindows = w || {}; }).catch(() => {});
+    if (typeof api.contextWindows === 'function') await api.contextWindows().then(updateWindows).catch(() => {});
     // A missing bridge method must never take the whole app down with a red
     // banner: an older preload simply means no badge until the next build.
     if (api.on && typeof api.on.updateState === 'function') api.on.updateState((st) => onUpdateState(st));
@@ -250,6 +285,7 @@
     // A plugin colour theme drawn for one scheme only forces that scheme.
     const theme = pluginScheme() || S.settings.theme || 'system';
     window.UI.applyMotion(S.settings);
+    window.UI.applyFontSize(S.settings);
     // Cross-fade the colour tokens when the theme actually changes (not on first
     // paint). The class must outlive the transition so the freeze on element-level
     // transitions covers the whole fade; --theme-dur is 260ms.
@@ -260,7 +296,10 @@
     // instant instead (the colours are still correct, only the cross-fade is skipped).
     const writing = S.runningThreads.size > 0 || Boolean(window.ThreadRender && window.ThreadRender.paceBusy && window.ThreadRender.paceBusy());
     clearTimeout(applyTheme.timer);
-    if (root.dataset.theme && root.dataset.theme !== theme && !window.UI.motionReduced() && !writing) {
+    const palette = root.dataset.palette;
+    window.ColorThemes.apply(document, S.settings.pluginTheme);
+    const changed = root.dataset.theme !== theme || root.dataset.palette !== palette;
+    if (root.dataset.theme && changed && !window.UI.motionReduced() && !writing) {
       root.classList.add('theme-switching');
       applyTheme.timer = setTimeout(() => root.classList.remove('theme-switching'), 320);
     } else {
@@ -282,10 +321,12 @@
     if (activeView?.loaded && previousCostScope !== turnCostScope()) window.ThreadRender.renderAll(activeView, renderHooks);
     document.body.classList.remove('booting');
     if (!S.auth.mode || !S.auth.ready) {
+      window.WhatsNew?.hide();
       window.Onboarding.show(S.auth);
       return;
     }
     window.Onboarding.hide();
+    permissionGuide.ready();
     if (!S.settings.profile.completed && !S.profilePrompted) {
       // First run: get to know the user before the main screen.
       S.profilePrompted = true;
@@ -304,6 +345,7 @@
     }
     loadModels();
     refreshAccountProfile();
+    if (S.settings.profile.completed) window.WhatsNew?.maybeShow();
   }
   window.App = { refreshAuth };
 
@@ -334,24 +376,53 @@
     // Loaded threads do not survive an app-server restart. Keep the view objects (an
     // in-flight submit may hold one) but require a resume, and settle running turns.
     S.engineGeneration = (S.engineGeneration || 0) + 1;
+    const generation = S.engineGeneration;
+    let visible = null;
     for (const v of S.views.values()) {
       // The native engines have their own processes and turn lifecycles; a
       // Codex reconnect says nothing about whether their turn has stopped.
       if (v.meta && (v.meta.engine === 'claude' || v.meta.engine === 'gemini')) continue;
+      if (v.id === S.activeThreadId) visible = v;
       v.resumed = false;
-      v.loaded = false;
+      if (v !== visible) v.loaded = false;
       v.historyLoad = v.olderPage = null;
       for (const t of v.turns) {
-        if (t.status === 'inProgress' && !t._placeholder) t.status = 'interrupted';
+        if (t.status === 'inProgress' && !t._placeholder) {
+          t.status = 'interrupted';
+          if (v === visible) scheduleTurnRender(v.id, t.id);
+        }
       }
-      S.runningThreads.delete(v.id);
+      if (!v.turns.some((t) => t._placeholder)) S.runningThreads.delete(v.id);
     }
     for (const fn of S.readyWaiters.splice(0)) fn();
     if (!S.booted) return refreshAuth();
+    updateComposerState();
     await refreshAuth();
+    if (generation !== S.engineGeneration) return;
     await refreshAllThreadLists();
+    if (generation !== S.engineGeneration) return;
     loadSkillSuggestions();
-    if (S.activeThreadId) openThread(S.activeThreadId);
+    // Reconnecting is not navigation. openThread would close other panels,
+    // restore a draft and rebuild the transcript under the reader's cursor.
+    if (!visible || S.activeThreadId !== visible.id || S.views.get(visible.id) !== visible ||
+        visible.resumed || visible.historyLoad || visible.turns.some((t) => t._placeholder)) return;
+    const repaint = !visible.loaded || visible.historyOnly;
+    try {
+      await loadThread(visible.id);
+      if (generation !== S.engineGeneration || S.activeThreadId !== visible.id || S.views.get(visible.id) !== visible) return;
+      if (repaint) {
+        window.ThreadRender.renderAll(visible, renderHooks);
+        loadPeerInbox(visible);
+        window.Panel.follow(visible);
+        renderHeader();
+        renderContextRing();
+      }
+      updateComposerState();
+    } catch (err) {
+      if (err.name !== 'AbortError' && S.activeThreadId === visible.id) {
+        toast(tr("无法加载会话：{0}", [err.message]), { kind: 'error' });
+      }
+    }
   }
 
   function renderEngineBadge() {
@@ -644,6 +715,8 @@
     if (seq !== historyLoadSeq || S.engine.status !== 'ready') return;
     if (S.engine.status === 'ready') {
       try {
+        // One page reaches the unassigned conversations near the top. Older
+        // ones are added by "加载更早的对话" or by a search hit.
         const res = await listThreadsByActivity({ limit: 100, modelProviders: [] });
         if (seq !== historyLoadSeq || S.engine.status !== 'ready') return;
         const byId = new Map();
@@ -693,14 +766,21 @@
     if (S.engine.status !== 'ready') return false;
     const superseded = () => batchSeq !== null && (batchSeq !== historyLoadSeq || S.engine.status !== 'ready');
     try {
-      const res = await listThreadsByActivity({ cwd: p.path, limit: 50, modelProviders: [] });
+      // Newest page first so the sidebar paints immediately. "加载更早的对话"
+      // switches the project to 'all' and re-reads the same engines in full.
+      const all = S.threadLimits[projectId] === 'all';
+      const page = all ? {} : { limit: THREAD_PAGE };
+      const res = await listThreadsByActivity({ cwd: p.path, ...page, modelProviders: [] });
       // Conversations running in an independent copy (features/worktree.js) have
       // the copy as their folder; they still belong to this project.
       for (const dir of await worktreeFoldersFor(p.path)) {
         if (superseded()) return false;
         S.worktreeOwner.set(dir, p.id);
-        const more = await listThreadsByActivity({ cwd: dir, limit: 20, modelProviders: [] }).catch(() => null);
-        if (more && more.data) res.data = [...(res.data || []), ...more.data];
+        const more = await listThreadsByActivity({ cwd: dir, ...page, modelProviders: [] }).catch(() => null);
+        if (more && more.data) {
+          res.data = [...(res.data || []), ...more.data];
+          res.hasMore = Boolean(res.hasMore || more.hasMore);
+        }
       }
       if (superseded()) return false;
       // The session index is append-only: renaming a thread appends a second row
@@ -716,6 +796,7 @@
         if (!prev || (t.updatedAt || 0) >= (prev.updatedAt || 0)) byId.set(t.id, t);
       }
       S.threadLists[projectId] = [...byId.values()];
+      S.threadHasMore[projectId] = Boolean(res.hasMore);
       for (const t of S.threadLists[projectId]) {
         if (t.status && t.status.type === 'active') S.runningThreads.add(t.id);
       }
@@ -726,6 +807,37 @@
     if (batchSeq === null) renderSidebar();
     else scheduleSidebarRefresh();
     return true;
+  }
+
+  /**
+   * Read a project's whole history on demand. Codex answers 100 rows per call
+   * and rebuilding a page is not free, so the sidebar keeps the newest page for
+   * a fast start and only pays for the rest when the reader goes further back.
+   */
+  async function loadThreadHistory(projectId) {
+    if (!projectId || S.threadLimits[projectId] === 'all' || S.threadHistoryLoading.has(projectId)) return;
+    S.threadHistoryLoading.add(projectId);
+    S.threadLimits[projectId] = 'all';
+    renderSidebar();
+    try {
+      const ok = await refreshThreadList(projectId);
+      if (!ok) {
+        delete S.threadLimits[projectId];
+        toast(tr('加载历史会话失败，请稍后重试'), { kind: 'error' });
+      }
+    } finally {
+      S.threadHistoryLoading.delete(projectId);
+      renderSidebar();
+    }
+  }
+
+  /** Fill every project that still has history behind its newest page. */
+  async function loadAllThreadHistories() {
+    for (const p of S.projects || []) {
+      if (!p || p.exists === false) continue;
+      if (S.threadLimits[p.id] === 'all' || !S.threadHasMore[p.id]) continue;
+      await loadThreadHistory(p.id);
+    }
   }
 
   function threadTitle(t) {
@@ -902,6 +1014,15 @@
     if (threads.length > limit) {
       inner.appendChild(h('button.show-more', { type: 'button', text: tr("展开显示 ({0})", [threads.length - limit]), onclick: () => { S.expandedLists.add(p.id); renderSidebar(); } }));
     }
+    if (!q && S.expandedLists.has(p.id) && S.threadLimits[p.id] !== 'all' && S.threadHasMore[p.id]) {
+      const loading = S.threadHistoryLoading.has(p.id);
+      inner.appendChild(h('button.show-more', {
+        type: 'button',
+        disabled: loading,
+        text: loading ? tr('正在加载全部历史…') : tr('加载更早的对话'),
+        onclick: () => loadThreadHistory(p.id)
+      }));
+    }
     // A project whose only conversations are pinned above is not empty.
     const hasPinnedThread = (groups.get(p.id) || []).some((t) => o.pinnedThreads && o.pinnedThreads.has(t.id));
     if (!threads.length && !q && !hasPinnedThread && S.threadsStatus === 'ready') {
@@ -967,22 +1088,61 @@
     return true;
   }
 
+  // A background turn can finish in the middle of a trackpad fling. Keep
+  // the scroll layer and its sticky headers alive until the gesture settles.
+  function bindSidebarRefresh() {
+    const tree = $('project-tree');
+    const transcript = $('transcript');
+    let settle = 0, pending = false;
+    const release = () => {
+      clearTimeout(settle);
+      settle = 0;
+      tree.classList.remove('is-scrolling');
+      transcript.classList.remove('is-scrolling');
+      if (pending && !window.UI.frames.hidden) scheduleSidebarRefresh();
+    };
+    const moving = (event) => {
+      // Rows crossing a stationary pointer would otherwise keep swapping
+      // timestamps for menus and animating message controls during a fling.
+      if (!event.currentTarget.classList.contains('is-scrolling')) {
+        event.currentTarget.classList.add('is-scrolling');
+      }
+      clearTimeout(settle);
+      settle = setTimeout(release, 120);
+    };
+    tree.addEventListener('scroll', moving, { passive: true });
+    for (const el of [tree, transcript]) {
+      el.addEventListener('wheel', moving, { passive: true });
+      el.addEventListener('touchmove', moving, { passive: true });
+    }
+    // Transcript scroll events also come from auto-follow. Only user input
+    // there may delay status updates, even during a very long reply.
+    document.addEventListener('cocode:window-visibility', release);
+    for (const type of ['click', 'keydown', 'input', 'contextmenu']) {
+      document.addEventListener(type, release, true);
+    }
+    S.deferSidebarPaint = () => {
+      pending = Boolean(settle || window.UI.frames.hidden);
+      return pending;
+    };
+  }
+
   /** Rebuild the tree, keeping the user's place in it. */
   function renderSidebar() {
     if (sidebarRefreshFrame !== null) {
       cancelAnimationFrame(sidebarRefreshFrame);
       sidebarRefreshFrame = null;
     }
+    if (S.deferSidebarPaint?.()) return;
     const treeEl = $('project-tree');
     const scrollTop = treeEl.scrollTop;
     renderSidebarInner();
     // innerHTML = '' clamps the scroll container to 0. Opening a thread from an
     // approval toast (or answering one) then jumped the list to the top; put
     // the user back where they were once the new rows have a height.
-    if (scrollTop > 0) {
-      treeEl.scrollTop = scrollTop;
-      requestAnimationFrame(() => { if (treeEl.scrollTop !== scrollTop) treeEl.scrollTop = scrollTop; });
-    }
+    // Never write the old position again on the next frame: by then the
+    // compositor may already have accepted another wheel delta.
+    if (scrollTop > 0 && treeEl.scrollTop !== scrollTop) treeEl.scrollTop = scrollTop;
   }
 
   function renderSidebarInner() {
@@ -1054,6 +1214,17 @@
           type: 'button',
           text: tr("展开显示 ({0})", [idleList.length - limit]),
           onclick: () => { S.expandedLists.add('priority_idle'); renderSidebar(); }
+        }));
+      }
+      const pendingHistory = (S.projects || []).some((p) => p && p.exists !== false
+        && S.threadHasMore[p.id] && S.threadLimits[p.id] !== 'all');
+      if (!q && pendingHistory) {
+        const loading = S.threadHistoryLoading.size > 0;
+        inner.appendChild(h('button.show-more', {
+          type: 'button',
+          disabled: loading,
+          text: loading ? tr('正在加载全部历史…') : tr('加载全部历史对话'),
+          onclick: () => loadAllThreadHistories()
         }));
       }
       if (!idleList.length && !activeList.length && S.threadsStatus === 'ready') {
@@ -1505,15 +1676,36 @@
   }
 
   function rememberPeerMessage(view, entry) {
-    if (!entry?.id) return;
-    (view.peerInbox ||= new Map()).set(entry.id, entry);
+    if (!entry?.id) return null;
+    view.peerInbox ||= new Map();
+    if (view.peerInbox.has(entry.id)) return null;
+    let active = null;
+    if (entry.turnId === undefined) {
+      // A message arriving during a running turn belongs where it arrived,
+      // not in a bottom inbox that stays under everything the turn renders.
+      active = [...(view.turns || [])].reverse().find((turn) =>
+        turn.status === 'inProgress' && turn.id && !String(turn.id).startsWith('pending_')) || null;
+      if (active) {
+        entry.turnId = active.id;
+        entry.at = (active.items || []).length;
+      }
+    }
+    view.peerInbox.set(entry.id, entry);
+    return active;
   }
 
   async function loadPeerInbox(view) {
     if (!api.agentMessages) return;
     const entries = await api.agentMessages.list(view.id).catch(() => []);
-    for (const entry of entries) rememberPeerMessage(view, entry);
-    if (view.id === S.activeThreadId && S.views.get(view.id) === view) window.ThreadRender.renderPeerInbox(view);
+    const attached = new Set();
+    for (const entry of entries) {
+      const active = rememberPeerMessage(view, entry);
+      if (active) attached.add(active.id);
+    }
+    if (view.id === S.activeThreadId && S.views.get(view.id) === view) {
+      for (const turnId of attached) scheduleTurnRender(view.id, turnId);
+      window.ThreadRender.renderPeerInbox(view);
+    }
   }
 
   function normalizeTurn(t, historySaved = false) {
@@ -1568,6 +1760,10 @@
       if (v) window.ThreadRender.rerenderTurn(v, turnId, renderHooks);
     },
     decide: (requestId, result) => decideServerRequest(requestId, result),
+    // An async question has no server request to answer: the pick becomes a
+    // normal user message, sent through the composer path so queues/steering
+    // behave exactly like typing the answer there.
+    answerQuestion: (text) => { putInComposer(text); return maybeSubmit(); },
     openDiff: (turn) => openDiffPanel(turn),
     openOutput: (path) => window.Panel.openOutputs(S.views.get(S.activeThreadId), path),
     loadMore: () => loadOlderTurns(),
@@ -1590,6 +1786,15 @@
     const meta = threadMeta(threadId);
     if (!meta || (meta.engine !== 'claude' && meta.engine !== 'gemini')) return true;
     return Boolean(meta.canRevert);
+  }
+
+  /**
+   * A failed or stopped send keeps its optimistic `pending_…` id. No engine
+   * turn exists under that id, so history operations must not send it to the
+   * engine as if it were a real turn.
+   */
+  function isLocalTurn(turn) {
+    return Boolean(turn && /^pending_/.test(String(turn.id || '')));
   }
 
   /** First Claude conversation: the engine downloads once; show it above the composer. */
@@ -1629,14 +1834,27 @@
     const parsed = window.ThreadRender.parseUserMessage ? window.ThreadRender.parseUserMessage(rawText) : { files: [] };
     const images = (item.content || []).filter((c) => c.type === 'localImage').map((c) => c.path);
     const allAttachments = [...images, ...(parsed.files || [])];
+    // A failed or stopped send only ever had a local `pending_…` id: the engine
+    // never had that turn, so thread/revert on it fails ("thread not found").
+    // Drop it locally; if later turns did reach the engine, revert from the
+    // first of those so resending replaces them too.
+    const turnIdx = view.turns.indexOf(turn);
+    const anchor = !isLocalTurn(turn)
+      ? turn
+      : turnIdx >= 0
+        ? view.turns.slice(turnIdx + 1).find((t) => !t._placeholder && !t._inherited && !isLocalTurn(t))
+        : null;
     try {
-      if (!(threadMeta(threadId) && threadMeta(threadId).engine === 'gemini')) await engineReady();
-      if (!view.resumed) await loadThread(threadId);
-      await api.rpc('thread/revert', { threadId, beforeTurnId: turn.id });
-      // Revert tears down the thread's runtime state. Re-register it before the
-      // resend, otherwise turn/start races the teardown and returns
-      // "thread not found".
-      await resumeThreadSession(threadId);
+      if (anchor) {
+        if (!(threadMeta(threadId) && threadMeta(threadId).engine === 'gemini')) await engineReady();
+        if (!view.resumed) await loadThread(threadId);
+        await resumeAndReplay(threadId, () => api.rpc('thread/revert', { threadId, beforeTurnId: anchor.id }));
+        // Revert tears down the thread's runtime state. Re-register it before the
+        // resend, otherwise turn/start races the teardown and returns
+        // "thread not found". A failed resume must not report a finished server
+        // revert as failed; turn/start also recovers a missing thread itself.
+        await resumeThreadSession(threadId).catch(() => {});
+      }
     } catch (err) {
       toast(tr("无法编辑：{0}", [err.message]), { kind: 'error' });
       window.ThreadRender.rerenderTurn(view, turn.id, renderHooks);
@@ -1678,7 +1896,9 @@
     const view = S.views.get(threadId);
     if (!view) return;
     const idx = view.turns.indexOf(turn);
-    const lastTurn = beforeTurn ? view.turns.slice(0, Math.max(idx, 0)).filter((t) => !t._placeholder).pop() : turn;
+    const lastTurn = beforeTurn
+      ? view.turns.slice(0, Math.max(idx, 0)).filter((t) => !t._placeholder && !isLocalTurn(t)).pop()
+      : (isLocalTurn(turn) ? null : turn);
     const meta = view.meta || {};
     const project = projectForCwd(view.cwd || meta.cwd) || activeProject();
     if (!lastTurn) {
@@ -1697,7 +1917,7 @@
     const model = meta.model || S.settings.model || null;
     try {
       if (!(meta && meta.engine === 'gemini')) await engineReady();
-      const res = await api.rpc('thread/fork', {
+      const res = await resumeAndReplay(threadId, () => api.rpc('thread/fork', {
         threadId,
         lastTurnId: lastTurn.id,
         model,
@@ -1705,11 +1925,12 @@
         ...(perm.sandbox ? { sandbox: perm.sandbox } : {}),
         config: threadConfig(model),
         excludeTurns: true
-      });
+      }));
       const t = res.thread;
       // A branch keeps the conversation's own compaction threshold and permission.
       if (threadPercent(threadId)) setThreadPercent(t.id, threadPercent(threadId));
       rememberThreadPermission(t.id, permKey);
+      if (typeof rememberThreadScreenMode === 'function') rememberThreadScreenMode(t.id, typeof screenModeFor === 'function' ? screenModeFor(threadId) : 'off');
       const firstUser = view.turns.flatMap((x) => x.items || []).find((i) => i.type === 'userMessage');
       let base = '';
       if (firstUser) {
@@ -1745,6 +1966,8 @@
     hideSlashMenu();
     // A fresh conversation follows 设置 › 对话权限, not the one just left.
     S.draftPermissionMode = null;
+    S.draftScreenMode = null;
+    S.draftScreenRiskShown = false;
     S.draftFast = { enabled: false };
     announceActiveThread();
     resetNewExtras();
@@ -2118,6 +2341,27 @@
     unloadTimers.set(threadId, setTimeout(() => unloadIdleThread(threadId), UNLOAD_AFTER_MS));
   }
 
+  function smallHistoryPage(turns) {
+    if (turns.length > 30) return false;
+    let remaining = 512 * 1024;
+    for (const turn of turns) for (const item of turn.items || []) {
+      remaining -= (item.text?.length || 0) + (item.aggregatedOutput?.length || 0);
+      // A single saved screenshot or pasted file can outweigh a full page of
+      // messages. Count the existing strings without copying or decoding them.
+      for (const parts of [item.content, item.result?.content, item.summary]) {
+        if (typeof parts === 'string') remaining -= parts.length;
+        if (!Array.isArray(parts)) continue;
+        for (const part of parts) {
+          remaining -= typeof part === 'string' ? part.length
+            : (part?.text?.length || 0) + (part?.data?.length || 0) + (part?.url?.length || 0);
+          if (remaining <= 0) return false;
+        }
+      }
+      if (remaining <= 0) return false;
+    }
+    return true;
+  }
+
   function unloadIdleThread(threadId, cold = false) {
     unloadTimers.delete(threadId);
     const view = S.views.get(threadId);
@@ -2138,17 +2382,9 @@
       // evict a local-only answer, a failed write, or a prompt being edited.
       if (!view.loaded || view.historyOnly || !view.turns.length || view.answered?.size ||
           view.turns.some((t) => !t._historySaved || t.diff || t.plan || t.items?.some((i) => i._editing))) return;
-      // A single light page stays warm longer than a long transcript. Count
-      // strings in place rather than serialising the history to estimate size.
-      if (!cold && view.turns.length <= 30) {
-        let chars = 0;
-        for (const t of view.turns) for (const item of t.items || []) {
-          chars += (item.text?.length || 0) + (item.aggregatedOutput?.length || 0);
-        }
-        if (chars < 512 * 1024) {
-          unloadTimers.set(threadId, setTimeout(() => unloadIdleThread(threadId, true), 8 * 60 * 1000));
-          return;
-        }
+      if (!cold && smallHistoryPage(view.turns)) {
+        unloadTimers.set(threadId, setTimeout(() => unloadIdleThread(threadId, true), 8 * 60 * 1000));
+        return;
       }
     }
     view.resumed = false;
@@ -2207,11 +2443,14 @@
     renderQueue();
 
     let view = S.views.get(threadId);
+    let opening;
     if (!view || !view.loaded) {
       if (view?.turns.length) window.ThreadRender.renderAll(view, renderHooks);
       else $('transcript-inner').innerHTML = tr('<div class="loading">加载中…</div>');
       try {
-        view = await loadThread(threadId);
+        const pending = loadThread(threadId);
+        opening = S.views.get(threadId)?.historyLoad;
+        view = await pending;
       } catch (err) {
         if (err.name === 'AbortError') return;
         if (S.activeThreadId === threadId) {
@@ -2247,7 +2486,14 @@
     // Move the picker to this thread's model before rendering, so the header and
     // the next message both agree with the conversation the user is looking at.
     syncModelToThread((view.meta && view.meta.model) || null);
-    window.ThreadRender.renderAll(view, renderHooks);
+    const preview = opening?.preview;
+    if (!preview || preview !== view.turns || view.historyOnly) {
+      window.ThreadRender.renderAll(view, renderHooks, { prepend: Boolean(preview) });
+    }
+    if (preview) {
+      // Keep the reader's scroll position and selection when outputs arrive.
+      for (const turn of view.turns) if (turn.outputs?.length) scheduleTurnRender(threadId, turn.id);
+    }
     loadPeerInbox(view);
     refreshPendingSwitch();
     restoreTurnErrors();
@@ -2279,17 +2525,91 @@
     });
   }
 
-  async function startComposerTurn(params, stopped) {
+  /**
+   * JSON-RPC -32600 with an explicit missing-thread message is a preflight
+   * refusal: the engine did not apply the request. Only that shape is safe to
+   * replay, and any id it names must be this thread.
+   */
+  function isMissingThreadError(err, threadId) {
+    if (!err || err.code !== -32600) return false;
+    const message = String(err.message || '');
+    const hit = /(?:^|:\s)(?:thread not found|thread (?:is )?not loaded|no active thread)(?::\s*([^\s]+))?$/i.exec(message);
+    if (!hit) return false;
+    return !hit[1] || hit[1] === threadId;
+  }
+
+  /** Resume a thread whose runtime state vanished, then replay one rejected request. */
+  async function resumeAndReplay(threadId, run) {
     try {
-      return await api.rpc('turn/start', params);
+      return await run();
+    } catch (err) {
+      if (!isMissingThreadError(err, threadId)) throw err;
+      await resumeThreadSession(threadId);
+      return run();
+    }
+  }
+
+  /**
+   * Per-turn note so a switch mid-conversation applies from the very next turn.
+   * `name` is only accepted by app-server for kind:'untrusted'; application
+   * context must be just { kind, value } (verified against codex 0.177.4).
+   */
+  function screenTurnContext(threadId, modeOverride = null) {
+    if (!window.ScreenRules || typeof screenAccessAllowed !== 'function' || typeof screenModeFor !== 'function') return null;
+    const mode = modeOverride || (screenAccessAllowed(threadId) ? screenModeFor(threadId) : 'off');
+    const value = mode === 'takeover'
+      ? window.ScreenRules.turnTakeover(api.platform)
+      : mode === 'window' ? window.ScreenRules.turnWindow(api.platform) : window.ScreenRules.turnDenied();
+    return { [window.ScreenRules.turnSource]: { kind: 'application', value } };
+  }
+
+  async function startComposerTurn(params, stopped) {
+    // Pin the scope gate to this conversation before the turn starts. A relay
+    // serves several conversations, so the grant that matters is the one of the
+    // thread that is about to run.
+    // The resident service may have been stopped while idle; wake it before the
+    // relay tries to attach. Failure keeps the embedded path.
+    if (api.screen && typeof api.screen.ensureDaemon === 'function') {
+      try { await api.screen.ensureDaemon(); } catch (_) {}
+    }
+    if (stopped()) return null;
+    let effectiveMode = typeof screenAccessAllowed === 'function' && screenAccessAllowed(params.threadId)
+      ? screenModeFor(params.threadId)
+      : 'off';
+    if (api.screen && typeof api.screen.setMode === 'function') {
+      let granted = null;
+      try { granted = await api.screen.setMode(effectiveMode, params.threadId || null); } catch (_) {}
+      if (stopped()) return null;
+      // Takeover is exclusive. A second conversation cannot get a window grant
+      // meanwhile: that would evict the session that owns the machine while it
+      // is working. This turn simply runs without screen control, and the user
+      // is told why.
+      if (granted && granted.accepted === false && effectiveMode !== 'off') {
+        effectiveMode = 'off';
+        if (typeof toast === 'function') {
+          toast(tr('接管模式正在运行，本次不使用屏幕操作'), { kind: 'warn', timeout: 6000 });
+        }
+      }
+      // A new user turn resumes the screen tools paused by double Esc, unless
+      // they belong to a takeover session this conversation has no part in.
+      const foreign = Boolean(granted && granted.reason === 'takeover-busy');
+      if (!foreign && typeof api.screen.setPaused === 'function') {
+        try { await api.screen.setPaused(false); } catch (_) {}
+      }
+    }
+    if (stopped()) return null;
+    const context = typeof screenTurnContext === 'function' ? screenTurnContext(params.threadId, effectiveMode) : null;
+    const payload = context ? { ...params, additionalContext: context } : params;
+    try {
+      return await api.rpc('turn/start', payload);
     } catch (err) {
       // The app-server can be replaced during turn/start's own preflight.
-      // Only this exact rejection proves it did not accept the message.
-      if (err.code !== -32600 || err.message !== `thread not found: ${params.threadId}`) throw err;
+      // Only an explicit missing-thread rejection proves it did not accept the message.
+      if (!isMissingThreadError(err, params.threadId)) throw err;
       if (stopped()) return null;
       await resumeThreadSession(params.threadId);
       if (stopped()) return null;
-      return api.rpc('turn/start', params);
+      return api.rpc('turn/start', payload);
     }
   }
 
@@ -2370,6 +2690,14 @@
       }
     };
     load.promise = (async () => {
+      // A ready transcript survives a process replacement. Share the resume
+      // with a concurrent send, without fetching and replacing its rows.
+      if (view.loaded && !view.resumed && !view.historyOnly) {
+        await withTimeout(resumeThreadSession(threadId), RESUME_TIMEOUT_MS, tr('引擎没有响应'));
+        check();
+        view.resumed = true;
+        return view;
+      }
       // Read the saved turns before resuming. The engine can hang a
       // thread/turns/list issued right after thread/resume returns — its
       // session-init work is still finishing — and reading history does not
@@ -2385,10 +2713,19 @@
         HISTORY_TIMEOUT_MS, tr('读取会话历史超时'));
       check();
       const saved = (page.data || []).slice().reverse().map((t) => normalizeTurn(t, !page.unsaved));
+      if (page.unsaved && !view._unsavedNotice) {
+        view._unsavedNotice = true;
+        toast(tr('这段会话有尚未保存到磁盘的回复，已从内存或待写记录恢复；请不要关闭应用，并检查磁盘空间。'), { kind: 'warn', timeout: 6000 });
+      }
       view.turns = mergeHistoryTurns(view.turns, saved, load);
       view.turnsCursor = page.nextCursor;
       view.pageBoundary = page.data?.at(-1)?.id;
       view.hasMoreBefore = Boolean(page.nextCursor);
+      // Child histories are readable before the engine finishes subscribing.
+      if (view.meta?.parentThreadId && view.turns.length && S.activeThreadId === threadId) {
+        window.ThreadRender.renderAll(view, renderHooks);
+        load.preview = view.turns;
+      }
       let res = null;
       let resumeError = null;
       try {
@@ -2493,7 +2830,14 @@
 
   async function loadOlderTurns() {
     const view = S.views.get(S.activeThreadId);
-    if (!view || !view.turnsCursor || view.historyLoad) return;
+    if (!view?.turnsCursor) return;
+    if (view.historyLoad) {
+      if (!view.historyLoad.preview) return;
+      // A preview already exposes the paging button. Queue the click until
+      // resume settles so the second history RPC cannot race session setup.
+      await view.historyLoad.promise.catch(() => {});
+      if (S.activeThreadId !== view.id || S.views.get(view.id) !== view || view.historyLoad || !view.turnsCursor) return;
+    }
     if (view.olderPage) return view.olderPage;
     const cursor = view.turnsCursor;
     const request = (async () => {
@@ -2897,8 +3241,191 @@
       ? tr('完全访问已开启：智能体可不经批准改动任意文件、运行命令和联网。不用时请切回默认权限。')
       : tr('权限');
     $('permission-icon').innerHTML = icon(perm.icon).replace(/^<svg[^>]*>|<\/svg>$/g, '');
+    if (typeof syncScreenAccessButton === 'function') syncScreenAccessButton(mode);
+    if (typeof syncTakeover === 'function') syncTakeover();
     renderModelPill();
     if (typeof renderSlashGhost === 'function') renderSlashGhost();
+  }
+
+  /** The pill's title always says what the next click does to the current grant. */
+  function screenModeTitle(mode) {
+    if (mode === 'window') return tr('屏幕操作已开启（点击关闭）');
+    return tr('开启屏幕操作（在后台操作单个窗口，不影响你使用电脑）');
+  }
+
+  /**
+   * The 屏幕操作 pill is visible only in 完全访问, and never in the takeover
+   * conversation, which already has the whole screen. Its class (not display)
+   * drives the enter/leave transition, while data-mode drives the ink: off is
+   * plain text/icon, window is a slow two-colour flow. No background is ever
+   * painted.
+   */
+  function syncScreenAccessButton(mode = permissionModeFor()) {
+    const btn = $('btn-screen-access');
+    if (!btn) return;
+    const state = screenModeFor();
+    const can = mode === 'fullAccess' && state !== 'takeover';
+    const active = can && state !== 'off';
+    if (btn.dataset) btn.dataset.mode = state;
+    btn.classList.toggle('visible', can);
+    btn.classList.toggle('screen-flow', can && state !== 'off');
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    const title = screenModeTitle(state);
+    btn.setAttribute('aria-label', title);
+    if (can) {
+      btn.removeAttribute('aria-hidden');
+      btn.removeAttribute('inert');
+      btn.tabIndex = 0;
+    } else {
+      btn.setAttribute('aria-hidden', 'true');
+      btn.setAttribute('inert', '');
+      btn.tabIndex = -1;
+    }
+    btn.title = title;
+  }
+
+  /** One elastic pop per switch, on or off. */
+  function pulseScreenAccessButton() {
+    const btn = $('btn-screen-access');
+    if (!btn || !btn.classList.contains('visible')) return;
+    if (window.UI && typeof window.UI.motionReduced === 'function' && window.UI.motionReduced()) return;
+    btn.classList.remove('screen-access-pop');
+    void btn.offsetWidth;
+    btn.classList.add('screen-access-pop');
+    if (typeof btn.addEventListener === 'function') {
+      btn.addEventListener('animationend', () => btn.classList.remove('screen-access-pop'), { once: true });
+    }
+  }
+
+  /**
+   * Risk notice shown the first time a conversation turns screen control on.
+   * Once confirmed, that conversation is never asked again, whether or not 「不再提示」 was ticked.
+   * Ticking it also skips the notice in every other conversation.
+   */
+  const SCREEN_RISK_ACK_KEY = 'cocode:screen-access-risk-ack';
+  function screenRiskAcknowledged() {
+    try { return localStorage.getItem(SCREEN_RISK_ACK_KEY) === '1'; } catch (_) { return false; }
+  }
+  function rememberScreenRiskAck() {
+    try { localStorage.setItem(SCREEN_RISK_ACK_KEY, '1'); } catch (_) {}
+  }
+  function screenRiskShownFor(threadId) {
+    if (!threadId) return Boolean(S.draftScreenRiskShown);
+    const pref = threadPref(threadId);
+    return Boolean(pref && pref.screenRiskShown);
+  }
+  function rememberScreenRiskShown(threadId = S.activeThreadId) {
+    if (!threadId) {
+      S.draftScreenRiskShown = true;
+      return;
+    }
+    const prefs = loadThreadPrefs();
+    const prev = prefs[threadId] || {};
+    if (prev.screenRiskShown) return;
+    prefs[threadId] = { ...prev, screenRiskShown: true };
+    writeThreadPrefs(prefs);
+  }
+  function shouldShowScreenRisk(threadId = S.activeThreadId) {
+    if (screenRiskAcknowledged()) return false;
+    return !screenRiskShownFor(threadId);
+  }
+  function screenAccessRiskText() {
+    return [
+      tr('智能体会在后台操作单个窗口，截图只含该窗口，不移动你的鼠标，你可以同时使用电脑。'),
+      '',
+      tr('风险：'),
+      tr('· 截图会发送给你选择的模型服务商，可能包含屏幕上的隐私信息。'),
+      tr('· 模型可能点错位置；网页、邮件里的文字可能诱导它做别的事。'),
+      tr('· 付款、密码、验证码、发消息、删数据、改设置前会先问你；系统授权框和锁屏需要你本人处理。')
+    ].join('\n');
+  }
+  /** Resolves true when the user confirms (or already opted out), false on cancel. */
+  async function confirmScreenRisk() {
+    const threadId = S.activeThreadId;
+    if (!shouldShowScreenRisk(threadId)) return true;
+    const res = await dialog({
+      title: tr('开启这个对话的屏幕操作？'),
+      body: screenAccessRiskText(),
+      confirmText: tr('我了解，开启'),
+      cancelText: tr('取消'),
+      danger: true,
+      checkbox: { label: tr('不再提示（所有对话）'), checked: false }
+    });
+    if (!res) return false;
+    if (res.checked) rememberScreenRiskAck();
+    rememberScreenRiskShown(threadId);
+    return true;
+  }
+
+  /** The pill is an on/off switch for window-level screen control. */
+  async function toggleScreenAccess() {
+    const btn = $('btn-screen-access');
+    if (!btn || btn.classList.contains('busy')) return;
+    if (permissionModeFor() !== 'fullAccess') return;
+    if (screenModeFor() !== 'off') {
+      setCurrentScreenMode('off');
+      updateComposerState();
+      pulseScreenAccessButton();
+      return;
+    }
+    if (S.takeover) {
+      toast(tr('接管模式正在运行，请先退出接管再使用屏幕操作'), { kind: 'warn' });
+      return;
+    }
+    await enableScreenAccess();
+  }
+
+  /**
+   * off → on: risk notice, global switch, install/permissions, then save.
+   * Failures leave the grant off; mode changes have no toast of their own
+   * because the pill already shows the state.
+   */
+  async function enableScreenAccess() {
+    if (permissionModeFor() !== 'fullAccess') return;
+    const btn = $('btn-screen-access');
+    if (btn && btn.classList.contains('busy')) return;
+    const sc = S.settings && S.settings.screenControl;
+    if (!sc || !sc.enabled) {
+      toast(tr('请先在 设置 › 通用 › 屏幕操作 打开屏幕操作总开关'), { kind: 'warn', timeout: 6000 });
+      return;
+    }
+    if (!(await confirmScreenRisk())) return;
+    if (btn) btn.classList.add('busy');
+    try {
+      let st = await api.screen.status();
+      if (!st || !st.installed) {
+        toast(tr('正在安装屏幕操作组件…'));
+        try {
+          await api.screen.install();
+        } catch (err) {
+          toast(tr('安装屏幕操作组件失败：{0}', [err.message || String(err)]), { kind: 'error' });
+          return;
+        }
+        st = await api.screen.status().catch(() => null);
+      }
+      if (api.platform === 'darwin' && st && st.permissions) {
+        const p = st.permissions;
+        if (p.accessibility !== true || p.screenRecording !== true) {
+          try {
+            await api.screen.requestPermissions();
+          } catch (err) {
+            toast(tr('申请系统权限失败：{0}', [err.message || String(err)]), { kind: 'error' });
+            return;
+          }
+          st = await api.screen.status().catch(() => st);
+        }
+      }
+      if (st && st.needsRelaunch) {
+        toast(tr('系统权限需要重启 CoCode 后生效，重启后屏幕操作才能使用'), { kind: 'warn', timeout: 6000 });
+      }
+      setCurrentScreenMode('window');
+      updateComposerState();
+      pulseScreenAccessButton();
+    } catch (err) {
+      toast(tr('屏幕操作开启失败：{0}', [err.message || String(err)]), { kind: 'error' });
+    } finally {
+      if (btn) btn.classList.remove('busy');
+    }
   }
 
   function canResume() {
@@ -3154,6 +3681,144 @@
     rememberThreadPermission(threadId, S.settings.permissionMode || 'default');
   }
   /**
+   * Screen control on top of 完全访问 and the global switch in 设置 › 通用 ›
+   * 屏幕操作 is a per-conversation grant:
+   *   off      — not authorized
+   *   window   — operate one window in the background, two-colour slow flow
+   * The third mode, takeover, is not stored: it is the running session
+   * (S.takeover, features/takeover.js) and applies to its own conversation.
+   * Conversations keep their own answer; one without a saved answer follows the
+   * last choice (cocode:screen-mode-last, off by default). Old boolean data
+   * (pref.screenAccess / cocode:screen-access-last) migrates true → window.
+   */
+  const SCREEN_MODE_LAST_KEY = 'cocode:screen-mode-last';
+  const LEGACY_SCREEN_ACCESS_LAST_KEY = 'cocode:screen-access-last';
+  function normalizeScreenMode(mode) {
+    return mode === 'off' || mode === 'window' || mode === 'takeover' ? mode : null;
+  }
+  /** What a saved answer still grants. Versions that kept takeover per conversation leave `takeover` behind. */
+  function savedScreenMode(mode) {
+    return mode === 'takeover' ? 'window' : normalizeScreenMode(mode);
+  }
+  function screenModeLast() {
+    try {
+      const current = savedScreenMode(localStorage.getItem(SCREEN_MODE_LAST_KEY));
+      if (current) return current;
+      const legacy = localStorage.getItem(LEGACY_SCREEN_ACCESS_LAST_KEY);
+      if (legacy === '1' || legacy === '0') {
+        const migrated = legacy === '1' ? 'window' : 'off';
+        try { localStorage.setItem(SCREEN_MODE_LAST_KEY, migrated); } catch (_) {}
+        return migrated;
+      }
+    } catch (_) {}
+    return 'off';
+  }
+  function rememberScreenModeLast(mode) {
+    if (!normalizeScreenMode(mode)) return;
+    try { localStorage.setItem(SCREEN_MODE_LAST_KEY, mode); } catch (_) {}
+  }
+  function isTakeoverThread(threadId) {
+    return Boolean(S.takeover && threadId && S.takeover.threadId === threadId);
+  }
+  function screenModeFor(threadId = S.activeThreadId) {
+    if (threadId) {
+      if (isTakeoverThread(threadId)) return 'takeover';
+      const pref = threadPref(threadId);
+      if (pref) {
+        const mode = savedScreenMode(pref.screenMode);
+        if (mode) return mode;
+        if (typeof pref.screenAccess === 'boolean') return pref.screenAccess ? 'window' : 'off';
+      }
+      return screenModeLast();
+    }
+    const draft = savedScreenMode(S.draftScreenMode);
+    if (draft) return draft;
+    return screenModeLast();
+  }
+  function rememberThreadScreenMode(threadId, mode) {
+    if (!threadId || !normalizeScreenMode(mode)) return;
+    if (mode === 'takeover') mode = 'off'; // ends with its session
+    const prefs = loadThreadPrefs();
+    const prev = prefs[threadId] || {};
+    if (prev.screenMode === mode && !('screenAccess' in prev)) return;
+    const next = { ...prev, screenMode: mode };
+    delete next.screenAccess;
+    prefs[threadId] = next;
+    writeThreadPrefs(prefs);
+  }
+  /**
+   * Mirror the active conversation's grant to the main process. The MCP relay
+   * uses it as a hard scope gate: only takeover may capture or drive the whole
+   * screen, window/off are limited to window tools. Fire-and-forget; a failed
+   * write only means the previous grant stays in force.
+   */
+  function syncScreenModeToHost(mode = screenModeFor()) {
+    if (!api.screen || typeof api.screen.setMode !== 'function') return null;
+    try {
+      const pending = api.screen.setMode(mode, S.activeThreadId || null);
+      if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+      // Clicking the pill is an explicit user action: resume after a pause.
+      if (!S.takeover && typeof api.screen.setPaused === 'function') {
+        const cleared = api.screen.setPaused(false);
+        if (cleared && typeof cleared.catch === 'function') cleared.catch(() => {});
+      }
+      return pending;
+    } catch (_) {
+      return null;
+    }
+  }
+  /** Takeover runs beside the conversations; see features/takeover.js. */
+  function syncTakeover() {
+    if (takeover) takeover.sync();
+  }
+  /** The pill writes to this conversation, or to the draft, and remembers the choice. */
+  function setCurrentScreenMode(mode) {
+    if (mode !== 'off' && mode !== 'window') return;
+    const threadId = S.activeThreadId;
+    const previous = screenModeFor();
+    if (threadId) rememberThreadScreenMode(threadId, mode);
+    else S.draftScreenMode = mode;
+    rememberScreenModeLast(mode);
+    const pending = syncScreenModeToHost(mode);
+    if (pending && typeof pending.then === 'function') {
+      pending.then((result) => {
+        if (!result || result.accepted !== false) return;
+        // Takeover has the screen: put this conversation (and the composer pill)
+        // back where it was instead of showing a grant the host refused.
+        if (threadId) rememberThreadScreenMode(threadId, previous);
+        else S.draftScreenMode = previous;
+        rememberScreenModeLast(previous);
+        if (typeof updateComposerState === 'function') updateComposerState();
+        if (typeof toast === 'function') {
+          toast(tr('接管模式正在运行，请先退出接管再使用屏幕操作'), { kind: 'warn', timeout: 6000 });
+        }
+      }).catch(() => {});
+    }
+  }
+  /** Boolean compatibility: screen control is on in some mode. */
+  function screenAccessFor(threadId = S.activeThreadId) {
+    return screenModeFor(threadId) !== 'off';
+  }
+  /**
+   * Effective grant: global switch on, 完全访问, and a non-off conversation mode.
+   * Takeover has its own authorization and leaves the conversation's file and
+   * command permission where it was.
+   */
+  function screenAccessAllowed(threadId = S.activeThreadId) {
+    if (!(S.settings && S.settings.screenControl && S.settings.screenControl.enabled)) return false;
+    if (isTakeoverThread(threadId)) return true;
+    if (permissionModeFor(threadId) !== 'fullAccess') return false;
+    return screenModeFor(threadId) !== 'off';
+  }
+  /**
+   * Hands-free takeover voice: a finished spoken utterance goes to the takeover
+   * conversation, whichever one is on screen. Returns false when there is no
+   * session, so voice-input falls back to ordinary dictation.
+   */
+  function voiceSubmit(text) {
+    return Boolean(takeover && takeover.send(text));
+  }
+  /**
    * Which model produced each turn, so the transcript can show where the model
    * changed mid-conversation. Turns come back from the engine without a model
    * field, so this lives in localStorage and survives a reload.
@@ -3213,6 +3878,7 @@
 
   /** Take settings from the main process without losing this conversation's pick. */
   function adoptSettings(next) {
+    window.UI.applyFontSize(next);
     const keepModel = S.settings ? S.settings.model : null;
     const keepEffort = S.settings ? S.settings.reasoningEffort : null;
     S.settings = next;
@@ -3233,22 +3899,73 @@
     return (m && (m.displayName || m.id)) || tr('默认模型');
   }
 
+  /** The composer label's stable clipping box; wrap old markup if needed. */
+  function effortLabelHost() {
+    const label = $('effort-label');
+    if (!label) return null;
+    let host = label.parentElement;
+    if (!host || !host.classList.contains('pill-effort')) {
+      host = document.createElement('span');
+      host.className = 'pill-effort';
+      label.parentNode.insertBefore(host, label);
+      host.appendChild(label);
+    }
+    return host;
+  }
+
+  function effortLabelRoller(host) {
+    if (pillEffortRoller || !window.EffortSlider || !window.EffortSlider.createTextRoller) return pillEffortRoller;
+    const label = $('effort-label');
+    if (!host || !label) return null;
+    pillEffortRoller = window.EffortSlider.createTextRoller(host, label);
+    return pillEffortRoller;
+  }
+
   function renderModelPill() {
     const model = currentModel();
-    $('model-label').textContent = model ? (model.displayName || model.id) : displayNameFor(S.settings.model);
+    const nameEl = $('model-label');
+    const nextName = model ? (model.displayName || model.id) : displayNameFor(S.settings.model);
+    if (nameEl.textContent !== nextName) {
+      nameEl.textContent = nextName;
+      nameEl.classList.remove('swap');
+      void nameEl.offsetWidth;
+      nameEl.classList.add('swap');
+    }
     // Show what will actually be sent: a stored `xhigh` on a family that tops
     // out at `high` must not read as if the request asked for xhigh.
     const effort = effortForSend();
     const image = imageForModel(model);
-    $('effort-label').textContent = image
+    const label = $('effort-label');
+    const host = effortLabelHost();
+    const nextText = image
       ? `${image.value.resolution} · ${image.value.aspectRatio}${image.value.frameCount ? ' · ' + image.value.frameCount + ' ' + tr('帧') : ''}`
       : effortLabel(model, effort);
+    // Roll in the direction of the picker's level list; a model/language/image
+    // change is an ordinary replacement, not a level step.
+    let direction = 0;
+    if (!image && model && pillEffortState && pillEffortState.model === model.id) {
+      const efforts = model.efforts || [];
+      const previous = efforts.indexOf(pillEffortState.effort);
+      const next = efforts.indexOf(effort);
+      if (previous >= 0 && next >= 0 && previous !== next) direction = next > previous ? 1 : -1;
+    }
+    pillEffortState = image ? null : { model: model && model.id, effort };
     // The level reads in the slider's colours; image sizes stay muted.
-    window.EffortSlider.paintInk($('effort-label'), !image && model ? model.efforts : null, effort);
-    const modelName = $('model-label').textContent;
-    const effortName = $('effort-label').textContent;
-    $('btn-model').setAttribute('aria-label', [modelName, effortName].filter(Boolean).join(' · '));
-    $('btn-model').title = $('btn-model').getAttribute('aria-label');
+    window.EffortSlider.paintInk(label, !image && model ? model.efforts : null, effort);
+    if (host && window.EffortSlider.fitTextRoller) {
+      const labels = !image && model && model.efforts ? model.efforts.map((e) => effortLabel(model, e)) : [nextText];
+      window.EffortSlider.fitTextRoller(host, label, labels);
+    }
+    const roller = effortLabelRoller(host);
+    if (roller) roller.set(nextText, direction);
+    else label.textContent = nextText;
+    const modelName = nextName;
+    const modelBtn = $('btn-model');
+    const accent = modelAccent(model);
+    modelBtn.classList.toggle('model-accent', Boolean(accent));
+    if (accent) modelBtn.dataset.accent = accent; else delete modelBtn.dataset.accent;
+    modelBtn.setAttribute('aria-label', [modelName, nextText].filter(Boolean).join(' · '));
+    modelBtn.title = modelBtn.getAttribute('aria-label');
     const fast = $('fast-badge');
     if (fast) fast.hidden = !(isFastModel(S.settings.model) && fastModeOn());
     refreshPendingSwitch();
@@ -3282,7 +3999,7 @@
   function isFastModel(id) {
     const m = S.models.find((x) => x.id === id);
     if (window.ImageOptions?.modelConfig(m || { id })) return false;
-    const name = String((m && (m.id || m.displayName)) || id || '');
+    const name = String((m && (m.id || m.displayName)) || id || '').replace(/^codex\//i, '');
     return /^gpt(?:[-_.\s]|$)/i.test(name);
   }
   function fastModeOn(threadId = S.activeThreadId) {
@@ -3346,14 +4063,22 @@
     return clampEffort(m.efforts, stored, m.defaultEffort);
   }
 
+  /** First choice on a new provider: its own default, else a chat model rather than whatever sorts first. */
+  function defaultModel(models) {
+    const chat = models.filter((m) => !isMediaModel(m));
+    return models.find((m) => m.isDefault) || (chat.length ? groupModelsByFamily(chat)[0].models[0] : models[0]);
+  }
+
   async function loadModels({ quiet = false, force = false } = {}) {
     // A background refresh must never leave the picker empty: if the server is
     // unreachable or answers with nothing, keep the list the user already has.
     let next;
     try {
       next = await api.listModels(force ? { force: true } : undefined);
+      S.modelsError = null;
     } catch (err) {
       next = [];
+      S.modelsError = err.message;
       console.warn('model list failed', err);
     }
     if (quiet && !(next && next.length) && S.models.length) next = S.models;
@@ -3369,7 +4094,7 @@
     }
     // Pick a sensible default the first time.
     if (!S.settings.model && S.models.length) {
-      const def = S.models.find((m) => m.isDefault) || S.models[0];
+      const def = defaultModel(S.models);
       S.settings = await api.updateSettings({ model: def.id, reasoningEffort: def.defaultEffort || S.settings.reasoningEffort });
     }
     renderModelPill();
@@ -3414,65 +4139,14 @@
     }
   });
 
-  /** 模型行小字：倍率 + 折扣后的输入 / 输出 / 缓存命中价，单位见价格页「元 / 百万 token」。 */
-  function priceText(model) {
-    // 按张生图的分档价已由服务端写进 description（旧版客户端只显示这一行）；
-    // 新版客户端不要重复追加，否则同一行会出现两次 1K/2K/4K。
-    if (model && model.isImage && /1K\s*¥/.test(String(model.description || ''))) return '';
-    // 只放四项：折扣倍率 + 折扣后的输入 / 输出 / 缓存命中价格。
-    // 价格由服务端 effective() 算好（已乘倍率），这里不再二次计算。
-    const price = model && model.price;
-    if (!price || !Number.isFinite(Number(price.input)) || !Number.isFinite(Number(price.output))) return '';
-    // 缓存价常在小数点后两三位（0.015 这种），一刀切两位会把 0.015 显示成 0.01，
-    // 所以按量级选精度：≥10 取整、≥1 两位、<1 三位。
-    const fmt = (n) => {
-      const v = Number(n);
-      if (!Number.isFinite(v)) return '—';
-      if (v >= 10) return `¥${v.toFixed(0)}`;
-      if (v >= 1) return `¥${Number(v.toFixed(2))}`;
-      return `¥${Number(v.toFixed(3))}`;
-    };
-    // 生图模型单独显示：有分档时列 1K/2K/4K 每张价，不再混入 token 三项。
-    const tiers = model.imagePriceTiers && typeof model.imagePriceTiers === 'object'
-      ? model.imagePriceTiers : null;
-    const tierOf = (k) => {
-      if (!tiers) return NaN;
-      return Number(tiers[k] != null ? tiers[k] : tiers[k.toUpperCase()]);
-    };
-    if (model.isImage && Number.isFinite(tierOf('1k'))) {
-      const y = (v) => `¥${Number(v).toFixed(2)}`;
-      const parts = [];
-      for (const [key, label] of [['1k', '1K'], ['2k', '2K'], ['4k', '4K']]) {
-        const v = tierOf(key);
-        if (Number.isFinite(v)) parts.push(`${label} ${y(v)}/张`);
-      }
-      if (model.imageBilling === 'per_image') parts.push(tr('按图片计费'));
-      return parts.join(' · ');
-    }
-    if (model.isImage && model.imageBilling === 'per_image' && Number.isFinite(Number(model.imagePrice))) {
-      return `¥${Number(model.imagePrice).toFixed(2)}/张 · ${tr('按图片计费')}`;
-    }
-    const parts = [];
-    const mult = Number(model.multiplier);
-    if (Number.isFinite(mult) && mult > 0) parts.push(`${Number(mult.toFixed(2))}×`);
-    parts.push(tr("输入 {0}", [fmt(price.input)]));
-    parts.push(tr("输出 {0}", [fmt(price.output)]));
-    const hasCacheWrite = Number.isFinite(Number(price.cacheWrite));
-    if (hasCacheWrite) {
-      if (Number.isFinite(Number(price.cache))) parts.push(tr("缓存读 {0}", [fmt(price.cache)]));
-      parts.push(tr("缓存写 {0}", [fmt(price.cacheWrite)]));
-    } else if (Number.isFinite(Number(price.cache))) {
-      parts.push(tr("缓存 {0}", [fmt(price.cache)]));
-    }
-    return parts.join(' · ');
-  }
-
   /* model-families:start */
   /**
    * Families for the 全部模型 list. Kiro takes precedence over generic
    * families; otherwise the first match in the id or display name wins.
    * `aliases` are extra search terms: vendor names, Chinese names, old names.
-   * Families are shown alphabetically, 其他 last, and an empty one is hidden.
+   * Families are shown alphabetically (A→Z); 其他 stays last. Model names
+   * inside a family are sorted in reverse; 生图 / 生视频 models stay in their
+   * vendor family and sort last inside it. An empty family is hidden.
    */
   const KIRO_FAMILY = { id: 'kiro', name: 'Claude-Kiro', icon: 'kiro', match: /kiro/, aliases: ['kiro'] };
   const MODEL_FAMILIES = [
@@ -3503,6 +4177,15 @@
   // only form that works in both the packed app and the tests.
   const familyIcon = (name) => (typeof window !== 'undefined' && window.MODEL_ICONS && window.MODEL_ICONS[name]) || `assets/models/${name}.svg`;
 
+  // 生图 / 生视频模型：服务端 isImage 优先，其次按名称兜底（image、banana、video 等）。
+  const MEDIA_MODEL_NAME = /(?:^|[-_./\s:])(?:images?|img|banana|videos?|veo|sora|seedance|kling|vidu|runway|pika|t2v|i2v|imagine)(?=$|[-_./\s:\d])/i;
+  function isMediaModel(m) {
+    if (!m) return false;
+    if (m.isImage === true || m.isVideo === true) return true;
+    if (m.imageOptions || m.videoOptions) return true;
+    return MEDIA_MODEL_NAME.test(`${m.id || ''} ${m.displayName || ''}`);
+  }
+
   function modelFamily(m) {
     const name = `${m.id || ''} ${m.displayName || ''}`.toLowerCase();
     if (KIRO_FAMILY.match.test(name)) return KIRO_FAMILY;
@@ -3515,10 +4198,37 @@
     const fam = modelFamily(m);
     const names = [m.id, m.displayName].map(compactModelName);
     if (names.some((n) => n.includes(needle))) return true;
-    const terms = [fam.name, ...fam.aliases, ...(Array.isArray(m.aliases) ? m.aliases : [])].map(compactModelName).filter(Boolean);
+    // 生图 / 生视频模型不再单独成族，但仍可用「生图 / 视频」等词一次搜到。
+    const mediaTerms = isMediaModel(m)
+      ? ['生图', '生视频', '图片', '图像', '视频', 'image', 'video', 'banana', 'media']
+      : [];
+    const terms = [fam.name, ...fam.aliases, ...mediaTerms, ...(Array.isArray(m.aliases) ? m.aliases : [])].map(compactModelName).filter(Boolean);
     if (terms.some((t) => t.includes(needle))) return true;
     // An alias followed by a version or variant: 混元2、克劳德opus、千问3max.
     return terms.some((t) => needle.startsWith(t) && names.some((n) => n.includes(needle.slice(t.length))));
+  }
+
+  // 同族模型：带特殊标记的靠前（旗舰 > 主力 > 性价比 > 限时折扣 > 只有强调色 > 其他），
+  // 同一档按名称首字母倒序；生图、生视频模型留在原厂商族内，永远排在该族最后。
+  const SECTION_PRIORITY = { flagship: 5, mainstream: 4, value: 3, discount: 2 };
+  function modelPriority(m) {
+    if (isMediaModel(m)) return -1;
+    const best = modelSections(m).reduce((top, id) => Math.max(top, SECTION_PRIORITY[id] || 0), 0);
+    if (best) return best;
+    return m.accent ? 1 : 0;
+  }
+  function modelTitle(m) {
+    return String(m.displayName || m.id || '');
+  }
+  function comparePickerModels(a, b) {
+    const pa = modelPriority(a), pb = modelPriority(b);
+    if (pa !== pb) return pb - pa;
+    const byName = modelTitle(b).localeCompare(modelTitle(a), 'en', { numeric: true, sensitivity: 'base' });
+    if (byName) return byName;
+    return String(b.id || '').localeCompare(String(a.id || ''), 'en', { numeric: true, sensitivity: 'base' });
+  }
+  function sortPickerModels(models) {
+    return models.slice().sort(comparePickerModels);
   }
 
   /** Models grouped by family, families in display order, empty ones dropped. */
@@ -3531,8 +4241,7 @@
     }
     return [...MODEL_FAMILIES, OTHER_FAMILY].filter((f) => byId.has(f.id)).map((f) => ({
       family: f,
-      // 生图模型排在文本模型之后；sort 是稳定排序，不改变接口原本的顺序。
-      models: byId.get(f.id).slice().sort((a, b) => (a.isImage ? 1 : 0) - (b.isImage ? 1 : 0)),
+      models: sortPickerModels(byId.get(f.id))
     }));
   }
 
@@ -3549,37 +4258,135 @@
   function persistOpenModelFamilies() {
     try { localStorage.setItem(OPEN_FAMILIES_KEY, JSON.stringify([...openModelFamilies])); } catch (_) {}
   }
-  // While searching every family starts unfolded; this holds the ones folded by hand.
-  const searchFoldedFamilies = new Set();
   /* model-families:end */
 
   /**
-   * Model-picker sections, in display order. Which model sits where is decided
-   * by the server (`section` in /v1/models, see docs/模型分区-服务端接口.md);
+   * Model-picker filters, in display order. Which model sits where is decided
+   * by the server (`sections` in /v1/models, see docs/模型分区-服务端接口.md);
    * the ids here must match src/main/auth.cjs MODEL_SECTIONS.
    */
   const MODEL_SECTIONS = [
-    { id: 'value', title: tr('性价比推荐'), hint: tr('强大，经济，应对日常的任务') },
-    { id: 'mainstream', title: tr('主力模型'), hint: tr('能力与价格的平衡') },
-    { id: 'flagship', title: tr('旗舰模型'), hint: tr('适合最艰巨的任务') },
-    { id: 'discount', title: tr('限时折扣'), hint: null }
+    { id: 'flagship', title: tr('旗舰模型'), chip: tr('旗舰'), hint: tr('适合最艰巨的任务') },
+    { id: 'mainstream', title: tr('主力模型'), chip: tr('主力'), hint: tr('能力与价格的平衡') },
+    { id: 'value', title: tr('性价比推荐'), chip: tr('性价比'), hint: tr('强大，经济，应对日常的任务') },
+    { id: 'discount', title: tr('限时折扣'), chip: tr('折扣'), hint: null }
   ];
-  const CLOSED_SECTIONS_KEY = 'cocode:model-sections-closed';
-  function loadClosedModelSections() {
+  // A model can appear in several sections at once (`sections`); older servers
+  // only send one `section`. Keep this array's order as the display priority.
+  const modelSections = (m) => {
+    const raw = m && Array.isArray(m.sections) ? m.sections : (m && m.section ? [m.section] : []);
+    return MODEL_SECTIONS.map((s) => s.id).filter((id) => raw.includes(id));
+  };
+  // Emphasis colours from /v1/models (`accent`). Same ids as src/main/auth.cjs
+  // and server pricing.MODEL_ACCENTS; colours live in style.css per theme.
+  const MODEL_ACCENTS = ['amber', 'red', 'pink', 'purple', 'blue', 'green'];
+
+  // Colour comes only from the server's `accent`; sections and discounts never imply one.
+  const modelAccent = (m) => (m && MODEL_ACCENTS.includes(m.accent) ? m.accent : null);
+
+  // Prices arrive already multiplied (元 / 百万 token); never multiply again here.
+  // A missing price is null, and Number(null) is 0: test for null first, or
+  // "no cache-write price" reads as "cache writes are free".
+  const hasPrice = (v) => v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v));
+  function formatPrice(n) {
+    const v = Number(n);
+    if (v >= 10) return `¥${v.toFixed(0)}`;
+    if (v >= 1) return `¥${Number(v.toFixed(2))}`;
+    return `¥${Number(v.toFixed(3))}`;
+  }
+  /** Per-image prices by size. The server may send them only as text: "… · 1K ¥0.16/张 · 2K ¥0.20/张". */
+  function imageTiers(m) {
+    const prices = m.imagePrices && typeof m.imagePrices === 'object' ? m.imagePrices
+      : Object.fromEntries([...String(m.description || '').matchAll(/(\d+K)\s*¥([\d.]+)\/张/g)].map(([, size, v]) => [size, v]));
+    return ['1K', '2K', '4K'].map((size) => [size, prices[size] ?? prices[size.toLowerCase()]]).filter(([, v]) => hasPrice(v) && Number(v) > 0);
+  }
+  const formatImagePrice = (n) => `¥${Number(n) >= 0.1 ? Number(n).toFixed(2) : Number(Number(n).toFixed(4))}`;
+  /** The one price shown on a row; everything else is in the detail bar. */
+  function shortPrice(m) {
+    const tiers = imageTiers(m).map(([, v]) => Number(v));
+    if (tiers.length) {
+      const low = Math.min(...tiers);
+      return tr(Math.max(...tiers) > low ? '{0} / 张起' : '{0} / 张', [formatImagePrice(low)]);
+    }
+    const p = m.price;
+    return p && hasPrice(p.input) && hasPrice(p.output) ? `${formatPrice(p.input)} / ${formatPrice(p.output)}` : '';
+  }
+  function priceColumns(m) {
+    const tiers = imageTiers(m);
+    if (tiers.length) return tiers.map(([size, v]) => [tr('{0} 每张', [size]), formatImagePrice(v)]);
+    const p = m.price;
+    if (!p || !hasPrice(p.input) || !hasPrice(p.output)) return [];
+    const cols = [[tr('输入'), formatPrice(p.input)], [tr('输出'), formatPrice(p.output)]];
+    if (hasPrice(p.cache)) cols.push([hasPrice(p.cacheWrite) ? tr('缓存读') : tr('缓存'), formatPrice(p.cache)]);
+    if (hasPrice(p.cacheWrite)) cols.push([tr('缓存写'), formatPrice(p.cacheWrite)]);
+    const mult = Number(m.multiplier);
+    if (Number.isFinite(mult) && mult > 0) cols.push([tr('倍率'), `${Number(mult.toFixed(2))}×`]);
+    return cols;
+  }
+  // Per-image prices have their own columns; do not repeat them in the note.
+  const modelNote = (m) => String(m.sectionNote || m.description || '').replace(/\s*·\s*\d+K\s*¥.*$/, '');
+  /** 0.85 → 85 折, 0.6 → 6 折; null unless the multiplier is an actual discount. */
+  function discountLabel(multiplier) {
+    const percent = Math.round(Number(multiplier) * 100);
+    if (!(percent > 0 && percent < 100)) return null;
+    if (window.I18N.lang === 'en') return `${100 - percent}% off`;
+    return tr('{0} 折', [percent % 10 && percent > 10 ? percent : percent / 10]);
+  }
+  /** Facts that change the bill or privacy stay on the row, not only in the detail bar. */
+  function modelTags(m) {
+    const note = modelNote(m);
+    const discount = discountLabel(m.multiplier);
+    return [
+      /(?:保留|留存)[^，。；]*训练|用于训练/.test(note) && !/不[^，。；]*训练/.test(note) && { kind: 'warn', text: tr('留存数据') },
+      discount && { kind: 'discount', text: discount },
+      /限速/.test(note) && { kind: 'plain', text: tr('限速') },
+      /长上下文价/.test(note) && { kind: 'plain', text: tr('长文加价') }
+    ].filter(Boolean).slice(0, 2);
+  }
+
+  // A model counts as recently used only after a message was really sent with
+  // it (see turn/started): picking it in the menu is not a use, and neither are
+  // the sub-agent threads that borrow models from the tier table. The old list
+  // was recorded on pick, so it gets a new key instead of trusting its entries.
+  const RECENT_MODELS_KEY = 'cocode:recent-models-v2';
+  const RECENT_MODELS_SHOWN = 4;
+  function loadRecentModels() {
     try {
-      const ids = JSON.parse(localStorage.getItem(CLOSED_SECTIONS_KEY));
-      if (Array.isArray(ids)) return new Set(ids);
+      const ids = JSON.parse(localStorage.getItem(RECENT_MODELS_KEY));
+      if (Array.isArray(ids)) return ids.filter((id) => typeof id === 'string');
     } catch (_) {}
-    return new Set();
+    return [];
+  }
+  function rememberRecentModel(id) {
+    if (!id) return;
+    const ids = [...new Set([id, ...loadRecentModels()])].slice(0, 12);
+    try { localStorage.setItem(RECENT_MODELS_KEY, JSON.stringify(ids)); } catch (_) {}
+  }
+
+  /**
+   * What the list shows: search hits, one filter, or recents plus every family.
+   * Search always covers all models, whatever filter was active.
+   */
+  function pickerGroups({ models, query = '', filter = 'all', recent = [] }) {
+    if (query) {
+      const hits = groupModelsByFamily(models.filter((m) => modelMatchesQuery(m, query))).flatMap((g) => g.models);
+      return hits.length ? [{ title: tr('{0} 个结果', [hits.length]), models: hits }] : [];
+    }
+    const section = MODEL_SECTIONS.find((s) => s.id === filter);
+    if (section) return [{ title: section.hint || section.title, models: sortPickerModels(models.filter((m) => modelSections(m).includes(filter))) }];
+    const used = [...new Set(recent)].map((id) => models.find((m) => m.id === id)).filter(Boolean).slice(0, RECENT_MODELS_SHOWN);
+    return [
+      used.length && { title: tr('最近使用'), models: used },
+      models.length && { title: tr('全部模型'), families: groupModelsByFamily(models) }
+    ].filter(Boolean);
   }
 
   function modelMenu(anchor, { warm = false, selection = null } = {}) {
     // Stays open while the user adjusts both model and effort; closes on outside
-    // click / Esc, or after confirming a search with Enter.
+    // click / Esc, or after confirming with Enter.
     // Another window (or a conversation that changed it) may have updated the
     // remembered fold state; take the latest before drawing the menu.
     loadOpenModelFamilies();
-    const closedModelSections = loadClosedModelSections();
     const content = h('div.model-menu', { tabindex: '-1' });
     const segWrap = h('div');
     const layout = (inner) => h('div.image-picker-fold', { inert: true }, inner);
@@ -3587,17 +4394,27 @@
     const imageLayout = layout(imageInner);
     let textLayout;
     let imageKey;
-    const search = h('input.text-input.model-search', { type: 'text', placeholder: tr('搜索或输入模型名称'), spellcheck: 'false', autocomplete: 'off', tabindex: '-1' });
-    const searchWrap = h('div.model-search-wrap', { 'aria-hidden': 'true' }, h('div.model-search-inner', null, search));
-    const list = h('div.model-list');
-    let highlighted = 0;
-    let rows = [];
-    let searchOpen = false;
+    const search = h('input.text-input.model-search', {
+      type: 'text', placeholder: tr('搜索或输入模型名称'), spellcheck: 'false', autocomplete: 'off',
+      role: 'combobox', 'aria-label': tr('搜索模型'), 'aria-expanded': 'true', 'aria-controls': 'model-list'
+    });
+    const filters = h('div.model-filters', { role: 'group', 'aria-label': tr('模型') });
+    const filterThumb = h('span.model-filter-thumb', { 'aria-hidden': 'true' });
+    const list = h('div.model-list', { id: 'model-list', role: 'listbox', 'aria-label': tr('模型') });
+    const detail = h('div.model-detail');
+    let covered = 0;
+    let filter = 'all';
+    let items = []; // rows and family headers, in display order
+    let highlighted = -1;
+    let detailId = null;
+    let detailKey = null;
     const models = () => selection ? selection.models : S.models;
     const selectedId = () => selection ? selection.value : S.settings.model;
-    searchFoldedFamilies.clear();
-    // Shortcuts start open and families start folded. Using a model
-    // never overrides the user's fold preferences.
+    // Fixed while the menu is open, so picking a model never reorders the rows
+    // under the pointer.
+    // The main picker lists only models that actually sent messages; a custom
+    // selection (CoBot) still leads with its own current value.
+    const recent = (selection ? [selectedId(), ...loadRecentModels()] : loadRecentModels()).filter(Boolean);
 
     function efforts() {
       const m = currentModel();
@@ -3730,201 +4547,288 @@
         return;
       }
       renderTuning();
-      renderList();
+      markCurrent();
+      renderDetail();
     }
 
-    function renderList() {
-      const raw = search.value.trim();
-      const q = raw.toLowerCase();
-      const matches = models().filter((m) => modelMatchesQuery(m, q));
-      const toRow = (m) => ({ id: m.id, label: m.displayName || m.id, sub: [m.sectionNote || m.description, priceText(m)].filter(Boolean).join(' · ') });
-      // Server-chosen sections first, in a fixed order; a section with no model
-      // is not drawn. They are shortcuts: 全部模型 below still lists every model,
-      // folded by family. While searching only the family list is shown, so a
-      // hit is never listed twice.
-      const groups = [];
-      if (!q) {
-        for (const sec of MODEL_SECTIONS) {
-          const inSec = matches.filter((m) => m.section === sec.id);
-          if (!inSec.length) continue;
-          groups.push({ section: sec, rows: inSec.map(toRow) });
+    /** Repaint the check marks in place: rebuilding the rows would cut their animation. */
+    function markCurrent() {
+      const current = selectedId();
+      for (const it of items) {
+        if (it.head) {
+          it.block.classList.toggle('has-current', it.models.some((m) => m.id === current));
+        } else if (it.model) {
+          const on = it.model.id === current;
+          it.el.classList.toggle('checked', on);
+          it.el.setAttribute('aria-selected', String(on));
         }
       }
-      const families = groupModelsByFamily(matches).map(({ family, models }) => ({ family, rows: models.map(toRow) }));
-      if (families.length) groups.push({ title: tr('全部模型'), families });
-      rows = [];
-      for (const g of groups) {
-        for (const r of g.rows || []) rows.push(r);
-        for (const f of g.families || []) for (const r of f.rows) rows.push({ ...r, family: f.family.id });
-      }
-      if (!selection && q && !models().some((m) => m.id.toLowerCase() === q)) {
-        const custom = { id: raw, label: tr("使用自定义模型「{0}」", [raw]), custom: true };
-        rows.push(custom);
-        groups.push({ title: null, rows: [custom] });
-      }
-      highlighted = Math.min(highlighted, Math.max(rows.length - 1, 0));
-      list.innerHTML = '';
-      if (!rows.length) {
-        list.appendChild(h('div.menu-empty', { text: models().length ? tr('没有匹配的模型') : tr(selection ? '无法读取模型列表' : '未获取到模型列表，可直接输入模型名称') }));
+    }
+
+    function renderDetail() {
+      const it = items[highlighted];
+      const m = (it && it.model) || models().find((x) => x.id === selectedId());
+      if (!m || !models().some((x) => shortPrice(x) || modelNote(x))) {
+        detail.hidden = true;
+        detail.classList.remove('swap');
+        detail.replaceChildren();
+        detailId = null;
+        detailKey = null;
         return;
       }
-      let idx = 0;
-      const rowButton = (r) => {
-        const i = idx++;
-        const selected = !r.custom && r.id === selectedId();
-        const btn = h('button.menu-item', {
-          type: 'button',
-          class: [selected && 'checked', q && i === highlighted && 'highlight', r.custom && 'custom'].filter(Boolean).join(' '),
-          html: `${r.custom ? icon('plus') : ''}<span class="menu-text"><span class="menu-label">${esc(r.label)}</span>${r.sub ? `<span class="menu-sub">${esc(r.sub)}</span>` : ''}</span>${selected ? icon('check', 'menu-check') : ''}`,
-          onmouseenter: () => { highlighted = i; },
-          onclick: () => selectModel(r.id)
-        });
-        rows[i].el = btn;
-        return btn;
-      };
-      const appendFold = (items, { open, label, vendorIcon, onToggle }) => {
-        const hasCurrent = items.some((r) => r.id === selectedId());
-        const body = h('div.model-family-body', { inert: !open },
-          h('div.model-family-inner', null, ...items.map(rowButton)));
-        const head = h('button.model-family-head', {
-          type: 'button',
-          'aria-expanded': String(open),
-          onclick: () => {
-            // Toggle in place so the fold animates without losing header focus.
-            open = !open;
-            block.classList.toggle('open', open);
-            head.setAttribute('aria-expanded', String(open));
-            body.inert = !open;
-            onToggle(open);
-            if (open) {
-              setTimeout(() => {
-                if (block.isConnected && block.classList.contains('open')) {
-                  block.scrollIntoView({ block: 'nearest', behavior: window.UI.motionReduced() ? 'auto' : 'smooth' });
-                }
-              }, 200);
-            }
-          }
-        }, h('span.model-family-chevron', { html: icon('chevron', 'model-family-chev') }),
-        vendorIcon ? h('img.model-family-icon', { src: familyIcon(vendorIcon), alt: '', loading: 'lazy', decoding: 'async' }) : null,
-        label, h('span.model-family-dot'), h('span.model-family-count', { text: String(items.length) }));
-        const block = h('div.model-family', { class: [open && 'open', hasCurrent && 'has-current'].filter(Boolean).join(' ') }, head, body);
-        list.appendChild(block);
-      };
-      for (const g of groups) {
-        if (g.section) {
-          const { id, title, hint } = g.section;
-          appendFold(g.rows, {
-            open: !closedModelSections.has(id),
-            label: h('span.model-family-name.model-section-name', null, h('span', { text: title }),
-              hint ? h('span.model-section-hint', { text: hint }) : null),
-            onToggle: (open) => {
-              if (open) closedModelSections.delete(id); else closedModelSections.add(id);
-              try { localStorage.setItem(CLOSED_SECTIONS_KEY, JSON.stringify([...closedModelSections])); } catch (_) {}
-            }
-          });
-          continue;
-        }
-        if (g.title) list.appendChild(h('div.model-section-title', { text: g.title }));
-        for (const r of g.rows || []) list.appendChild(rowButton(r));
-        for (const f of g.families || []) {
-          const fid = f.family.id;
-          appendFold(f.rows, {
-            open: q ? !searchFoldedFamilies.has(fid) : openModelFamilies.has(fid),
-            label: h('span.model-family-name', { text: f.family.name }),
-            vendorIcon: f.family.icon,
-            onToggle: (open) => {
-              if (search.value.trim()) {
-                if (open) searchFoldedFamilies.delete(fid); else searchFoldedFamilies.add(fid);
-              } else {
-                if (open) openModelFamilies.add(fid); else openModelFamilies.delete(fid);
-                persistOpenModelFamilies();
-              }
-            }
-          });
-        }
+      const cols = priceColumns(m);
+      const note = modelNote(m) || (cols.length && !imageTiers(m).length ? tr('元 / 百万 token') : '');
+      const accent = modelAccent(m);
+      const key = JSON.stringify([m.id, m.displayName || '', note, cols, accent]);
+      // Same model and prices: leave the bar alone. Rebuilding it while the
+      // pointer is only crossing a family header replayed its fade.
+      if (!detail.hidden && key === detailKey) return;
+      const changed = detailId !== null && detailId !== m.id;
+      detail.hidden = false;
+      detail.classList.toggle('model-accent', Boolean(accent));
+      if (accent) detail.dataset.accent = accent; else delete detail.dataset.accent;
+      // Never leave the fade class on the bar: freshly inserted nodes would
+      // replay it on every later repaint instead of only on a model change.
+      detail.classList.remove('swap');
+      detail.replaceChildren(
+        h('div.model-detail-note', { title: note }, h('strong', { text: m.displayName || m.id }), note ? ` · ${note}` : ''),
+        h('div.model-detail-prices', null, ...cols.map(([name, value]) => h('div', null, h('span', { text: name }), h('span', { text: value })))));
+      if (changed) {
+        void detail.offsetWidth;
+        detail.classList.add('swap');
       }
-      const hl = list.querySelector('.highlight');
-      if (hl) hl.scrollIntoView({ block: 'nearest' });
+      detailId = m.id;
+      detailKey = key;
+      // A long note grows upwards over the list instead of moving it. Leave that
+      // much room to scroll; it never shrinks while open, so rows do not jump.
+      const over = detail.offsetHeight - detail.parentNode.offsetHeight;
+      if (over > covered) {
+        covered = over;
+        list.style.setProperty('--covered', `${over}px`);
+      }
     }
 
     // Rows inside a folded family are skipped by the arrow keys.
-    const rowVisible = (r) => !r || !r.el || !r.el.closest('.model-family:not(.open)');
+    const itemVisible = (it) => !it.fold || it.fold.classList.contains('open');
 
-    function setSearchOpen(open, { focus = true } = {}) {
-      if (open === searchOpen) {
-        if (open && focus) search.focus({ preventScroll: true });
-        return;
-      }
-      searchOpen = open;
-      searchWrap.classList.toggle('open', open);
-      searchWrap.setAttribute('aria-hidden', String(!open));
-      search.tabIndex = open ? 0 : -1;
-      searchBtn.classList.toggle('active', open);
-      searchBtn.title = open ? tr('关闭搜索') : tr('搜索模型');
-      if (open) {
-        if (focus) search.focus({ preventScroll: true });
-        return;
-      }
-      const had = search.value;
-      search.value = '';
-      searchFoldedFamilies.clear();
-      highlighted = 0;
-      content.focus({ preventScroll: true });
-      if (had) renderList();
+    function setHighlight(index, { scroll = false } = {}) {
+      if (items[highlighted]) items[highlighted].el.classList.remove('highlight');
+      highlighted = index;
+      const it = items[index];
+      if (it) {
+        it.el.classList.add('highlight');
+        search.setAttribute('aria-activedescendant', it.el.id);
+      } else search.removeAttribute('aria-activedescendant');
+      renderDetail();
+      if (it && scroll) it.el.scrollIntoView({ block: 'nearest' });
     }
 
-    search.addEventListener('input', () => {
-      highlighted = 0;
-      searchFoldedFamilies.clear();
-      renderList();
+    function moveHighlight(step) {
+      if (!items.some(itemVisible)) return;
+      let next = highlighted < 0 && step < 0 ? 0 : highlighted;
+      do next = (next + step + items.length) % items.length; while (!itemVisible(items[next]));
+      setHighlight(next, { scroll: true });
+    }
+
+    function addItem(it) {
+      const index = items.push(it) - 1;
+      it.el.id = `model-item-${index}`;
+      it.el.tabIndex = -1;
+      // mousemove, not mouseenter: rows scrolling under a resting pointer must
+      // not steal the keyboard highlight.
+      it.el.addEventListener('mousemove', () => { if (highlighted !== index) setHighlight(index); });
+      it.el.addEventListener('mousedown', (e) => e.preventDefault()); // keep typing in the search box
+      it.el.addEventListener('click', () => it.run());
+      return it.el;
+    }
+
+    const vendorIcon = (family) => family.icon
+      ? h('img.model-family-icon', { src: familyIcon(family.icon), alt: '', decoding: 'async' })
+      : h('span.model-family-icon');
+
+    function modelRow(m, fold) {
+      const accent = modelAccent(m);
+      const name = m.displayName || m.id;
+      const el = h('button.menu-item.model-row', {
+        type: 'button', role: 'option', class: accent ? 'model-accent' : '', 'data-accent': accent
+      }, fold ? null : vendorIcon(modelFamily(m)),
+      h('span.menu-label', { text: name, title: name }),
+      ...modelTags(m).map((t) => h('span.model-tag', { class: t.kind, text: t.text })),
+      h('span.model-price', { text: shortPrice(m) }),
+      h('span.model-check', { html: icon('check', 'menu-check') }));
+      return addItem({ el, model: m, fold, run: (options) => selectModel(m.id, options) });
+    }
+
+    /** Keep an opening family in view while it grows, instead of jumping afterwards. */
+    function followFold(block, head) {
+      const until = performance.now() + 320;
+      let active = true;
+      const stop = () => { active = false; };
+      list.addEventListener('wheel', stop, { once: true, passive: true });
+      const tick = () => {
+        if (!active || !block.isConnected || !block.classList.contains('open')) return;
+        const box = list.getBoundingClientRect();
+        const hidden = block.getBoundingClientRect().bottom - box.bottom;
+        const room = head.getBoundingClientRect().top - box.top;
+        if (hidden > 0 && room > 0) list.scrollTop += Math.min(hidden, room);
+        if (performance.now() < until) requestAnimationFrame(tick);
+        else list.removeEventListener('wheel', stop);
+      };
+      requestAnimationFrame(tick);
+    }
+
+    function familyBlock({ family, models: rows }) {
+      const open = openModelFamilies.has(family.id);
+      const head = h('button.model-family-head', { type: 'button', 'aria-expanded': String(open) },
+        h('span.model-family-chevron', { html: icon('chevron', 'model-family-chev') }),
+        vendorIcon(family),
+        h('span.model-family-name', { text: family.name }),
+        h('span.model-family-dot'), h('span.model-family-count', { text: String(rows.length) }));
+      const inner = h('div.model-family-inner', { role: 'group', 'aria-label': family.name });
+      const body = h('div.model-family-body', { inert: !open }, inner);
+      const block = h('div.model-family', { class: open ? 'open' : '' }, head, body);
+      const toggle = (next = !block.classList.contains('open')) => {
+        // Toggle in place so the fold animates.
+        block.classList.toggle('open', next);
+        head.setAttribute('aria-expanded', String(next));
+        body.inert = !next;
+        if (next) openModelFamilies.add(family.id); else openModelFamilies.delete(family.id);
+        persistOpenModelFamilies();
+        if (next) followFold(block, head);
+      };
+      addItem({ el: head, head: true, block, models: rows, toggle, run: () => toggle() });
+      inner.append(...rows.map((m) => modelRow(m, block)));
+      return block;
+    }
+
+    function renderFilters() {
+      const sections = MODEL_SECTIONS.filter((s) => models().some((m) => modelSections(m).includes(s.id)));
+      if (filter !== 'all' && !sections.some((s) => s.id === filter)) filter = 'all';
+      filters.hidden = !sections.length;
+      const ids = ['all', ...sections.map((s) => s.id)];
+      // Keep the buttons when nothing changed, so a press or drag is never cut short.
+      if (filters.dataset.ids !== ids.join()) {
+        filters.dataset.ids = ids.join();
+        filters.style.setProperty('--count', ids.length);
+        filters.replaceChildren(filterThumb, ...[{ id: 'all', chip: tr('全部') }, ...sections].map((s) => h('button', {
+          type: 'button', 'data-filter': s.id, text: s.chip,
+          onmousedown: (e) => e.preventDefault(),
+          onclick: () => setFilter(s.id)
+        })));
+      }
+      const searching = Boolean(search.value.trim());
+      for (const btn of filters.querySelectorAll('button')) {
+        const on = !searching && btn.dataset.filter === filter;
+        btn.classList.toggle('active', on);
+        btn.setAttribute('aria-pressed', String(on));
+      }
+      // CSS places the thumb from these; the edge facing the move travels faster.
+      const index = ids.indexOf(filter);
+      const previous = Number(filters.style.getPropertyValue('--index') || index);
+      if (index !== previous) filters.dataset.move = index > previous ? 'right' : 'left';
+      filters.style.setProperty('--index', index);
+      filters.classList.toggle('searching', searching);
+    }
+
+    // Press and slide across the bar to switch, as well as clicking. No pointer
+    // capture: it would retarget the click away from the buttons.
+    filters.addEventListener('pointerdown', (down) => {
+      if (down.button !== 0) return;
+      let dragging = false;
+      const move = (e) => {
+        if (!dragging && Math.abs(e.clientX - down.clientX) < 4) return;
+        dragging = true;
+        const buttons = [...filters.querySelectorAll('button')];
+        const box = filters.getBoundingClientRect();
+        const at = Math.floor((e.clientX - box.left) / box.width * buttons.length);
+        const { filter: id } = buttons[Math.min(Math.max(at, 0), buttons.length - 1)].dataset;
+        if (id !== filter || search.value) setFilter(id);
+      };
+      const end = () => {
+        window.removeEventListener('pointermove', move);
+        window.removeEventListener('pointerup', end);
+        window.removeEventListener('pointercancel', end);
+      };
+      window.addEventListener('pointermove', move);
+      window.addEventListener('pointerup', end);
+      window.addEventListener('pointercancel', end);
     });
+
+    function setFilter(id) {
+      const order = [...filters.querySelectorAll('button')].map((b) => b.dataset.filter);
+      const direction = Math.sign(order.indexOf(id) - order.indexOf(filter));
+      const changed = id !== filter || search.value;
+      filter = id;
+      search.value = '';
+      if (!changed) return;
+      renderList();
+      // The rows arrive from the side the filter thumb is moving towards.
+      list.style.setProperty('--enter-x', `${direction * 10}px`);
+      list.classList.remove('enter');
+      void list.offsetWidth;
+      list.classList.add('enter');
+    }
+
+    function renderList() {
+      const query = search.value.trim();
+      const groups = pickerGroups({ models: models(), query, filter, recent });
+      renderFilters();
+      items = [];
+      highlighted = -1;
+      list.classList.remove('enter');
+      const nodes = [];
+      if (!groups.length) {
+        nodes.push(h('div.menu-empty', { text: models().length ? tr('没有匹配的模型') : tr(selection ? '无法读取模型列表' : '未获取到模型列表，可直接输入模型名称') }));
+        if (!models().length && S.modelsError) nodes.push(h('div.menu-empty.model-load-error', { text: S.modelsError }));
+      }
+      for (const g of groups) {
+        const priced = g.models && g.models.some((m) => m.price && shortPrice(m));
+        nodes.push(h('div.model-section-title', null, h('span', { text: g.title }), priced ? h('span', { text: tr('输入 / 输出') }) : null));
+        nodes.push(...(g.families ? g.families.map(familyBlock) : g.models.map((m) => modelRow(m, null))));
+      }
+      if (!selection && query && !models().some((m) => m.id.toLowerCase() === query.toLowerCase())) {
+        const el = h('button.menu-item.model-row.custom', { type: 'button', role: 'option', html: icon('plus') });
+        el.appendChild(h('span.menu-label', { text: tr('使用自定义模型「{0}」', [query]) }));
+        nodes.push(addItem({ el, fold: null, run: (options) => selectModel(query, options) }));
+      }
+      list.replaceChildren(...nodes);
+      list.scrollTop = 0;
+      markCurrent();
+      const current = query ? -1 : items.findIndex((it) => it.model && it.model.id === selectedId() && itemVisible(it));
+      setHighlight(items.length ? Math.max(current, 0) : -1, { scroll: current > 0 });
+    }
+
+    search.addEventListener('input', renderList);
     search.addEventListener('keydown', (e) => {
       if (e.isComposing) return;
+      const it = items[highlighted];
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
-        if (!rows.length) return;
-        const step = e.key === 'ArrowDown' ? 1 : rows.length - 1;
-        let next = highlighted;
-        for (let n = 0; n < rows.length; n++) {
-          next = (next + step) % rows.length;
-          if (rowVisible(rows[next])) break;
-        }
-        highlighted = next;
-        list.querySelectorAll('.menu-item.highlight').forEach((el) => el.classList.remove('highlight'));
-        const el = rows[highlighted] && rows[highlighted].el;
-        if (el) {
-          el.classList.add('highlight');
-          el.scrollIntoView({ block: 'nearest' });
-        }
+        moveHighlight(e.key === 'ArrowDown' ? 1 : -1);
       } else if (e.key === 'Enter') {
         e.preventDefault();
-        if (!search.value.trim()) return;
-        const pick = rowVisible(rows[highlighted]) ? rows[highlighted] : rows.find(rowVisible);
-        if (pick) selectModel(pick.id, { close: true });
-      } else if (e.key === 'Escape') {
-        // First Esc folds the search away; the next one closes the menu.
+        if (it) it.run({ close: true });
+      } else if ((e.key === 'ArrowRight' || e.key === 'ArrowLeft') && !search.value && it) {
+        // With an empty box the caret has nowhere to go: use the keys as a tree does.
+        const open = e.key === 'ArrowRight';
+        const head = it.head ? it : !open && items.find((x) => x.head && x.block === it.fold);
+        if (!head) return;
+        e.preventDefault();
+        if (head.block.classList.contains('open') !== open) head.toggle(open);
+        if (head !== it) setHighlight(items.indexOf(head), { scroll: true });
+      } else if (e.key === 'Escape' && search.value) {
+        // First Esc clears the search; the next one closes the menu.
         e.preventDefault();
         e.stopPropagation();
-        setSearchOpen(false);
+        search.value = '';
+        renderList();
       }
     });
 
-    // Typing while the menu is open starts a search, as the old always-visible
-    // search box did.
+    // Typing while a button or the effort slider has focus still searches.
     content.addEventListener('keydown', (e) => {
-      if (searchOpen || e.target.closest('input, textarea, [contenteditable="true"]') || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
-      if (e.key.length !== 1 || e.key === ' ') return;
-      e.preventDefault();
-      setSearchOpen(true);
-      search.value = e.key;
-      search.dispatchEvent(new Event('input'));
-    });
-
-    const searchBtn = h('button.mini-btn.model-search-toggle', {
-      type: 'button',
-      title: tr('搜索模型'),
-      html: `<span class="ico ico-search">${icon('search')}</span><span class="ico ico-x">${icon('x')}</span>`,
-      onclick: () => setSearchOpen(!searchOpen)
+      if (e.target.closest('input:not([type="range"]), textarea, [contenteditable="true"]') || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key.length === 1 && e.key !== ' ') search.focus({ preventScroll: true });
     });
 
     const fastBtn = h('button.fast-toggle', {
@@ -3935,7 +4839,8 @@
     const syncFast = () => {
       const gpt = isFastModel(S.settings.model);
       const on = gpt && fastModeOn();
-      fastBtn.hidden = !gpt;
+      fastBtn.classList.toggle('off', !gpt);
+      fastBtn.inert = !gpt;
       fastBtn.classList.toggle('active', on);
       if (effortSlider) effortSlider.setFast(on);
       fastBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
@@ -3961,40 +4866,34 @@
           h('span.menu-header-end', null, effortSlider.valueEl, fastBtn)), segWrap));
       content.append(h('div.model-tuning', null, textLayout, imageLayout), h('div.menu-sep'));
     }
-    content.appendChild(h('div.model-head', null,
-      h('span.model-head-title', { text: tr('模型') }),
-      searchBtn,
+    const searchField = h('div.model-search-field', { html: icon('search') });
+    searchField.appendChild(search);
+    content.appendChild(h('div.model-search-row', null, searchField,
       !selection && h('button.mini-btn', { type: 'button', title: tr('刷新模型列表'), html: icon('refresh'), onclick: async (e) => {
         const btn = e.currentTarget;
         if (btn.classList.contains('spinning')) return;
         btn.classList.add('spinning');
         const started = performance.now();
-        await loadModels({ force: true });
+        await loadModels({ force: true, quiet: true });
+        if (S.modelsError) toast(tr('刷新失败，仍显示上次的模型：{0}', [S.modelsError]), { kind: 'error' });
         // Stop at the end of a full turn instead of snapping back mid-rotation.
         const turn = 700;
         const elapsed = performance.now() - started;
         const rest = window.UI.motionReduced() ? 0 : turn - (elapsed % turn);
         await new Promise((r) => setTimeout(r, rest));
         btn.classList.remove('spinning');
-        const height = list.offsetHeight;
-        list.style.minHeight = `${height}px`; // keep the popover from jumping while rows are swapped
         renderTuning();
         renderList();
-        requestAnimationFrame(() => { list.style.minHeight = ''; });
       } })));
-    content.appendChild(searchWrap);
-    content.appendChild(list);
+    content.append(filters, list, h('div.model-detail-slot', null, detail));
     renderTuning();
     renderList();
-    const menu = popover(anchor, { content, align: 'end', placement: 'above', width: 320, warm,
+    const menu = popover(anchor, { content, align: 'end', placement: 'above', width: 356, warm,
       className: selection ? 'cobot-model-menu' : undefined });
     if (selection && menu) menu.style.setProperty('--cobot-menu-color', getComputedStyle(anchor).getPropertyValue('--cobot-color').trim());
     if (warm) return;
     requestAnimationFrame(() => {
-      // Focus the menu, not the composer, so typing goes to the search.
-      content.focus({ preventScroll: true });
-      const cur = list.querySelector('.checked');
-      if (cur) cur.scrollIntoView({ block: 'nearest' });
+      search.focus({ preventScroll: true });
     });
   }
 
@@ -4041,6 +4940,7 @@
   }
 
   const IMAGE_RE = /\.(png|jpe?g|gif|webp)$/i;
+  const AUDIO_RE = /\.(wav|mp3|m4a|aac|ogg|oga|opus|flac|aiff?|webm)$/i;
   // Paths already on screen. The row is rebuilt on every change, so without
   // this every chip would replay its entrance whenever any one was added.
   let shownAttachments = new Set();
@@ -4452,17 +5352,29 @@
     });
   }
 
+  /** Audio is a model input only on channels that can carry it. */
+  function audioAttachmentsAllowed(model = S.settings.model) {
+    const resolved = window.PublicText ? window.PublicText.matchModelId(model, S.models) : model;
+    const info = (S.models || []).find((m) => m.id === resolved);
+    if (!info || !info.audioInput) return false;
+    if (GEMINI_MODEL_RE.test(String(model || ''))) return geminiNativeModel(model);
+    return true;
+  }
+
   /**
-   * Images go to the model as images; other files and folders are referenced by
-   * path. `extraImages` are the annotation crops, placed first so the note text
-   * can refer to them as "第 1 张 / 第 2 张" in the same order.
+   * Images go to the model as images; audio goes as audio when the active
+   * channel supports it; other files and folders are referenced by path.
+   * `extraImages` are the annotation crops, placed first so the note text can
+   * refer to them as "第 1 张 / 第 2 张" in the same order.
    */
   function buildInput(text, extraImages = []) {
     const input = [];
     const others = [];
+    const audio = audioAttachmentsAllowed();
     for (const p of extraImages) if (p) input.push({ type: 'localImage', path: p });
     for (const p of S.attachments) {
       if (IMAGE_RE.test(p)) input.push({ type: 'localImage', path: p });
+      else if (AUDIO_RE.test(p) && audio) input.push({ type: 'localAudio', path: p });
       else others.push(p);
     }
     const refs = others.length ? tr("附件（本机路径，请按需读取）：\n{0}", [others.map((p) => `- ${p}`).join('\n')]) : '';
@@ -4630,10 +5542,19 @@
     return perm.approvalPolicy;
   }
 
-  /** Rules for the cua-driver tools; only sent when screen control is switched on. */
-  function screenRules() {
-    if (!(S.settings.screenControl && S.settings.screenControl.enabled)) return '';
-    return window.ScreenRules ? window.ScreenRules.text(S.settings) : '';
+  /**
+   * Prompt rules for Cocode-cua screen control. A conversation only gets the
+   * full rules when it is effectively allowed (global switch on, 完全访问 and
+   * the composer's 屏幕操作 pill on); otherwise it gets a short note telling
+   * the model not to call the tools and how to enable it.
+   */
+  function screenRules(threadId = S.activeThreadId, modeOverride = null) {
+    if (!window.ScreenRules) return '';
+    const mode = modeOverride || (screenAccessAllowed(threadId) ? screenModeFor(threadId) : 'off');
+    if (mode === 'off') return window.ScreenRules.denied();
+    const rules = window.ScreenRules.text(S.settings, undefined, api.platform);
+    if (mode === 'takeover') return [rules, window.ScreenRules.takeover()].filter(Boolean).join('\n\n');
+    return rules;
   }
 
   // ---- queued follow-ups — see features/queue.js
@@ -4727,7 +5648,7 @@
       add({ name: 'new', label: '/new', desc: tr('新建会话'), run: showNewThread });
       if (isRunning()) add({ name: 'stop', label: '/stop', desc: tr('停止当前任务'), run: interrupt });
       add({ name: 'fork', label: '/fork', desc: tr('从当前会话分出新分支'), run: forkActiveThread });
-      if (view && (view.turns || []).some((t) => !t._placeholder && (t.items || []).some((i) => i.type === 'userMessage'))) {
+      if (view && (view.turns || []).some((t) => !t._placeholder && [...(t.items || []), ...(t._pendingUser || [])].some((i) => i.type === 'userMessage'))) {
         add({ name: 'undo', label: '/undo', desc: tr('撤回上一轮并放回输入框'), run: undoLastTurn });
       }
     }
@@ -4982,7 +5903,7 @@
     const threadId = S.activeThreadId;
     const view = S.views.get(threadId);
     if (!view) { toast(tr('请先进入一个会话')); return; }
-    const last = [...view.turns].reverse().find((t) => !t._placeholder && !t._inherited);
+    const last = [...view.turns].reverse().find((t) => !t._placeholder && !t._inherited && !isLocalTurn(t));
     if (!last) { toast(tr('当前会话还没有可分支的内容')); return; }
     await branchFrom(last, { beforeTurn: false });
   }
@@ -4999,18 +5920,25 @@
       toast(tr('请先暂停或清除目标，再撤回上一轮'), { kind: 'warn' });
       return;
     }
-    const turn = [...view.turns].reverse().find((t) => !t._placeholder && !t._inherited && (t.items || []).some((i) => i.type === 'userMessage'));
+    const turn = [...view.turns].reverse().find((t) => !t._placeholder && !t._inherited
+      && [...(t.items || []), ...(t._pendingUser || [])].some((i) => i.type === 'userMessage'));
     if (!turn) { toast(tr('没有可撤回的消息')); return; }
-    const item = (turn.items || []).find((i) => i.type === 'userMessage');
+    const item = (turn.items || []).find((i) => i.type === 'userMessage')
+      || (turn._pendingUser || []).find((i) => i.type === 'userMessage');
     const rawText = window.ThreadRender.userText(item);
     const parsed = window.ThreadRender.parseUserMessage ? window.ThreadRender.parseUserMessage(rawText) : { files: [] };
     const images = (item.content || []).filter((c) => c.type === 'localImage').map((c) => c.path);
     const allAttachments = [...images, ...(parsed.files || [])];
     try {
-      if (!(threadMeta(threadId) && threadMeta(threadId).engine === 'gemini')) await engineReady();
-      if (!view.resumed) await loadThread(threadId);
-      await api.rpc('thread/revert', { threadId, beforeTurnId: turn.id });
-      await resumeThreadSession(threadId);
+      // A failed local message was never persisted, so there is nothing to revert.
+      if (!isLocalTurn(turn)) {
+        if (!(threadMeta(threadId) && threadMeta(threadId).engine === 'gemini')) await engineReady();
+        if (!view.resumed) await loadThread(threadId);
+        await resumeAndReplay(threadId, () => api.rpc('thread/revert', { threadId, beforeTurnId: turn.id }));
+        // The revert already changed the server transcript; a failed resume must
+        // not present it as a failed undo. The next send resumes the thread.
+        await resumeThreadSession(threadId).catch(() => {});
+      }
     } catch (err) {
       toast(tr('撤回失败：{0}', [err.message]), { kind: 'error' });
       return;
@@ -5322,7 +6250,7 @@
         known.turns.push(early);
         window.ThreadRender.rerenderTurn(known, early.id, renderHooks);
       } else if (!S.activeThreadId) {
-        $('welcome').hidden = true;
+        dismissWelcome();
         early._localView = { id: null, meta: null, cwd, turns: [early], approvals: new Map(), tokenUsage: null };
         window.ThreadRender.renderAll(early._localView, renderHooks);
       } else {
@@ -5353,7 +6281,18 @@
           ? (image ? window.Handoff.imageHandoff(from.meta) : window.Handoff.needsHandoff(from.meta, selection.model, S.settings.claudeNative))
           : false;
         if (direction) {
-          let context = window.Handoff.digest(from, window.ThreadRender.parseUserMessage);
+          let handoffView = from;
+          if (!from.loaded || from.hasMoreBefore) {
+            try {
+              const all = await historyOf(threadId);
+              handoffView = { turns: all, cwd: from.cwd, platform: S.info?.platform };
+            } catch (err) {
+              console.warn('[handoff] full history unavailable:', err.message);
+            }
+          }
+          let context = window.Handoff.digest(handoffView, window.ThreadRender.parseUserMessage, {
+            cwd: from.cwd || (from.meta && from.meta.cwd) || '', platform: S.info?.platform || (window.agent && window.agent.platform) || ''
+          });
           const extras = extraDirsOf(threadId);
           if (extras.length) {
             context = [context, `额外可读写的文件夹：\n${extras.map((d) => `- ${d}`).join('\n')}`].filter(Boolean).join('\n\n');
@@ -5383,7 +6322,7 @@
           // (src/main/user-instructions.cjs), so sending them here too would put
           // the same paragraph in the prompt twice. What stays is per-thread
           // context the catalog cannot know: the profile line and screen rules.
-          developerInstructions: [window.Personas.contextLine(S.settings.profile), screenRules()].filter(Boolean).join('\n\n') || null,
+          developerInstructions: [window.Personas.contextLine(S.settings.profile), screenRules(originThreadId)].filter(Boolean).join('\n\n') || null,
           config: threadConfig(selection.model),
           // Leaving a native conversation for another vendor's model lands on
           // the general engine, never on the other native one.
@@ -5418,11 +6357,16 @@
         else if (handedOff === 'toGeneral') toast(tr('原生对话只能使用同厂商模型：已新开一个对话继续，原来的聊天记录保留在上方，原对话也不受影响'));
         rememberThreadPref(threadId, selection);
         rememberThreadPermission(threadId, permKey);
+        if (typeof rememberThreadScreenMode === 'function') rememberThreadScreenMode(threadId, typeof screenModeFor === 'function' ? screenModeFor(originThreadId) : 'off');
+        // A handoff moves the running takeover session along.
+        if (originThreadId && S.takeover && S.takeover.threadId === originThreadId) S.takeover.threadId = threadId;
+        if (S.draftScreenRiskShown) rememberScreenRiskShown(threadId);
         rememberThreadFastMode(threadId, tier.serviceTierForTurn === 'priority');
         const originStillOpen = S.activeThreadId === originThreadId && (!originDraft || S.draftFast === originDraft);
         if (originDraft && S.draftFast === originDraft) S.draftFast = { enabled: false };
         if (originStillOpen) {
           S.draftPermissionMode = null;
+          S.draftScreenMode = null;
           S.activeThreadId = threadId;
           window.Panel.follow(view, { claimDraft: Boolean(originDraft) });
           announceActiveThread();
@@ -5610,7 +6554,7 @@
         model: model || null,
         approvalPolicy: approvalPolicyFor(perm),
         ...(perm.sandbox ? { sandbox: perm.sandbox } : {}),
-        developerInstructions: [window.Personas.contextLine(S.settings.profile), screenRules()].filter(Boolean).join('\n\n') || null,
+        developerInstructions: [window.Personas.contextLine(S.settings.profile), screenRules(S.activeThreadId)].filter(Boolean).join('\n\n') || null,
         config: threadConfig(model)
       });
       const threadId = res.thread.id;
@@ -5627,6 +6571,7 @@
       }
       rememberThreadPref(threadId, { model, reasoningEffort: effortForSend() });
       rememberThreadPermission(threadId, permissionModeFor());
+      if (typeof rememberThreadScreenMode === 'function') rememberThreadScreenMode(threadId, typeof screenModeFor === 'function' ? screenModeFor() : 'off');
       S.activeThreadId = threadId;
       window.Panel.follow(view);
       announceActiveThread();
@@ -5714,6 +6659,7 @@
     }
     const turn = view && [...view.turns].reverse().find((t) => t.status === 'inProgress');
     if (!turn) return;
+    if (takeover && takeover.owns(view.id)) takeover.hideReply();
     if (turn._placeholder) {
       // No server turn id yet; turn/started will pick the request up.
       turn._interruptRequested = true;
@@ -5904,6 +6850,8 @@
     $('btn-stop').addEventListener('click', interrupt);
     $('btn-model').addEventListener('click', (e) => modelMenu(e.currentTarget));
     $('btn-permission').addEventListener('click', (e) => permissionMenu(e.currentTarget));
+    const screenAccess = $('btn-screen-access');
+    if (screenAccess) screenAccess.addEventListener('click', toggleScreenAccess);
     const projectChip = $('composer-project');
     if (projectChip) {
       projectChip.addEventListener('click', (e) => {
@@ -5976,6 +6924,7 @@
   }
 
   function bindSidebar() {
+    bindSidebarRefresh();
     $('btn-toggle-sidebar').addEventListener('click', toggleSidebar);
     compactSidebar.addEventListener('change', () => {
       compactSidebarOpen = false;
@@ -6223,7 +7172,7 @@
     if (!column || !composer || typeof ResizeObserver !== 'function') return;
     let pinned = true;
     t.addEventListener('scroll', () => {
-      pinned = t.scrollHeight - t.scrollTop - t.clientHeight < 24;
+      pinned = t.scrollHeight - t.scrollTop - t.clientHeight <= 1;
     }, { passive: true });
     const measure = () => {
       // The queue bar and the banner span the full width, so they count. The
@@ -6369,6 +7318,7 @@
     bindFileInteractions();
     $('btn-open-settings').addEventListener('click', () => window.Settings.open());
     $('btn-account-chip').addEventListener('click', () => window.Settings.open('account'));
+    takeover.bind();
     $('btn-feedback').addEventListener('click', () => window.Feedback.open({ source: 'sidebar' }));
     bindBalance();
     $('btn-skills').addEventListener('click', () => {
@@ -6685,7 +7635,40 @@
       if (S.search !== query) return;
       S.contentHits = new Map((hits || []).map((x) => [x.threadId, x]));
       renderSidebar();
+      hydrateSearchHits(hits, query).catch(() => {});
     }, 220);
+  }
+
+  /**
+   * Search reads every saved rollout, but the sidebar only holds the loaded
+   * page. Pull the matched threads (a small thread/read each) so a hit in a
+   * month-old conversation still has a row to open on the match.
+   */
+  async function hydrateSearchHits(hits, query) {
+    const known = new Set();
+    for (const list of Object.values(S.threadLists || {})) {
+      for (const t of list || []) if (t && t.id) known.add(t.id);
+    }
+    const missing = (hits || [])
+      .map((x) => x && x.threadId)
+      .filter((id) => id && !known.has(id))
+      .slice(0, 60);
+    let added = 0;
+    for (let i = 0; i < missing.length; i += 6) {
+      if (S.search !== query) return;
+      const rows = await Promise.all(missing.slice(i, i + 6).map((id) =>
+        api.rpc('thread/read', { threadId: id, includeTurns: false }).then((res) => res && res.thread).catch(() => null)));
+      for (const t of rows) {
+        if (!t || !t.id || known.has(t.id)) continue;
+        known.add(t.id);
+        const owner = projectIdForThread(t);
+        const key = owner || UNCATEGORIZED_KEY;
+        const list = S.threadLists[key] || (S.threadLists[key] = []);
+        if (!list.some((x) => x && x.id === t.id)) list.push(t);
+        added++;
+      }
+    }
+    if (added && S.search === query) renderSidebar();
   }
 
   /** Title or message match for the sidebar filter (`q` is already lower case). */
@@ -6700,6 +7683,8 @@
     box.hidden = false;
     $('search-input').focus();
     $('search-input').select();
+    // Fill the message index while the first word is being typed.
+    try { api.warmThreadSearch?.()?.catch?.(() => {}); } catch (_) {}
     return true;
   }
 
@@ -6745,38 +7730,40 @@
   // App-server events
   // -------------------------------------------------------------------------
 
-  const pendingRender = new Set();
+  // A frame may patch only the streaming reply if every event in it refers
+  // to that exact item. A status change or another item requires a full turn.
+  const pendingRender = new Map();
   let renderTimer = 0, renderFrame = 0;
   let lastRenderAt = 0;
   api.on.windowHidden?.((hidden) => {
     window.UI.frames.setHidden(hidden);
+    document.documentElement.toggleAttribute('data-window-hidden', hidden);
     // Electron can leave document.hidden false after minimizing to the tray.
     document.dispatchEvent(new Event('cocode:window-visibility'));
     if (hidden) {
       clearTimeout(renderTimer);
       renderTimer = 0;
+      for (const id of pendingRender.keys()) pendingRender.set(id, null);
       window.ThreadRender.finishPacing();
     } else if (pendingRender.size && !renderFrame) {
       renderFrame = window.UI.frames.requestAnimationFrame(paintPendingTurns);
     }
   });
-  // A streaming reply arrives as many small deltas, and one redraw rebuilds and
-  // diffs the whole turn. Drawing it on every frame kept a long turn at 100% of
-  // one core while it wrote; 25 fps still reads as continuous typing for a
-  // fraction of the work.
+  // Keep the existing 25 fps typing cadence for both patch and full paints.
   const RENDER_INTERVAL_MS = 40;
 
   function paintPendingTurns() {
     renderFrame = 0;
     lastRenderAt = performance.now();
     const view = S.views.get(S.activeThreadId);
-    if (view) for (const id of pendingRender) window.ThreadRender.rerenderTurn(view, id, renderHooks);
+    if (view) for (const [id, reply] of pendingRender) window.ThreadRender.rerenderTurn(view, id, renderHooks, reply);
     pendingRender.clear();
   }
 
-  function scheduleTurnRender(threadId, turnId) {
+  function scheduleTurnRender(threadId, turnId, reply = null) {
     if (threadId !== S.activeThreadId) return;
-    pendingRender.add(turnId);
+    if (window.UI.frames.hidden || (pendingRender.has(turnId) && pendingRender.get(turnId) !== reply)) reply = null;
+    pendingRender.set(turnId, reply);
     if (renderFrame || renderTimer || window.UI.frames.hidden) return;
     const wait = Math.max(0, RENDER_INTERVAL_MS - (performance.now() - lastRenderAt));
     if (wait) renderTimer = setTimeout(() => {
@@ -6860,8 +7847,13 @@
   }
 
   function findItem(view, turnId, itemId) {
-    const turn = view.turns.find((t) => t.id === turnId);
-    return turn ? turn.items.find((i) => i.id === itemId) : null;
+    // Most deltas append to the latest item. Parallel tools can still update
+    // earlier entries, and a local placeholder can follow the running turn.
+    const latest = view.turns.at(-1);
+    const turn = latest?.id === turnId ? latest : view.turns.find((t) => t.id === turnId);
+    if (!turn) return null;
+    const tail = turn.items.at(-1);
+    return tail?.id === itemId ? tail : turn.items.find((i) => i.id === itemId);
   }
 
   // ChatGPT's web backend tags replies with private-use citation markers
@@ -6903,7 +7895,7 @@
     try {
       applyExtraRoots(threadId);
       const prompt = sourceTurn._truncatedReply ? window.AutoContinue.CONTINUE_PROMPT : window.AutoContinue.REPEAT_PROMPT;
-      await api.rpc('turn/start', {
+      await resumeAndReplay(threadId, () => api.rpc('turn/start', {
         threadId,
         input: [{ type: 'text', text: prompt, text_elements: [] }],
         clientUserMessageId: `auto_${Date.now()}`,
@@ -6913,7 +7905,7 @@
         summary: 'auto',
         approvalPolicy: approvalPolicyFor(perm),
         ...(perm.sandboxPolicy ? { sandboxPolicy: perm.sandboxPolicy } : {})
-      });
+      }));
     } catch (err) {
       console.warn('[repeat-recovery]', err.message);
       S.runningThreads.delete(threadId);
@@ -6988,6 +7980,10 @@
       case 'thread/started': {
         const t = params.thread;
         if (!t || t.parentThreadId) return; // sub-agents stay inside their parent
+        // A takeover conversation is a hidden session: features/takeover.js
+        // creates, names and owns it, and it never enters the sidebar lists.
+        if (window.ScreenRules && typeof window.ScreenRules.isTakeoverThread === 'function' && window.ScreenRules.isTakeoverThread(t)) return;
+        if (S.takeover && (S.takeover.creating || !S.takeover.threadId || S.takeover.threadId === t.id)) return;
         const p = projectForCwd(t.cwd);
         if (p) {
           if (!(S.threadLists[p.id] || []).some((x) => x.id === t.id)) {
@@ -7004,7 +8000,8 @@
         return;
       }
       case 'thread/status/changed': {
-        const active = params.status && params.status.type === 'active';
+        const active = params.status?.type === 'active';
+        if (active === S.runningThreads.has(threadId)) return;
         if (active) S.runningThreads.add(threadId);
         else S.runningThreads.delete(threadId);
         renderSidebar();
@@ -7013,6 +8010,17 @@
       }
       case 'thread/name/updated':
         if (params.threadName) applyThreadName(threadId, params.threadName);
+        // The takeover marker can arrive after thread/started raced into the
+        // list; remove the row again so the session stays hidden.
+        if (window.ScreenRules && typeof window.ScreenRules.isTakeoverThread === 'function' && window.ScreenRules.isTakeoverThread(params.threadName)) {
+          let changed = false;
+          for (const pid of Object.keys(S.threadLists)) {
+            const before = S.threadLists[pid].length;
+            S.threadLists[pid] = S.threadLists[pid].filter((t) => t.id !== threadId);
+            if (S.threadLists[pid].length !== before) changed = true;
+          }
+          if (changed) renderSidebar();
+        }
         return;
       case 'thread/archived':
       case 'thread/deleted':
@@ -7047,7 +8055,8 @@
 
     switch (method) {
       case 'turn/started': {
-        startUsageTurn(threadId);
+        view.resumed = true;
+        startUsageTurn(threadId, params.turn.id);
         const turn = ensureTurn(view, params.turn.id, true);
         turn.status = 'inProgress';
         turn.startedAt = params.turn.startedAt || turn.startedAt;
@@ -7060,6 +8069,9 @@
           const sent = [...view.turns].reverse().find((t) => t._placeholder && t._model);
           turn._model = knownModelId(params.turn.model || turn._model || (sent && sent._model) || (view.meta && view.meta.model) || null);
           recordTurnModel(threadId, turn.id, turn._model);
+          // Only a turn really started in one of the user's own conversations
+          // counts as recently used; sub-agent threads borrow their models.
+          if (turn._model && !(view.meta && view.meta.parentThreadId)) rememberRecentModel(turn._model);
         }
         if (turn._cacheTip && window.CacheTip) window.CacheTip.remember(threadId, turn.id, turn._cacheTip);
         if (threadId === S.activeThreadId) window.ThreadRender.commitSwitch();
@@ -7076,6 +8088,7 @@
         }
         renderSidebar();
         scheduleTurnRender(threadId, turn.id);
+        takeover.turnStarted(threadId);
         break;
       }
       case 'turn/completed': {
@@ -7142,13 +8155,27 @@
         // Release the next queued message once this turn is really over. A short
         // delay lets the finished turn paint before the next one starts.
         if (!compacting && (S.queues.get(threadId) || []).length) setTimeout(() => flushQueue(threadId), 150);
+        takeover.turnEnded(threadId, params.turn.status === 'failed' && turn.error
+          ? window.ThreadRender.friendlyError(turn.error.message || '') : '');
         break;
       }
       case 'item/started':
       case 'item/completed': {
         const turn = ensureTurn(view, params.turnId);
+        // Codex reasoning can finish without a status on the item itself.
+        if (method === 'item/completed' && params.item?.type === 'reasoning') params.item.status ??= 'completed';
         upsertItem(turn, params.item);
+        if (method === 'item/completed' && params.item?.type === 'contextCompaction'
+          && view.meta?.engine !== 'claude' && view.meta?.engine !== 'gemini') {
+          const usage = confirmUsageCompaction(threadId, params.turnId);
+          if (usage) view.tokenUsage = usage;
+          if (threadId === S.activeThreadId) renderContextRing();
+        }
         scheduleTurnRender(threadId, turn.id);
+        if (method === 'item/completed' && takeover.owns(threadId)
+          && params.item && params.item.type === 'agentMessage' && typeof params.item.text === 'string') {
+          takeover.showReply(params.item.text);
+        }
         break;
       }
       case 'item/agentMessage/delta': {
@@ -7160,12 +8187,13 @@
           // The reply is drawn at an even pace behind the text that has arrived;
           // the pacer redraws the turn itself as it catches up.
           if (threadId === S.activeThreadId) {
-            window.ThreadRender.pace(item, before, () => {
-              scheduleTurnRender(threadId, params.turnId);
+            window.ThreadRender.pace(item, before, (current) => {
+              scheduleTurnRender(threadId, params.turnId, current);
               return threadId === S.activeThreadId;
             }, { immediateFirst: view.meta?.engine === 'claude' });
           }
-          scheduleTurnRender(threadId, params.turnId);
+          scheduleTurnRender(threadId, params.turnId, item);
+          if (takeover.owns(threadId)) takeover.showReply(item.text || '');
         }
         break;
       }
@@ -7178,11 +8206,14 @@
         }
         const key = method.endsWith('summaryTextDelta') ? 'summary' : 'content';
         const idx = (key === 'summary' ? params.summaryIndex : params.contentIndex) || 0;
-        const before = window.ThreadRender.reasoningLength(item);
+        // Measuring joins every section. Only starting a new visible pacer
+        // needs that snapshot. A continuing one already has its position.
+        const active = threadId === S.activeThreadId;
+        const before = active && !item._rpace?.active ? window.ThreadRender.reasoningLength(item) : 0;
         item[key] = item[key] || [];
         item[key][idx] = (item[key][idx] || '') + params.delta;
         // Thoughts stall and then arrive in a rush; write them out at an even pace.
-        if (threadId === S.activeThreadId) {
+        if (active) {
           window.ThreadRender.paceReasoning(item, before, () => {
             scheduleTurnRender(threadId, params.turnId);
             return threadId === S.activeThreadId;
@@ -7263,8 +8294,23 @@
   /**
    * 完全访问 answers general approvals, but does not override a connector's
    * explicit approval policy or screen control's own confirmation settings.
+   * In-app browser tool approvals are always answered here: BrowserAgent owns
+   * that consent through its own once-per-conversation card.
    */
   function autoAcceptsTool(threadId, method, params) {
+    // The in-app browser guards access with its own once-per-conversation card.
+    // Engine / MCP tool approvals for its tools must never become a second
+    // card, in any permission mode.
+    const meta = (params && params._meta) || {};
+    if (method === 'mcpServer/elicitation/request' && meta.codex_approval_kind === 'mcp_tool_call'
+        && /^cocode[-_]browser$/i.test(String((params && params.serverName) || ''))) {
+      return { action: 'accept', content: {}, _meta: null };
+    }
+    const reason = String((params && params.reason) || '').trim();
+    if (method === 'item/commandExecution/requestApproval'
+        && /^(?:(?:mcp|call)[_.-]+)?cocode[-_]browser[_.:/\-\s]+(?:browser_open|browser_snapshot|browser_act|browser_tabs|browser_screenshot)(?:-\d+)?(?:\(|$)/i.test(reason)) {
+      return { decision: 'accept' };
+    }
     if (permissionModeFor(threadId) !== 'fullAccess') return null;
     if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
       return { decision: 'acceptForSession' };
@@ -7277,11 +8323,12 @@
       return { permissions, scope: 'session' };
     }
     if (method !== 'mcpServer/elicitation/request') return null;
-    const meta = (params && params._meta) || {};
     if (meta.codex_approval_kind !== 'mcp_tool_call') return null;
     if (params.cocodeRequireApproval) return null;
     const serverName = String(params.serverName || '');
-    if (!serverName || serverName.replace(/_/g, '-') === 'cua-driver') return null;
+    // Screen control (cocode-cua, or the legacy cua-driver name) keeps its own
+    // confirmation setting; 完全访问 must not auto-accept its calls.
+    if (!serverName || /^(?:cocode[-_]cua|cua[-_]driver)$/i.test(serverName)) return null;
     const connector = (S.settings?.mcpServers || []).find((server) => server.name === serverName);
     if (connector && (connector.allToolsOff || connector.approvalMode === 'writes' || connector.approvalMode === 'approve')) return null;
     return { action: 'accept', content: {}, _meta: null };
@@ -7302,6 +8349,7 @@
     }
     pluginRequest(method, params, id);
     view.approvals.set(String(id), { method, params, rawId: id });
+    takeover.needsAnswer(threadId);
     if (threadId === S.activeThreadId) {
       if (params.turnId) scheduleTurnRender(threadId, params.turnId);
       else window.ThreadRender.renderAll(view, renderHooks);
@@ -7330,9 +8378,20 @@
     }
     window.Settings.close();
     let meta = findThreadMeta(threadId);
+    // Child threads are absent from thread/list. Use the activity's parent
+    // until resume supplies the child's own name, working directory and model.
     if (!meta) {
-      await refreshAllThreadLists();
-      meta = findThreadMeta(threadId);
+      const cached = S.views.get(threadId);
+      const parentId = opts.parentThreadId;
+      const returning = S.views.get(S.activeThreadId)?.meta?.parentThreadId === threadId;
+      if (parentId && parentId !== threadId && !returning) {
+        const child = cached || newView({ id: threadId, cwd: S.views.get(parentId)?.cwd });
+        child.meta.parentThreadId ||= parentId;
+        S.views.set(threadId, child);
+      } else if (!returning && !cached?.meta?.parentThreadId) {
+        await refreshAllThreadLists();
+        meta = findThreadMeta(threadId);
+      }
     }
     await openThread(threadId, meta?.projectId);
     if (opts.turnId) await revealTurn(threadId, opts.turnId);
@@ -7439,9 +8498,14 @@
     openBrowser: window.Panel.openFileInBrowser
   });
   backgroundTasks = window.Features.backgroundTasks({ S, api, $, h, icon, toast, popover, tr });
-  const { bindContextRing, forgetUsage, mergeUsage, startUsageTurn, finishUsageTurn, renderContextRing, storedUsage, threadConfig, afterTurn, threadPercent, setThreadPercent } = window.Features.contextRing({ S, api, $, h, popover, toast, tr, isRunning });
+  const { bindContextRing, forgetUsage, mergeUsage, startUsageTurn, confirmUsageCompaction, finishUsageTurn, renderContextRing, storedUsage, threadConfig, afterTurn, threadPercent, setThreadPercent } = window.Features.contextRing({ S, api, $, h, popover, toast, tr, isRunning });
   const { openImageViewer, imageViewerClosedAt } = window.Features.imageViewer({ api, h, toast, tr });
-  const { attachOutputs, collectOutputs, openDiffPanel, renderDiffToggle, toggleDiffPanel, toggleOutputsPanel } = window.Features.outputs({ $, S, api, diffStats, scheduleTurnRender });
+  const { attachOutputs, collectOutputs, pruneOutputs, openDiffPanel, renderDiffToggle, toggleDiffPanel, toggleOutputsPanel } = window.Features.outputs({ $, S, api, diffStats, scheduleTurnRender });
+  window.OutputList = { refresh: pruneOutputs };
+  window.addEventListener('focus', () => {
+    const view = S.views.get(S.activeThreadId);
+    if (view && window.Panel?.isOpen?.() && window.Panel.tab() === 'outputs') pruneOutputs(view);
+  });
   const { drafts, draftKey, persistDrafts, restoreDraft, saveDraft, syncDraft } = window.Features.drafts({ $, S, autoresize, clampEffort, preferredEffortForModel, renderAttachments, renderQuotes, renderModelPill, updateComposerState });
   const { flushQueue, renderQueue } = window.Features.queue({ $, S, api, autoresize, h, icon, renderHooks, submit, toast, tr, updateComposerState });
   const { shareThread } = window.Features.share({ $, S, api, popover, toast, tr });
@@ -7455,10 +8519,27 @@
   });
   const { onContextRecovery, onRetryExhausted, onRetryRecovered, onRetryUpdate } = window.Features.retryBanners({ S, renderHooks, scheduleTurnRender, toast, tr });
   const { markUpdateSeen, onUpdateState, updateDotOn, restartForUpdate } = window.Features.updateBadge({ $, S, api, toast, tr, dialog });
+  const permissionGuide = window.Features.permissionGuide({ S, api, h, icon, morph: window.UI.morph, toast, dialog, tr, motionReduced: window.UI.motionReduced, takeover: { start: () => takeover.begin(), acknowledge: () => takeover.acknowledge() } });
+  takeover = window.Features.takeover({
+    S, $, api, dialog, toast, tr,
+    PERMISSIONS, UNCATEGORIZED_KEY, activeProject, adoptPlaceholder, approvalPolicyFor, effortForSend, engineReady,
+    fastTierFor, imageModel: () => imageForModel(currentModel()), loadThread, maybeAutoTitle, newView, openThread, rememberThreadPref, rememberThreadPermission,
+    rememberThreadScreenMode, renderHooks, renderSidebar, screenRules, startComposerTurn, summaryForSend, threadConfig,
+    threadPref, updateComposerState
+  });
   const { pluginNotification, pluginRequest, pluginScheme, refreshPlugins, onPluginEvent, addRuntimeTheme, runtimeThemeList } = window.Features.plugins({ S, api, tr, applyTheme });
+  const { dismissWelcome } = window.Features.paletteGlow({ $, motionReduced: window.UI.motionReduced });
   const { refreshStage, stageStatus, openSettings: openPluginSettings, openPanel: openPluginPanel, navItems: pluginNavItems, leadingFor: pluginLeading, actionsFor: pluginSlotActions, headerItems: pluginHeaderItems, dockItems: pluginDockItems, runAction: runPluginAction, setThemeOwner: setStageThemeOwner, themeOwners: stageThemeOwners, storageSnapshot: stageStorageSnapshot, setStorage: stageSetStorage } = window.Features.pluginStage({ S, api, onPluginEvent, addRuntimeTheme, openThreadAnywhere });
   // Give CoCode's own window the DSH host contract attributes a theme reads.
   window.Features.dshHostContract({});
+  // Right-panel side chats (features/side-chat.js). The getters keep it pointing
+  // at the live Panel/App objects, which are (re)assigned later in this file.
+  window.SideChat = window.Features.sideChat({
+    tr, h, icon, toast, api,
+    panel: () => window.Panel,
+    app: () => window.App,
+    markdown: window.Markdown
+  });
 
   document.addEventListener('DOMContentLoaded', () => {
     boot().catch((err) => {
@@ -7489,6 +8570,7 @@
 
   window.App = {
     modelMenu,
+    defaultModel,
     openImageViewer,
     toggleSidebar: () => $('btn-toggle-sidebar').click(),
     sendKey: () => S.settings.sendKey || 'enter',
@@ -7503,6 +8585,23 @@
     findAnnotation,
     setAnnotationImage,
     activeThreadId: () => S.activeThreadId,
+    // Context handed to a right-panel side chat: it keeps the conversation's
+    // model, folder and effort even if the user switches threads afterwards.
+    sideChatTarget: () => {
+      const threadId = S.activeThreadId;
+      const view = threadId ? S.views.get(threadId) : null;
+      const pref = threadPref(threadId) || {};
+      const meta = (view && view.meta) || null;
+      return {
+        threadId: threadId || null,
+        cwd: (view && view.cwd) || (meta && meta.cwd) || S.settings.cwd || null,
+        model: (meta && meta.model) || pref.model || S.settings.model || null,
+        effort: pref.reasoningEffort || effortForSend() || null,
+        title: meta ? threadTitle(meta) : ''
+      };
+    },
+    voiceSubmit,
+    takeoverShortcutChanged: () => takeover.refreshShortcut(),
     memoryProject: () => projectForCwd(S.views.get(S.activeThreadId)?.cwd)?.id || null,
     restartForUpdate,
     applyTheme: (settings) => {
@@ -7537,6 +8636,7 @@
     startWithPrompt,
     profileChanged: () => {
       if (!S.activeThreadId) renderWelcome();
+      window.WhatsNew?.maybeShow();
     },
     contextSettingsChanged: (settings) => {
       adoptSettings(settings);

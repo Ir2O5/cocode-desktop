@@ -11,6 +11,8 @@ const { createMobileFiles, fileCommands, projectFileLink } = require('./mobile-f
 const { threadConfig } = require('./context-windows.cjs');
 
 const MAX_TEXT = 20000;
+const RECEIPT_TTL = 3 * 60_000;
+const MESSAGE_ID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 // The phone never gets more than the normal sandbox: a chat message must not be
 // a path to full access on the desktop.
 const SAFE_POLICY = { approvalPolicy: 'on-request', sandbox: 'workspace-write' };
@@ -107,10 +109,13 @@ function isAllowedCwd(dir, roots) {
  * Both transports parse the same payloads, so a phone switches between them
  * without a second implementation.
  */
-function createCommandRunner({ routeRpc, roots, bots, onWatch, onThread, listModels, readLive, cursor, source,
+function createCommandRunner({ routeRpc, roots, bots, onWatch, onThread, listModels, readLive, cursor, source, suggestTitle,
   projectsFor = projects.listProjects, settingsFor = loadSettings, filePreview, onUploaded }) {
   const checkCwd = (dir) => isAllowedCwd(dir, typeof roots === 'function' ? roots() : roots);
   const fresh = new Map();
+  // Both transports share this runner. Only short-lived turn identifiers
+  // survive a missing response, never the message, path or attachment data.
+  const receipts = new Map();
   let catalog;
   let fetching;
   async function models(sync = false) {
@@ -136,9 +141,19 @@ function createCommandRunner({ routeRpc, roots, bots, onWatch, onThread, listMod
   function remember(res, model) {
     const thread = compactThread({ ...res.thread, model: res.model || res.thread.model || model });
     if (fresh.size >= 64) fresh.delete(fresh.keys().next().value);
-    fresh.set(thread.id, { thread, at: Date.now() });
+    fresh.set(thread.id, { thread, at: Date.now(), firstTurn: !res.thread.name });
     onThread?.(thread);
     return thread;
+  }
+  async function nameFirstTurn(threadId, text, model) {
+    const { title } = await suggestTitle({ text: text.slice(0, 4000), model });
+    if (!title?.trim() || settingsFor().autoTitle === false) return;
+    // Read the raw name. compactThread also uses the first line as a preview.
+    const { thread } = await routeRpc('thread/read', { threadId, includeTurns: false });
+    if (!thread || thread.id !== threadId || thread.name || thread.archived) return;
+    await routeRpc('thread/name/set', { threadId, name: title.trim() });
+    const cached = fresh.get(threadId);
+    if (cached) cached.thread.name = title.trim();
   }
   async function selection(p, settings) {
     const model = typeof p.model === 'string' && p.model ? p.model : '';
@@ -150,7 +165,7 @@ function createCommandRunner({ routeRpc, roots, bots, onWatch, onThread, listMod
     if (effort && !entry.efforts?.includes(effort)) throw new Error('这个模型不支持所选的思考等级');
     return { model: id, ...(effort ? { effort } : {}) };
   }
-  return async function run(type, payload, client = '') {
+  async function execute(type, payload, client) {
     const p = payload && typeof payload === 'object' ? payload : {};
     const settings = settingsFor();
     const model = settings.model || null;
@@ -341,13 +356,25 @@ function createCommandRunner({ routeRpc, roots, bots, onWatch, onThread, listMod
         } catch (err) {
           // Resume only after the engine explicitly says the thread is not loaded.
           // A timeout or any failure after accepting a turn must never resend it.
-          if (thread || !/^(?:thread not found:|thread is not loaded\b|no active thread\b)/i.test(err?.message || '')) throw err;
+          const message = String(err?.message || '');
+          const hit = /(?:^|:\s)thread not (?:found|loaded)(?::\s*([^\s]+))?$/i.exec(message);
+          const missing = /^(?:thread is not loaded\b|no active thread\b)/i.test(message)
+            || Boolean(hit && (!hit[1] || hit[1] === threadId));
+          if (thread || !missing) throw err;
           const meta = await routeRpc('thread/read', { threadId, includeTurns: false });
           const pinned = meta.thread?.model || meta.model || null;
           await routeRpc('thread/resume', { threadId, excludeTurns: true, model: pinned, config: threadConfig(settings, pinned) });
           result = await routeRpc('turn/start', params);
         }
-        if (chosen.model && fresh.has(threadId)) fresh.get(threadId).thread.model = chosen.model;
+        const cached = fresh.get(threadId);
+        if (chosen.model && cached) cached.thread.model = chosen.model;
+        if (cached?.firstTurn) {
+          cached.firstTurn = false;
+          if (suggestTitle && !direction && settings.autoTitle !== false && text.trim().length >= 2) {
+            // The command response and the actual reply never wait for naming.
+            void nameFirstTurn(threadId, text.trim(), chosen.model || cached.thread.model || model).catch(() => {});
+          }
+        }
         return { threadId, thread, turnId: result.turn?.id, status: result.turn?.status, created: Boolean(thread), handedOff: Boolean(direction) };
       }
       case 'interrupt_turn': {
@@ -366,6 +393,39 @@ function createCommandRunner({ routeRpc, roots, bots, onWatch, onThread, listMod
       }
       default:
         throw new Error(`不支持的命令：${type}`);
+    }
+  }
+  return async function run(type, payload, client = '') {
+    const id = payload?.clientMessageId;
+    if ((type !== 'send_message' && type !== 'ping') || typeof id !== 'string' || !MESSAGE_ID.test(id)) {
+      return execute(type, payload, client);
+    }
+    const now = Date.now();
+    for (const [key, entry] of receipts) {
+      if (entry.expires <= now) receipts.delete(key);
+    }
+    const previous = receipts.get(id);
+    if (type === 'ping') return { pong: true, at: now, receipt: previous?.result || null, pending: Boolean(previous && !previous.result) };
+    if (previous) return previous.result || previous.pending;
+    if (receipts.size >= 128) {
+      const settled = [...receipts].find(([, row]) => row.result);
+      if (!settled) throw new Error('正在处理的消息太多，请稍后再试');
+      receipts.delete(settled[0]);
+    }
+    const entry = { expires: now + RECEIPT_TTL };
+    receipts.set(id, entry);
+    try {
+      entry.pending = execute(type, payload, client);
+      const result = await entry.pending;
+      const { threadId, turnId, status, created, handedOff } = result;
+      entry.result = { threadId, turnId, status, created, handedOff };
+      entry.expires = Date.now() + RECEIPT_TTL;
+      return result;
+    } catch (error) {
+      if (receipts.get(id) === entry) receipts.delete(id);
+      throw error;
+    } finally {
+      delete entry.pending;
     }
   };
 }

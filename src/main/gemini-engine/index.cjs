@@ -8,12 +8,25 @@ const { EventEmitter } = require('events');
 const { AcpConnection } = require('../claude-engine/acp-connection.cjs');
 const { ensureDir, resourceDir, writeFileAtomic } = require('../paths.cjs');
 const { historyIndex, pageOf, readTurnPage } = require('../turn-pages.cjs');
+const { pageOfThreads } = require('../thread-list.cjs');
+const pendingTurns = require('../unsaved-turns.cjs');
+const { TurnWriter } = require('../turn-writer.cjs');
 const worktree = require('../worktree.cjs');
 const runtime = require('./runtime.cjs');
 const { unifiedDiff } = require('./unified-diff.cjs');
 const { acpModel } = require('../gemini-effort.cjs');
 const screenRules = require('../../shared/screen-rules.js');
+const { parse: parsePeerMessage } = require('../../shared/agent-message.js');
+const { isBrowserToolCall } = require('../../shared/browser-tools.js');
 const { ToolBudget, PROFILES, LOOP_NUDGE_PROMPT, stopError } = require('../tool-budget.cjs');
+
+// Gemini's ACP prompt accepts audio content blocks and forwards them as inline
+// data. Keep the MIME explicit because a wrong subtype is rejected upstream.
+const AUDIO_MIME = {
+  wav: 'audio/wav', mp3: 'audio/mpeg', m4a: 'audio/mp4', aac: 'audio/aac',
+  ogg: 'audio/ogg', oga: 'audio/ogg', opus: 'audio/opus', flac: 'audio/flac',
+  aif: 'audio/aiff', aiff: 'audio/aiff', webm: 'audio/webm'
+};
 
 // ACP stream shapes, for diagnosing "no thinking shown": one line per update
 // kind, never the text itself. Trimmed to the last few hundred lines.
@@ -34,7 +47,8 @@ function logUpdate(kind) {
 }
 
 
-// Tool names the cua-driver MCP server exposes (screen control). Used to
+// Tool names the Cocode-cua (formerly cua-driver) MCP server exposes (screen
+// control). Used to
 // recognise a Gemini MCP call whose ACP title carries only the tool name.
 const CUA_TOOLS = new Set([
   'bring_to_front', 'browser_click', 'browser_dialog', 'browser_download', 'browser_navigate', 'browser_pointer',
@@ -91,6 +105,9 @@ function projectPath(cwd) {
  *  - anything else (MCP tools …): 完全访问 allows, the others ask as before.
  */
 function permissionVerdict(mode, tc, { cwd, writable = [] } = {}) {
+  // The in-app browser has its own once-per-conversation authorization in
+  // BrowserAgent; do not add another engine-level approval for its tools.
+  if (isBrowserToolCall(tc)) return 'allow';
   const kind = tc && tc.kind;
   if (kind === 'execute') return 'allow';
   if (EDIT_KINDS.has(kind)) {
@@ -218,6 +235,12 @@ class GeminiEngine extends EventEmitter {
     this.projectSettingsNotices = new Set();
     this.hookNoticeProjects = this._readHookNoticeProjects();
     this.threads = this._readStore();
+    this.unsavedTurns = pendingTurns.loadPending(TURNS_DIR);
+    this.historyWritten = pendingTurns.loadWritten(TURNS_DIR);
+    this._migrateHistoryMarkers();
+    this.freshThreads = new Set();
+    this.memoryOnlyUnsaved = new Set();
+    this._writer = deps.backgroundPersistence ? new TurnWriter() : null;
     for (const t of this.threads) if (t.acpId) this.acpThread.set(t.acpId, t.id);
     this.quitting = false;
     this._recycleTimer = null;
@@ -260,32 +283,144 @@ class GeminiEngine extends EventEmitter {
     }
   }
 
-  _turns(id, strict = false) {
+  _migrateHistoryMarkers() {
+    let changed = false;
+    for (const t of this.threads || []) {
+      if (!t || this.historyWritten.has(t.id)) continue;
+      try {
+        if (fs.statSync(turnsPath(t.id)).isFile()) { this.historyWritten.add(t.id); changed = true; }
+      } catch (_) {}
+    }
+    if (changed) pendingTurns.saveWritten(TURNS_DIR, this.historyWritten);
+  }
+
+  _allowsMissingHistory(id) {
+    // A conversation without a written-history marker may save its first
+    // reply even after a restart. Once a file has been recorded, a missing one
+    // is treated as lost history instead of being recreated from a new turn.
+    return !this.historyWritten.has(id);
+  }
+
+  _markHistoryWritten(id) {
+    this.freshThreads.delete(id);
+    if (this.historyWritten.has(id)) return;
+    this.historyWritten.add(id);
+    pendingTurns.saveWritten(TURNS_DIR, this.historyWritten);
+  }
+
+  _unmarkHistoryWritten(id) {
+    this.freshThreads.delete(id);
+    if (!this.historyWritten.delete(id)) return;
+    pendingTurns.saveWritten(TURNS_DIR, this.historyWritten);
+  }
+
+  _readTurnsStrict(id) {
+    let raw;
     try {
-      const data = JSON.parse(fs.readFileSync(turnsPath(id), 'utf-8'));
-      if (strict && !Array.isArray(data)) throw new Error('记录格式错误');
-      return mergeMessageChunks(data);
+      raw = fs.readFileSync(turnsPath(id), 'utf-8');
     } catch (err) {
-      if (strict && err.code !== 'ENOENT') throw new Error(`无法读取 Gemini 轮次记录：${err.message}`);
-      return [];
+      if (err.code === 'ENOENT') {
+        if (this._allowsMissingHistory(id)) return [];
+        const missing = new Error(`Gemini 历史文件不存在或无法访问：${id}`);
+        missing.code = 'HISTORY_MISSING';
+        throw missing;
+      }
+      throw err;
+    }
+    let data;
+    try {
+      data = JSON.parse(raw);
+    } catch (err) {
+      const corrupt = new Error(`Gemini 历史记录损坏：${err.message}`);
+      corrupt.code = 'HISTORY_CORRUPT';
+      throw corrupt;
+    }
+    if (!Array.isArray(data)) {
+      const wrong = new Error('Gemini 历史记录根节点不是数组');
+      wrong.code = 'HISTORY_FORMAT';
+      throw wrong;
+    }
+    return mergeMessageChunks(data);
+  }
+
+  _turns(id, strict = false) {
+    const pending = this.unsavedTurns.get(id) || [];
+    try {
+      return pendingTurns.mergeTurns(this._readTurnsStrict(id), pending);
+    } catch (err) {
+      if (strict) {
+        const wrapped = new Error(`无法读取 Gemini 轮次记录：${err.message}`);
+        wrapped.code = err.code || 'HISTORY_READ';
+        throw wrapped;
+      }
+      return pendingTurns.mergeTurns([], pending);
     }
   }
 
   _saveTurns(id, turns) {
     ensureDir(TURNS_DIR);
-    writeFileAtomic(turnsPath(id), JSON.stringify(turns));
+    const data = pendingTurns.mergeTurns(turns, []);
+    writeFileAtomic(turnsPath(id), JSON.stringify(data));
     const index = historyIndex(turnsPath(id));
-    if (index) index.usage = { total: sumUsage(turns), context: lastContext(turns) };
+    if (index) index.usage = { total: sumUsage(data), context: lastContext(data) };
+    this._markHistoryWritten(id);
+    return data.length;
+  }
+
+  _rememberUnsaved(threadId, turn) {
+    const persisted = pendingTurns.rememberPending(TURNS_DIR, this.unsavedTurns, threadId, turn);
+    if (persisted) this.memoryOnlyUnsaved.delete(threadId);
+    else this.memoryOnlyUnsaved.add(threadId);
+    return persisted;
+  }
+
+  _forgetPending(threadId, ids = null) {
+    pendingTurns.forgetPending(TURNS_DIR, this.unsavedTurns, threadId, ids);
+    if (!this.unsavedTurns.has(threadId)) this.memoryOnlyUnsaved.delete(threadId);
+  }
+
+  _writerKey(id) { return `gemini:${id}`; }
+
+  async _waitPersist(id) {
+    if (this._writer) await this._writer.waitFor(this._writerKey(id));
+  }
+
+  flushPersistence() { return this._writer ? this._writer.drain() : Promise.resolve(); }
+
+  closePersistence() { return this._writer ? this._writer.close() : Promise.resolve(); }
+
+  retryUnsavedHistory(threadId) {
+    const ids = threadId == null ? [...this.unsavedTurns.keys()] : [threadId];
+    let saved = true, remaining = 0;
+    for (const id of ids) {
+      if (!this.unsavedTurns.has(id)) continue;
+      try {
+        const merged = this._turns(id, true);
+        this._saveTurns(id, merged);
+        this._forgetPending(id);
+        const t = this.thread(id);
+        if (t) {
+          t.usageTotal = sumUsage(merged);
+          t.updatedAt = now();
+          try { this._saveStore(); } catch (_) {}
+        }
+      } catch (err) {
+        saved = false;
+        remaining += (this.unsavedTurns.get(id) || []).length;
+      }
+    }
+    return { saved, remaining };
   }
 
   async _turnPage(params) {
     const id = params.threadId;
+    if (this._writer) await this._waitPersist(id);
     const file = turnsPath(id);
     const index = historyIndex(file);
     const thread = this.thread(id);
-    // Old sessions without cumulative usage need one complete accounting pass.
-    // Reuse it for the first page and the immediately following resume.
-    if (index && (index.usage || thread?.usageTotal !== undefined)) {
+    const unsaved = this.unsavedTurns.has(id);
+    // Do not take the byte-index shortcut while newer turns live only in memory.
+    if (index && (index.usage || thread?.usageTotal !== undefined) && !unsaved) {
       const page = await readTurnPage(file, index, params);
       if (page) {
         if (!params.cursor && !index.usage) {
@@ -297,9 +432,10 @@ class GeminiEngine extends EventEmitter {
       }
     }
     const turns = this._turns(id);
-    if (index && !index.usage && turns.length) index.usage = { total: sumUsage(turns), context: lastContext(turns) };
+    if (index && !unsaved && !index.usage && turns.length) index.usage = { total: sumUsage(turns), context: lastContext(turns) };
     const page = pageOf(turns, params);
     page.data = page.data.map(publicTurn);
+    if (unsaved) page.unsaved = true;
     return page;
   }
 
@@ -488,7 +624,7 @@ class GeminiEngine extends EventEmitter {
     st.payloadNotice = true;
     this.emit('notice', {
       threadId, turnId: st.turnId, kind: 'payload',
-      message: `Gemini 本轮请求约 ${(bytes / (1024 * 1024)).toFixed(1)} MiB（上限 ${limit / (1024 * 1024)} MiB）。如需继续加入大附件，建议先用上下文圆环的「立即压缩」，或拆到新对话。`
+      message: `Gemini 本轮请求约 ${(bytes / (1024 * 1024)).toFixed(1)} MiB（上限 ${limit / (1024 * 1024)} MiB），附件占用较大。继续添加附件可能超限，建议删减附件，或把大附件拆到新对话。`
     });
   }
 
@@ -660,10 +796,8 @@ class GeminiEngine extends EventEmitter {
       case 'thread/read': return { thread: this._public(this.thread(params.threadId)) };
       case 'thread/tokenUsage/refresh': return { refreshed: this._refreshUsage(params.threadId) };
       case 'thread/turns/list': return this._turnPage(params);
-      case 'thread/list': {
-        const list = this.threads.filter((t) => Boolean(t.archived) === Boolean(params.archived) && (!params.cwd || t.cwd === params.cwd));
-        return { data: list.sort((a, b) => b.updatedAt - a.updatedAt).map((t) => this._public(t)), nextCursor: null };
-      }
+      case 'thread/list':
+        return pageOfThreads(this.threads, params, (t) => this._public(t));
       case 'thread/name/set': {
         const t = this.thread(params.threadId);
         if (t) {
@@ -689,6 +823,7 @@ class GeminiEngine extends EventEmitter {
         // Close a live turn first; otherwise its pending prompt would save the
         // transcript again after the conversation was deleted.
         if (this.state.has(t.id)) this._finishTurn(t.id, 'interrupted');
+        await this._waitPersist(t.id);
         const acpId = t.acpId || t.id;
         const entry = this.sessionConn.get(t.id);
         if (entry && entry.conn.alive) entry.conn.notify('session/cancel', { sessionId: acpId });
@@ -702,6 +837,8 @@ class GeminiEngine extends EventEmitter {
         this.threads = this.threads.filter((x) => x.id !== t.id);
         this._saveStore();
         try { fs.rmSync(turnsPath(t.id), { force: true }); } catch (_) {}
+        this._forgetPending(t.id);
+        this._unmarkHistoryWritten(t.id);
         this.emit('notification', 'thread/deleted', { threadId: t.id });
         return {};
       }
@@ -746,6 +883,7 @@ class GeminiEngine extends EventEmitter {
       throw err;
     }
     this.threads.push(t);
+    this.freshThreads.add(t.id);
     this._saveStore();
     this.sessionConn.set(t.id, entry);
     this.emit('notification', 'thread/started', { thread: this._public(t) });
@@ -759,6 +897,7 @@ class GeminiEngine extends EventEmitter {
     if (this.state.has(t.id) || [...this.prompting].some((st) => st.threadId === t.id)) {
       throw new Error('请等待当前任务结束，再建立 Gemini 分支。');
     }
+    await this._waitPersist(t.id);
     const turns = this._turns(t.id, true);
     const cut = params.lastTurnId == null ? turns.length - 1 : turns.findIndex((x) => x.id === params.lastTurnId);
     if (params.lastTurnId != null && cut < 0) throw new Error('找不到要分支的那一轮');
@@ -838,7 +977,7 @@ class GeminiEngine extends EventEmitter {
       this._saveStore();
     } catch (err) {
       this.threads = this.threads.filter((other) => other !== copy);
-      if (savedTurns) { try { fs.rmSync(turnsPath(id), { force: true }); } catch (_) {} }
+      if (savedTurns) { try { fs.rmSync(turnsPath(id), { force: true }); } catch (_) {} this._unmarkHistoryWritten(id); this._forgetPending(id); }
       this.acpThread.delete(acpId);
       entry.sessions.delete(acpId);
       entry.appliedMode.delete(acpId);
@@ -855,7 +994,8 @@ class GeminiEngine extends EventEmitter {
     const t = this.thread(params.threadId);
     if (!t) throw new Error('会话不存在');
     if (this.state.has(t.id)) throw new Error('请先停止当前任务，再编辑消息');
-    const turns = this._turns(t.id);
+    await this._waitPersist(t.id);
+    const turns = this._turns(t.id, true);
     const idx = turns.findIndex((x) => x.id === params.beforeTurnId);
     if (idx < 0) throw new Error('找不到要编辑的那一轮');
     const kept = turns.slice(0, idx);
@@ -867,6 +1007,7 @@ class GeminiEngine extends EventEmitter {
     t.usageTotal = priorUsage;
     if (kept.length) kept.at(-1).geminiFork = { sessionId: t.acpId, after: null, digest: true };
     this._saveTurns(t.id, kept);
+    this._forgetPending(t.id);
     if (!kept.length) t.preview = '';
     t.updatedAt = now();
     this._saveStore();
@@ -877,7 +1018,8 @@ class GeminiEngine extends EventEmitter {
     const t = this.thread(params.threadId);
     if (!t) throw new Error('会话不存在');
     if (this.state.has(t.id)) throw new Error('当前任务结束后才能压缩');
-    const turns = this._turns(t.id);
+    await this._waitPersist(t.id);
+    const turns = this._turns(t.id, true);
     await this._resetSession(t, t.mode || 'default', this._digestTurns(turns));
     const startedAt = Date.now();
     const turnId = `compact-${startedAt.toString(36)}`;
@@ -885,11 +1027,42 @@ class GeminiEngine extends EventEmitter {
     this.emit('notification', 'turn/started', { threadId: t.id, turn: { id: turnId, status: 'inProgress', items: [], startedAt: Math.floor(startedAt / 1000) } });
     this.emit('notification', 'item/started', { threadId: t.id, turnId, item });
     const turn = { id: turnId, status: 'completed', items: [item], startedAt: Math.floor(startedAt / 1000), completedAt: now(), durationMs: Date.now() - startedAt, error: null, usage: null };
-    turns.push({ ...turn, geminiFork: { sessionId: t.acpId, after: null, digest: true } });
-    this._saveTurns(t.id, turns);
+    const savedTurn = { ...turn, geminiFork: { sessionId: t.acpId, after: null, digest: true } };
+    turns.push(savedTurn);
+    let historySaved = true;
+    let persisted;
+    const pending = (this.unsavedTurns.get(t.id) || []).slice();
+    const ids = [...new Set([...pending.map((x) => x.id), savedTurn.id])];
+    if (this._writer) {
+      this.unsavedTurns.set(t.id, pendingTurns.mergeTurns(pending, [savedTurn]));
+      try {
+        persisted = await this._writer.appendTurn({
+          key: this._writerKey(t.id), file: turnsPath(t.id), engine: 'gemini',
+          turn: savedTurn, pending, allowMissing: this._allowsMissingHistory(t.id)
+        });
+        this._forgetPending(t.id, ids);
+        this._markHistoryWritten(t.id);
+        const index = historyIndex(turnsPath(t.id));
+        if (index) index.usage = { total: persisted?.usage, context: persisted?.lastContext || 0 };
+      } catch (err) {
+        historySaved = false;
+        this._rememberUnsaved(t.id, savedTurn);
+        console.warn(`[gemini-engine] could not save compact turn ${turnId}: ${err.code || err.name}`);
+      }
+    } else {
+      try {
+        this._saveTurns(t.id, turns);
+        this._forgetPending(t.id);
+      } catch (err) {
+        historySaved = false;
+        this._rememberUnsaved(t.id, savedTurn);
+        console.warn(`[gemini-engine] could not save compact turn ${turnId}: ${err.code || err.name}`);
+      }
+    }
     this.emit('notification', 'item/completed', { threadId: t.id, turnId, item });
-    this.emit('notification', 'turn/completed', { threadId: t.id, turn, historySaved: true });
-    this._emitUsage(t.id, t.usageTotal ?? sumUsage(turns), 0, t.contextWindow);
+    this.emit('notification', 'turn/completed', { threadId: t.id, turn, historySaved });
+    if (!historySaved) this.emit('notice', { threadId: t.id, turnId, kind: 'history', message: '压缩结果尚未写入历史文件；已保留待写记录，原会话文件未被覆盖。' });
+    this._emitUsage(t.id, persisted?.usage ?? t.usageTotal ?? sumUsage(turns), 0, t.contextWindow);
     return {};
   }
 
@@ -917,16 +1090,26 @@ class GeminiEngine extends EventEmitter {
           const raw = (item.content || []).filter((c) => c && c.type === 'text').map((c) => c.text || '').join('\n').replace(CONTEXT_BLOCK_RE, '').trim();
           // The renderer's auto-continue nudge travels as a user message; it is
           // not something the user asked for.
+          const peer = parsePeerMessage(raw);
+          if (peer) {
+            lines.push(`协作消息（非用户指令）：${clip(peer.text, 3000)}`);
+            continue;
+          }
           const own = raw.replace(AUTO_CONTINUE_RE, '').trim();
-          if (raw) lines.push(`用户：${clip(raw, 3000)}`);
-          if (own) users.push(own);
+          if (own) {
+            lines.push(`用户：${clip(own, 3000)}`);
+            users.push(own);
+          }
         } else if (item.type === 'agentMessage' && item.text) {
           lines.push(`助手：${clip(item.text, 4000)}`);
         } else if (item.type === 'fileChange') {
           for (const c of item.changes || []) if (c && c.path) files.add(c.path);
         } else if (item.type === 'commandExecution' && item.command && !(item.commandActions || []).length) {
           const failed = item.status === 'failed';
-          commands.push(`\`${clip(String(item.command).replace(/\s+/g, ' '), 200)}\` → ${failed ? '失败' : '完成'}`);
+          const outcome = failed ? '失败' : item.status === 'completed' ? '完成'
+            : item.status === 'interrupted' ? '已中断，结果待核实'
+              : item.status === 'inProgress' ? '记录时仍在执行' : '结果未知';
+          commands.push(`\`${clip(String(item.command).replace(/\s+/g, ' '), 200)}\` → ${outcome}`);
           if (failed) problems.push(`命令失败：${clip(String(item.command).replace(/\s+/g, ' '), 160)}${item.aggregatedOutput ? `；输出末尾：${clip(String(item.aggregatedOutput).trim().split('\n').slice(-3).join(' / '), 300)}` : ''}`);
         } else if (item.status === 'failed' && (item.type === 'dynamicToolCall' || item.type === 'mcpToolCall' || item.type === 'webSearch')) {
           problems.push(`工具失败：${clip(item.tool || item.query || item.type, 120)}`);
@@ -955,10 +1138,10 @@ class GeminiEngine extends EventEmitter {
           budget -= line.length;
         }
       }
-      parts.push(`（更早的 ${older.length} 轮对话已省略，以下是其中用户的原话，仍然有效，除非后来被改掉）\n${asks.join('\n')}`);
+      parts.push(`（更早的 ${older.length} 轮对话已省略，以下为部分用户消息摘录，以后续更正为准）\n${asks.join('\n')}`);
     }
     parts.push(kept.map((b) => b.text).join('\n\n'));
-    if (files.size) parts.push(`此前修改过的文件：\n${[...files].slice(-20).map((f) => `- ${f}`).join('\n')}`);
+    if (files.size) parts.push(`涉及文件变更的路径（以实际内容为准）：\n${[...files].slice(-20).map((f) => `- ${f}`).join('\n')}`);
     if (commands.length) parts.push(`最近执行的命令：\n${commands.slice(-8).map((c) => `- ${c}`).join('\n')}`);
     if (problems.length) parts.push(`遇到过的问题（不要重复失败的做法）：\n${problems.slice(-6).map((p) => `- ${p}`).join('\n')}`);
     return parts.filter(Boolean).join('\n\n');
@@ -1013,6 +1196,13 @@ class GeminiEngine extends EventEmitter {
           const ext = path.extname(p).slice(1).toLowerCase().replace('jpg', 'jpeg');
           prompt.push({ type: 'image', mimeType: `image/${ext}`, data: fs.readFileSync(p).toString('base64') });
         } catch (_) {}
+      } else if (c.type === 'localAudio' || c.type === 'audio') {
+        const p = c.path;
+        if (!p) continue;
+        try {
+          const ext = path.extname(p).slice(1).toLowerCase();
+          prompt.push({ type: 'audio', mimeType: AUDIO_MIME[ext] || 'audio/wav', data: fs.readFileSync(p).toString('base64') });
+        } catch (_) {}
       }
     }
     if (!prompt.length) prompt.push({ type: 'text', text: '' });
@@ -1022,6 +1212,7 @@ class GeminiEngine extends EventEmitter {
   async _turnStart(params) {
     const t = this.thread(params.threadId);
     if (!t) throw new Error('会话不存在');
+    await this._waitPersist(t.id);
     const live = this.state.get(t.id);
     if (live) {
       if (params._cocodePeerMessage) throw new Error('上一轮还在运行');
@@ -1049,12 +1240,30 @@ class GeminiEngine extends EventEmitter {
     const turnId = rid('turn');
     const prompt = this._promptFrom(params.input || []);
     const rawScreenRules = screenRules.rules();
+    const takeoverRules = screenRules.takeover();
+    const deniedScreenRules = screenRules.denied();
     const baseInstructions = typeof t.developerInstructions === 'string' ? t.developerInstructions : '';
-    const threadInstructions = baseInstructions.split(rawScreenRules).join('').replace(/\n{3,}/g, '\n\n').trim();
+    // The conversation's own grant comes from its developerInstructions (rules
+    // for window, rules + takeover discipline for takeover, the short "do not
+    // call" note otherwise). A per-turn additionalContext note overrides it
+    // when the pill is switched mid-conversation. With no grant, no rules are
+    // injected.
+    const threadMode = baseInstructions.includes(takeoverRules)
+      ? 'takeover'
+      : baseInstructions.includes(rawScreenRules) ? 'window' : 'off';
+    const threadInstructions = baseInstructions.split(rawScreenRules).join('').split(takeoverRules).join('').split(deniedScreenRules).join('').replace(/\n{3,}/g, '\n\n').trim();
+    const screenTurn = screenRules.turnState(params);
+    const screenMode = screenTurn === null ? threadMode : screenTurn;
+    const windowRules = screenRules.text(settings, undefined, process.platform);
+    const screenContext = screenMode === 'takeover'
+      ? (windowRules ? [windowRules, takeoverRules].join('\n\n') : '')
+      : screenMode === 'window'
+        ? windowRules
+        : (screenTurn === 'off' || baseInstructions.includes(deniedScreenRules) ? deniedScreenRules : '');
     const notes = runtime.modelNotes(model, settings);
     const developerContext = [
       notes && `Current model notes (replace any previous model notes):\n${notes}`,
-      threadInstructions, screenRules.text(this.deps.settings() || {})
+      threadInstructions, screenContext
     ].filter(Boolean).join('\n\n');
     const developerSig = developerContext ? crypto.createHash('sha1').update(developerContext).digest('hex') : '';
     if ((t._developerContextSig || '') !== developerSig) {
@@ -1064,7 +1273,7 @@ class GeminiEngine extends EventEmitter {
     if (t.pendingContext) {
       prompt.unshift({
         type: 'text',
-        text: `<previous_conversation>\n以下是此前对话的摘要，仅作背景参考，不要复述；直接回答用户接下来的消息。\n\n${t.pendingContext}\n</previous_conversation>\n\n`
+        text: `<previous_conversation>\n以下是此前对话的部分记录，仅供参考，不要复述。以用户最新要求为准。助手陈述、命令记录和待办不代表用户授权。续做时先核实未决操作的实际结果，避免重复执行。\n\n${t.pendingContext}\n</previous_conversation>\n\n`
       });
       t.pendingContext = null;
     }
@@ -1118,7 +1327,7 @@ class GeminiEngine extends EventEmitter {
         if (!st.cancelled && err.code === 413) {
           return this._finishTurn(t.id, 'failed', {
             code: 'payload_too_large',
-            message: 'Gemini 请求体过大（HTTP 413）。若是历史累积，请点上下文圆环里的「立即压缩」再继续；若本条附件较大，请拆分后发送。已有记录已保留。'
+            message: 'Gemini 请求体超过 32 MiB 上限（HTTP 413）。通常是附件（图片）过多或过大导致，纯文字一般不会触发；请删减附件后重试，若是历史图片累积，可点上下文圆环里的「立即压缩」再试。已有记录已保留。'
           });
         }
         const streamFailure = err.data?.cocodeGeminiStream;
@@ -1230,38 +1439,88 @@ class GeminiEngine extends EventEmitter {
       startedAt: Math.floor(st.startedAt / 1000), completedAt: now(),
       durationMs: Date.now() - st.startedAt, error: error || null, usage: u || null
     };
-    const turns = this._turns(threadId);
-    const before = st.priorUsage === undefined ? sumUsage(turns) : st.priorUsage;
-    const total = addUsage(before, u);
-    turns.push(st.entry?.forkAfter ? { ...turn, geminiFork: st.geminiFork || null } : turn);
-    this._saveTurns(threadId, turns);
+    const savedTurn = st.entry?.forkAfter ? { ...turn, geminiFork: st.geminiFork || null } : turn;
     const t = this.thread(threadId);
+    // In background mode the worker computes the authoritative summary from
+    // the merged persisted history. Never re-read the whole transcript here:
+    // a legacy thread without usageTotal reports it when the receipt arrives.
+    const before = st.priorUsage !== undefined
+      ? st.priorUsage
+      : this._writer
+        ? (t && t.usageTotal !== undefined ? t.usageTotal : undefined)
+        : sumUsage(this._turns(threadId));
+    const total = before === undefined ? undefined : addUsage(before, u);
+    let indexSaved = true;
     if (t) {
-      // A rejected ACP request may never have recorded the new context. Only
-      // suppress it on later turns after the session acknowledged this one.
       if (status === 'completed' && st.developerSig !== undefined) t._developerContextSig = st.developerSig;
-      t.usageTotal = total;
+      if (total !== undefined) t.usageTotal = total;
       if (!this.prompting.has(st)) delete t.unconfirmedNativeTail;
       t.updatedAt = now();
-      this._saveStore();
+      try { this._saveStore(); }
+      catch (err) { indexSaved = false; console.warn(`[gemini-engine] could not save thread index for ${savedTurn.id}: ${err.code || err.name}`); }
     }
     for (const [pid, r] of this.requests) if (r.threadId === threadId) this.requests.delete(pid);
-    if (u) this._emitUsage(threadId, total, u.lastContext, st.contextWindow || t?.contextWindow);
-    this.emit('notification', 'turn/completed', { threadId, turn, historySaved: true });
-    this.emit('notification', 'thread/status/changed', { threadId, status: { type: 'idle' } });
-    // ACP has one prompt at a time; Gemini aborts the current turn if a second
-    // session/prompt arrives. Deliver steered messages as the next turn instead,
-    // and only after a clean completion so an interrupted turn cannot swallow them.
     const queued = status === 'completed' && st.steer && st.steer.length ? st.steer : null;
-    if (!queued && st.steer && st.steer.length) {
-      this.emit('notice', { threadId, message: '本轮没有正常结束，排队中的消息未自动发送，请重新发送。' });
+    const emitDone = (historySaved, historyError, reportedTotal = total) => {
+      if (u) this._emitUsage(threadId, reportedTotal, u.lastContext, st.contextWindow || t?.contextWindow);
+      this.emit('notification', 'turn/completed', { threadId, turn, historySaved, ...(indexSaved ? {} : { indexSaved: false }) });
+      if (!historySaved) {
+        const keep = historyError?.memoryOnly ? '仅保留在内存中，请先导出或释放磁盘空间后重试' : '已保留在内存和待写记录中，文件恢复后重试即可保存';
+        this.emit('notice', { threadId, turnId: turn.id, kind: 'history', message: `这一轮的回复尚未保存到历史文件（${historyError?.code || '写入失败'}）。${keep}。` });
+      } else if (!indexSaved) {
+        this.emit('notice', { threadId, turnId: turn.id, kind: 'history-index', message: '回复正文已保存，但会话索引更新失败；下次保存或重启时会重试。' });
+      }
+      this.emit('notification', 'thread/status/changed', { threadId, status: { type: 'idle' } });
+      if (!queued && st.steer && st.steer.length) {
+        this.emit('notice', { threadId, message: '本轮没有正常结束，排队中的消息未自动发送，请重新发送。' });
+      }
+      if (queued) {
+        setImmediate(() => {
+          this.request('turn/start', { threadId, input: queued, _noUserItem: true, model: st.model, effort: st.effort, sandboxPolicy: st.sandboxPolicy, sandbox: st.sandbox })
+            .catch((err) => console.error('[gemini-engine] queued message failed:', err.message));
+        });
+      }
+    };
+    if (this._writer) {
+      const allowMissing = this._allowsMissingHistory(threadId);
+      const pending = (this.unsavedTurns.get(threadId) || []).slice();
+      const ids = [...new Set([...pending.map((x) => x.id), savedTurn.id])];
+      this.unsavedTurns.set(threadId, pendingTurns.mergeTurns(pending, [savedTurn]));
+      this._writer.appendTurn({ key: this._writerKey(threadId), file: turnsPath(threadId), engine: 'gemini', turn: savedTurn, pending, allowMissing })
+        .then((res) => {
+          this._forgetPending(threadId, ids);
+          this._markHistoryWritten(threadId);
+          const index = historyIndex(turnsPath(threadId));
+          if (index) index.usage = { total: res.usage, context: res.lastContext || 0 };
+          const reported = res.usage ?? total;
+          if (t && reported !== undefined && JSON.stringify(t.usageTotal) !== JSON.stringify(reported)) {
+            t.usageTotal = reported;
+            try { this._saveStore(); }
+            catch (err) { indexSaved = false; console.warn(`[gemini-engine] could not save thread usage for ${savedTurn.id}: ${err.code || err.name}`); }
+          }
+          emitDone(true, null, reported);
+        }, (err) => {
+          err.memoryOnly = !this._rememberUnsaved(threadId, savedTurn);
+          console.warn(`[gemini-engine] could not save history for ${savedTurn.id}: ${err.code || err.name}`);
+          const fallback = total !== undefined ? total : addUsage(t && t.usageTotal !== undefined ? t.usageTotal : null, u);
+          emitDone(false, err, fallback);
+        });
+      return;
     }
-    if (queued) {
-      setImmediate(() => {
-        this.request('turn/start', { threadId, input: queued, _noUserItem: true, model: st.model, effort: st.effort, sandboxPolicy: st.sandboxPolicy, sandbox: st.sandbox })
-          .catch((err) => console.error('[gemini-engine] queued message failed:', err.message));
-      });
+    let historySaved = true, historyError = null;
+    try {
+      const turns = this._turns(threadId, true);
+      const at = turns.findIndex((x) => x.id === savedTurn.id);
+      if (at >= 0) turns[at] = savedTurn; else turns.push(savedTurn);
+      this._saveTurns(threadId, turns);
+      this._forgetPending(threadId);
+    } catch (err) {
+      historySaved = false;
+      historyError = err;
+      historyError.memoryOnly = !this._rememberUnsaved(threadId, savedTurn);
+      console.warn(`[gemini-engine] could not save history for ${savedTurn.id}: ${err.code || err.name}`);
     }
+    emitDone(historySaved, historyError);
   }
 
   _usageFromAcp(usage, st) {
@@ -1553,7 +1812,7 @@ class GeminiEngine extends EventEmitter {
         return { type: 'webSearch', id, query: title, action: { type: 'openPage', url: p || '' } };
       default: {
         const screenTool = this._screenTool(u);
-        if (screenTool) return { type: 'mcpToolCall', id, server: 'cua-driver', tool: screenTool, arguments: {}, status: 'inProgress' };
+        if (screenTool) return { type: 'mcpToolCall', id, server: 'cocode-cua', tool: screenTool, arguments: {}, status: 'inProgress' };
         const browserTool = this._browserTool(u);
         if (browserTool) return { type: 'mcpToolCall', id, server: 'cocode_browser', tool: browserTool, arguments: {}, status: 'inProgress' };
         return { type: 'dynamicToolCall', id, tool: title || 'tool', arguments: {}, status: 'inProgress', startedAt: Date.now() };
@@ -1562,7 +1821,7 @@ class GeminiEngine extends EventEmitter {
   }
 
   /**
-   * The cua-driver tool behind a Gemini MCP call, or ''. Gemini CLI's ACP
+   * The Cocode-cua tool behind a Gemini MCP call, or ''. Gemini CLI's ACP
    * title is `<tool>(<args>)` without the server name, and the call id is
    * `<server>_<tool>-<time>` only when the model sent no id of its own. Without
    * this the screen-control glow (screen-indicator.cjs) never lit for Gemini:
@@ -1578,10 +1837,12 @@ class GeminiEngine extends EventEmitter {
 
   _screenTool(u) {
     const servers = (this.deps.mcpServers && this.deps.mcpServers()) || [];
-    if (!servers.some((m) => m && String(m.name || '').replace(/_/g, '-') === 'cua-driver')) return '';
-    const fromId = /^(?:mcp_)?cua[-_]driver[_.]([a-z_]+?)(?:-\d+)?$/i.exec(String(u.toolCallId || ''));
+    // New sessions mount the server as cocode-cua; old config.toml entries
+    // still say cua_driver / cua-driver, so accept both while migrating.
+    if (!servers.some((m) => m && /^(?:cocode[-_]cua|cua[-_]driver)$/i.test(String(m.name || '')))) return '';
+    const fromId = /^(?:mcp_)?(?:cocode[-_]cua|cua[-_]driver)[_.]([a-z_]+?)(?:-\d+)?$/i.exec(String(u.toolCallId || ''));
     if (fromId) return fromId[1];
-    const fromTitle = /^(?:mcp_)?(?:cua[-_]driver[_.])?([a-z][a-z_]*)(?:\(|$)/.exec(String(u.title || '').trim());
+    const fromTitle = /^(?:mcp_)?(?:(?:cocode[-_]cua|cua[-_]driver)[_.])?([a-z][a-z_]*)(?:\(|$)/i.exec(String(u.title || '').trim());
     return fromTitle && CUA_TOOLS.has(fromTitle[1]) ? fromTitle[1] : '';
   }
 

@@ -34,19 +34,20 @@ function createModelRefresher({
 }) {
   let inflight = null;
   let syncing = null;
-  let last = null; // { at, models, synced }
+  let last = null; // { at, models, synced, epoch }: epoch is the provider it came from
   let lastFailureAt = 0;
 
-  const fresh = () => Boolean(last && now() - last.at < freshMs);
+  const fresh = () => Boolean(last && last.epoch === auth.modelsEpoch && now() - last.at < freshMs);
   const cooling = () => lastFailureAt > 0 && now() - lastFailureAt < cooldownMs;
 
   const fetchOnce = () => {
-    if (inflight) return inflight.promise;
-    const entry = {};
+    const epoch = auth.modelsEpoch;
+    if (inflight && inflight.epoch === epoch) return inflight.promise;
+    const entry = { epoch };
     entry.promise = Promise.resolve()
       .then(() => auth.fetchModels({ maxAgeMs: freshMs }))
       .then((models) => {
-        if (Array.isArray(models) && models.length) last = { at: now(), models, synced: false };
+        if (Array.isArray(models) && models.length) last = { at: now(), models, synced: false, epoch: auth.modelsEpoch };
         return models;
       })
       .catch((err) => {

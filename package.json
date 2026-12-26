@@ -2,16 +2,15 @@
   "name": "codex-agent-desktop",
   "productName": "CoCode",
   "private": true,
-  "version": "2.3.5",
+  "version": "2.3.6",
   "description": "CoCode desktop agent, built on the open-source Codex engine",
   "main": "src/main.cjs",
   "type": "commonjs",
   "scripts": {
     "start": "node scripts/release/prepare-editor.cjs && electron .",
     "editor:prepare": "node scripts/release/prepare-editor.cjs",
-    "voice:prepare": "node scripts/release/prepare-voice.cjs",
     "test": "node test/run.cjs",
-    "test:smoke": "node --test test/account-sessions.test.cjs test/agent-message-shape.test.cjs test/feedback.test.cjs test/file-paths.test.cjs test/loop-guard.test.cjs test/markdown-math.test.cjs test/model-sections.test.cjs test/voice-input-helpers.test.cjs test/voice-segments.test.cjs",
+    "test:smoke": "node --test test/account-sessions.test.cjs test/agent-message-shape.test.cjs test/feedback.test.cjs test/file-paths.test.cjs test/loop-guard.test.cjs test/markdown-math.test.cjs test/model-sections.test.cjs test/voice-input-helpers.test.cjs test/voice-segments.test.cjs test/voice-auth.test.cjs test/voice-stream.test.cjs test/voice-status.test.cjs test/voice-runtime.test.cjs",
     "pack:mac-arm64": "electron-builder --mac --arm64 --dir",
     "dist:mac-arm64": "electron-builder --mac --arm64",
     "dist:mac-x64": "electron-builder --mac --x64",
@@ -24,13 +23,15 @@
     "privacy:check": "node scripts/release/privacy.cjs",
     "lint": "oxlint src test scripts",
     "check:sources": "node scripts/check-sources.cjs",
-    "check:all": "node scripts/check-sources.cjs && oxlint src test scripts && node scripts/release/check-sync.cjs"
+    "check:sync": "node scripts/release/check-sync.cjs",
+    "check:inputs": "node scripts/release/check-inputs.cjs",
+    "check:all": "node scripts/check-sources.cjs && oxlint src test scripts && node scripts/release/check-sync.cjs && node scripts/release/check-inputs.cjs",
+    "release:all": "bash scripts/release/release-all.sh"
   },
   "codexAgent": {
-    "accountServerUrl": "https://cocode.one",
-    "mobileRelayOrigins": [
-      "https://xn--9iqr62bpna403f.xyz"
-    ]
+    "accountServerUrl": "https://api.cocode.one",
+    "legacyAccountServerUrl": "https://cocode.one",
+    "mobileRelayOrigins": ["https://relay.cocode.one"]
   },
   "build": {
     "appId": "com.cocode.desktop",
@@ -49,6 +50,7 @@
     "files": [
       "src/**/*",
       "!**/cocode-miniprogram/**",
+    "!src/renderer/vendor/voice-runtime/**",
       "!**/*.bak*",
       "!**/corat.js",
       "!**/corat-sprite.js",
@@ -203,6 +205,7 @@
       "category": "public.app-category.developer-tools",
       "extendInfo": {
         "NSMicrophoneUsageDescription": "CoCode uses the microphone only when you start voice input. Speech is transcribed on this device.",
+   "NSScreenCaptureUsageDescription": "CoCode reads the screen only while you have screen control switched on, to see what it is operating.",
         "NSCalendarsFullAccessUsageDescription": "A CoBot you authorized reads or adds Calendar events only when you ask it to.",
         "NSCalendarsUsageDescription": "A CoBot you authorized reads or adds Calendar events only when you ask it to.",
         "NSRemindersFullAccessUsageDescription": "A CoBot you authorized reads or adds Reminders only when you ask it to.",

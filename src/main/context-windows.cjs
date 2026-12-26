@@ -98,18 +98,32 @@ function all() {
   return out;
 }
 
+// The engine rebuilds its catalog on startup. Keep model caps separate from
+// provider rejections so an upgrade can raise a bundled limit again.
+let catalogCaps = {};
+function setCatalogCaps(caps) {
+  catalogCaps = caps;
+}
+
+function limits() {
+  const out = all();
+  for (const [model, cap] of Object.entries(catalogCaps)) {
+    out[model] = Math.min(out[model] || cap, cap);
+  }
+  return out;
+}
+
 /**
  * Per-thread codex config: window + auto-compaction point, exactly what
  * Settings › 模型服务 shows (95% of the window, times the threshold). No model
  * gets a hidden lower trigger: compaction the user did not set is compaction
  * they cannot see. Same rule as the renderer (context-ring.js · threadConfig)
  * and the native engines (claude-engine compactTrigger, gemini-engine
- * compressionThreshold). The only reduction is a window the provider itself
- * reported as smaller.
+ * compressionThreshold). Both the catalog and the provider may cap the window.
  */
 function threadConfig(settings, model) {
   const s = settings || {};
-  const learned = all()[model] || null;
+  const learned = limits()[model] || null;
   const configured = s.contextWindow || null;
   const window = learned && configured ? Math.min(learned, configured) : (learned || configured);
   const pct = s.autoCompactPercent || 80;
@@ -121,4 +135,4 @@ function threadConfig(settings, model) {
   return cfg;
 }
 
-module.exports = { isOverflow, parseLimit, learn, all, threadConfig, FILE };
+module.exports = { isOverflow, parseLimit, learn, all, setCatalogCaps, limits, threadConfig, FILE };

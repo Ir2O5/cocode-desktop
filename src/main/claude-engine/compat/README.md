@@ -9,7 +9,7 @@ This directory closes the gap that can be closed from the outside.
 
 | File | Role |
 | :--- | :--- |
-| `prompt.md` | Operating instructions for the Claude channel. Section 0 names the current `bash`/`todowrite` tools and the camelCase file arguments. It also documents file-backed background jobs and bounded completion checks. |
+| `prompt.md` | Operating instructions for the Claude channel. Section 0 names the current `bash`/`todowrite` tools and the snake_case file arguments. It also documents file-backed background jobs, bounded completion checks and the verification rule. |
 | `agents.cjs` | `explore` / `plan` / `general` subagent definitions. opencode rejects every `task` call with "Unknown agent" unless at least one subagent exists in the config, so this is what makes context isolation work at all. |
 | `plugin.mjs` | opencode plugin: guards both `bash` and the legacy `shell` alias; records argument keys, duration, timeout and slow-call flags without argument values. |
 | `report.cjs` | Summarises that log. The headline number is the **snake_case rate** — how often the model falls back to its native spelling. |

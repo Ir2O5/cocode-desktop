@@ -102,7 +102,7 @@ CoCode 是一个基于 Electron 构建的桌面智能体应用（独立产品，
 - **子智能体与自定义角色**：内置「快速 / 标准 / 深度」跨通道三档路由，兼容 `~/.codex-agent/agents/*.md` 格式定义自定义子智能体，并强制限制为单层委派以防止递归失控。
 - **CoBot 独立工作台**：支持创建多个拥有独立头像、人设、可回溯版本记忆、工作区与权限边界的 CoBot；支持群聊协同、运行时校验身份的单次私聊咨询、`cobot-policy.json` 启动前审批以及本机定时调度（重启按 6 小时窗口自动补跑）。
 - **连接器与插件**：支持本地 / Streamable HTTP MCP 服务器热加载、基于 `@wecom/cli` 的企业微信一键扫码接入，以及沙箱化运行的 DeepSeek Harness 插件宿主。
-- **本地隐私与可选桌面辅助**：支持基于 `SenseVoice-Small` + sherpa-onnx WASM 的纯本地离线语音输入（中文、英文、日文、韩文、粤语）、基于 WordNet 派生词库的分层本地记忆检索；在「完全访问」下经二次确认可开启受限白名单的 [Cua Driver](https://github.com/trycua/cua) 后台屏幕操控，并配合非侵入式全局 `Esc` 键监听实现随时急停。
+- **本地隐私与可选桌面辅助**：支持基于 `SenseVoice-Small` + sherpa-onnx WASM 的纯本地离线语音输入（中文、英文、日文、韩文、粤语；运行时首次使用从官方 GitHub Release 下载并缓存）、基于 WordNet 派生词库的分层本地记忆检索；在「完全访问」下经二次确认可开启受限白名单的 [Cua Driver](https://github.com/trycua/cua) 后台屏幕操控，并配合非侵入式全局 `Esc` 键监听实现随时急停。
 
 ---
 
@@ -145,7 +145,6 @@ pnpm start
 
 ```sh
 pnpm office:install    # 安装纯 JS 办公文档处理依赖（exceljs / docx / pdf-lib / pptxgenjs 等）
-pnpm voice:prepare     # 联网下载并校验离线语音识别运行时与 SenseVoice-Small 模型
 pnpm test              # 运行桌面端 Node 测试（部分平台用例依赖外部二进制或完整环境）
 ```
 

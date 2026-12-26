@@ -27,12 +27,54 @@
   function renderBadge() {
     const badge = $('notification-badge');
     const btn = $('btn-notifications');
-    if (!badge || !btn) return;
-    const n = unreadForBadge();
-    badge.hidden = n === 0;
-    badge.textContent = n > 99 ? '99+' : String(n);
-    btn.classList.toggle('has-unread', n > 0);
-    btn.title = n ? tr('通知（{0} 条未读）', [n]) : tr('通知');
+    if (badge && btn) {
+      const n = unreadForBadge();
+      badge.hidden = n === 0;
+      badge.textContent = n > 99 ? '99+' : String(n);
+      btn.classList.toggle('has-unread', n > 0);
+      btn.title = n ? tr('通知（{0} 条未读）', [n]) : tr('通知');
+    }
+    syncTip();
+  }
+
+  /** Mirror the list into the important-notice tip beside the bell. */
+  function syncTip() {
+    if (!window.NoticeTip || typeof window.NoticeTip.sync !== 'function') return;
+    window.NoticeTip.sync(S.list, { open: openNoticeFromTip });
+  }
+
+  async function markRead(ids) {
+    try {
+      S.list = await api.notifications.markRead(ids);
+      renderBadge();
+      redraw();
+      return true;
+    } catch (_) {
+      toast(tr('未能同步已读状态，请稍后重试'), { kind: 'warn' });
+      return false;
+    }
+  }
+
+  async function markAllRead() {
+    try {
+      S.list = await api.notifications.markAllRead();
+    } catch (_) {
+      toast(tr('未能同步已读状态，请稍后重试'), { kind: 'warn' });
+    }
+    renderBadge();
+    redraw();
+  }
+
+  /** Open the notification centre on one server notice and mark it read. */
+  function openNoticeFromTip(entry) {
+    if (!entry || !S.list.some((e) => e.id === entry.id && e.kind === 'system')) return;
+    if (S.open && current?.isConnected) {
+      S.selected = entry.id;
+      redraw();
+    } else {
+      openPanel(entry.id);
+    }
+    if (!entry.read) markRead([entry.id]);
   }
 
   function itemRow(entry) {
@@ -43,12 +85,7 @@
         if (entry.kind === 'system') {
           S.selected = entry.id;
           redraw();
-          if (!entry.read) {
-            try { S.list = await api.notifications.markRead([entry.id]); }
-            catch (_) { toast(tr('未能同步已读状态，请稍后重试'), { kind: 'warn' }); }
-            renderBadge();
-            redraw();
-          }
+          if (!entry.read) await markRead([entry.id]);
           return;
         }
         closePopover();
@@ -110,13 +147,7 @@
         type: 'button',
         text: tr('全部已读'),
         disabled: unread() === 0,
-        onclick: async () => {
-          try {
-            S.list = await api.notifications.markAllRead();
-          } catch (_) { toast(tr('未能同步已读状态，请稍后重试'), { kind: 'warn' }); }
-          renderBadge();
-          redraw();
-        }
+        onclick: markAllRead
       }));
     box.appendChild(head);
 
@@ -164,15 +195,15 @@
     if (list) list.scrollTop = scroll;
   }
 
-  function openPanel() {
+  function openPanel(noticeId = null) {
     const anchor = $('btn-notifications');
     if (!anchor) return;
     S.open = true;
     // Opening the list is reading it, not dismissing it: the unread count stays
     // until the user actually opens an entry or presses 全部已读. Marking
     // everything read here is what made the badge vanish before the user had
-    // looked at anything.
-    S.selected = null;
+    // looked at anything. A notice id opens that notice's detail directly.
+    S.selected = noticeId && S.list.some((e) => e.id === noticeId && e.kind === 'system') ? noticeId : null;
     current = panelContent();
     const frame = popover(anchor, { content: current, align: 'end', width: 380 });
     if (!frame) { current = null; S.open = false; return; }

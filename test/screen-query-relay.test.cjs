@@ -35,6 +35,9 @@ async function connect(t, legacy = false) {
   return d;
 }
 
+// A picture must reach the model at the size the driver sent: anything larger is
+// scaled down on the way and every point named in it is then off. The driver
+// maps coordinates back from the capped picture itself.
 const capped = (args) => ({ ...args, max_image_dimension: 1280 });
 
 test('a targeted control read omits pixels by default after discovery; IDs and Unicode survive', async (t) => {
@@ -47,7 +50,7 @@ test('a targeted control read omits pixels by default after discovery; IDs and U
   assert.deepEqual((await d.call('get_browser_state', a)).arguments, a, 'browser semantics are independent');
 });
 
-test('screenshot calls get a default long-edge cap; explicit limits keep the driver defaults', async (t) => {
+test('screenshot calls get a default long-edge cap; explicit limits win up to what a model is shown unscaled', async (t) => {
   const d = await connect(t);
   await d._request('tools/list', {});
   for (const args of [
@@ -63,12 +66,20 @@ test('screenshot calls get a default long-edge cap; explicit limits keep the dri
   ]) assert.deepEqual((await d.call('get_window_state', args)).arguments, capped(args));
   for (const args of [
     { session: 'fixture', query: 'Preview', max_dimension: 600 },
+    { session: 'fixture', max_image_dimension: 1500 },
+    { session: 'fixture', max_image_dimension: 0, screenshot_out_file: 'fixture.png' }
+  ]) assert.deepEqual((await d.call('get_window_state', args)).arguments, args, 'an explicit limit wins');
+  for (const args of [
     { session: 'fixture', query: 'Preview', max_image_dimension: 0 },
     { session: 'fixture', max_dimension: 0 },
     { session: 'fixture', max_image_dimension: 2000 }
-  ]) assert.deepEqual((await d.call('get_window_state', args)).arguments, args, 'an explicit limit wins');
+  ]) {
+    const key = 'max_dimension' in args ? 'max_dimension' : 'max_image_dimension';
+    assert.deepEqual((await d.call('get_window_state', args)).arguments, { ...args, [key]: 1568 }, 'native pixels would be scaled down on the way');
+  }
   const batch = { steps: [{ tool: 'click', args: { name: '完成' } }], observe: {} };
-  assert.deepEqual((await d.call('run_steps', batch)).arguments, batch, 'unrelated calls are untouched');
+  // A batch carries the mode's default delivery so its steps inherit it.
+  assert.deepEqual((await d.call('run_steps', batch)).arguments, { ...batch, delivery_mode: 'foreground' });
 });
 
 test('a legacy driver that does not advertise screenshot control receives no unknown parameter', async (t) => {

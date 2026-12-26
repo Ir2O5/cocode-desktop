@@ -16,8 +16,9 @@ const ROOT = path.resolve(__dirname, '../..');
 const LOCK = path.join(__dirname, 'inputs.lock.json');
 const MANIFEST = 'native-tools/out/manifest.json';
 const CODEX = 'bin/mac-arm64/codex';
+const CODEX_FILES = ['bin/mac-arm64/codex-code-mode-host', 'bin/mac-arm64/codex-exec-server', 'bin/mac-arm64/codex-path/rg'];
 const OFFICE = 'office-runtime/node_modules';
-const CUA_MOD = 'native-tools/cua-mod/dist/cua-driver';
+const { modInputs } = require('./cua-mod.cjs');
 
 const hash = (file) => new Promise((resolve, reject) => {
   const h = crypto.createHash('sha256');
@@ -37,7 +38,13 @@ async function buildLock() {
       files[`native-tools/out/${entry.url}`] = await hash(file);
     }
   }
-  if (fs.existsSync(path.join(ROOT, CUA_MOD))) files[CUA_MOD] = await hash(path.join(ROOT, CUA_MOD));
+  for (const rel of modInputs) {
+    if (fs.existsSync(path.join(ROOT, rel))) files[rel] = await hash(path.join(ROOT, rel));
+  }
+  for (const rel of CODEX_FILES) {
+    if (!fs.existsSync(path.join(ROOT, rel))) throw new Error(`missing input: ${rel}`);
+    files[rel] = await hash(path.join(ROOT, rel));
+  }
   const codexVersion = execFileSync(path.join(ROOT, CODEX), ['--version'], { encoding: 'utf8' }).trim();
   const lock = {
     generatedFor: require(path.join(ROOT, 'package.json')).version,
@@ -63,6 +70,9 @@ async function verify(lock) {
   await check(lock.codex.path, lock.codex.sha256);
   await check(lock.manifest.path, lock.manifest.sha256);
   for (const [rel, want] of Object.entries(lock.files)) await check(rel, want);
+  for (const rel of modInputs) {
+    if (!lock.files[rel] && fs.existsSync(path.join(ROOT, rel))) problems.push(`unlocked input: ${rel}`);
+  }
   if (!fs.existsSync(path.join(ROOT, OFFICE))) problems.push(`missing ${OFFICE}`);
   try {
     const version = execFileSync(path.join(ROOT, CODEX), ['--version'], { encoding: 'utf8' }).trim();

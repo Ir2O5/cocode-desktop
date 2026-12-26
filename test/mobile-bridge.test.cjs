@@ -7,6 +7,33 @@ const { MobileBridge } = require('../src/main/mobile-bridge.cjs');
 const { approvalResult, approvalView } = require('../src/main/mobile-approvals.cjs');
 
 async function main() {
+  // An unwatched stream still builds a reconnect snapshot without checking
+  // relay availability on every token. Watching mid-turn must work immediately.
+  {
+    let checks = 0, enabled = false;
+    const events = [], completions = [];
+    const local = new MobileBridge({ onMobileEvent: (...args) => completions.push(args) });
+    local.remoteStatus = () => { checks++; return { enabled }; };
+    local.on('phone-event', (event) => events.push(event));
+    const params = { threadId: 'desktop', turnId: 'turn', itemId: 'answer' };
+    const append = (delta) => local.onNotification('item/agentMessage/delta', { ...params, delta });
+    local.onNotification('turn/started', { threadId: 'desktop', turn: { id: 'turn' } });
+    checks = 0;
+    append('a'.repeat(19999));
+    append('bc');
+    append('d');
+    assert.strictEqual(checks, 0);
+    assert.strictEqual(local.liveTurns.get('desktop').items[0].text, 'a'.repeat(19999) + 'b');
+    local.watch('desktop');
+    append('offline');
+    enabled = true;
+    append('online');
+    assert.deepStrictEqual(events.map((e) => e.payload.text), ['online']);
+    local.onNotification('turn/started', { threadId: 'other', turn: { id: 'other-turn' } });
+    local.onNotification('turn/completed', { threadId: 'other', turn: { id: 'other-turn', status: 'completed' } });
+    assert.deepStrictEqual(completions, [['tasks', 'other-turn']]);
+  }
+
   // ---- pure result shapes -------------------------------------------------
   assert.deepStrictEqual(
     approvalResult('item/commandExecution/requestApproval', {}, 'accept'),

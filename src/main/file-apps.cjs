@@ -87,6 +87,10 @@ const within = (p, root) => {
   return rel && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 };
 
+function isLaunchable(file, st) {
+  return SCRIPT.test(file) || (st.isFile() && process.platform !== 'win32' && Boolean(st.mode & 0o111));
+}
+
 function createFileApps({ app, shell, dialog, roots }) {
   const choices = new Map();
   async function target(file) {
@@ -106,14 +110,15 @@ function createFileApps({ app, shell, dialog, roots }) {
     // Only recover a path that claims to be inside our roots: an out-of-range
     // link must not silently open a same-named file from the home folder.
     if (!real && allowed.some((root) => within(written, root))) {
-      real = await fs.realpath(looseFiles.findOne(written, allowed)).catch(() => '');
+      const match = await looseFiles.findOne(written, allowed);
+      if (match) real = await fs.realpath(match).catch(() => '');
     }
     const st = real ? await fs.stat(real).catch(() => null) : null;
     const rootsReal = await Promise.all(allowed.map((r) => fs.realpath(r).catch(() => '')));
     if (!st || !st.isFile() || !rootsReal.some((root) => within(real, root))) {
       throw new Error(t('无效的预览文件'));
     }
-    return { file: real, risky: SCRIPT.test(real) || (process.platform !== 'win32' && Boolean(st.mode & 0o111)) };
+    return { file: real, risky: isLaunchable(real, st) };
   }
 
   async function openWith(file, row) {
@@ -188,4 +193,4 @@ function createFileApps({ app, shell, dialog, roots }) {
   };
 }
 
-module.exports = { createFileApps };
+module.exports = { createFileApps, isLaunchable };

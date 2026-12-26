@@ -82,7 +82,7 @@
     function draftAnnotations() {
       return (S.annotations || [])
         .filter((a) => a && a.note && a.imagePath)
-        .map((a) => ({ id: a.id, file: a.file, note: a.note, imagePath: a.imagePath, rect: a.rect, pad: a.pad, panelOrigin: a.panelOrigin, loc: a.loc }))
+        .map((a) => ({ id: a.id, file: a.file, note: a.note, imagePath: a.imagePath, rect: a.rect, pad: a.pad, panelOrigin: a.panelOrigin, loc: a.loc, pins: a.pins }))
         .slice(0, DRAFT_MAX_ANNOTATIONS);
     }
 

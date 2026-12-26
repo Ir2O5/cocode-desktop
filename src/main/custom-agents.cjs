@@ -470,15 +470,15 @@ function syncCodexRoles(rendered) {
  * User roles plus the built-in tiers. A user role with the same name wins, so
  * an existing custom `quick` is never silently replaced by the built-in one.
  */
-function mergeTierAgents(userAgents, settings, models) {
+function mergeTierAgents(userAgents, settings, models, channel) {
   const user = Array.isArray(userAgents) ? userAgents.filter((a) => a && a.enabled !== false) : [];
-  const tiers = require('./subagent-tiers.cjs').resolveTierAgents(settings, models);
+  const tiers = require('./subagent-tiers.cjs').resolveTierAgents(settings, models, channel);
   const names = new Set(user.map((a) => a.name));
   return [...user, ...tiers.filter((a) => !names.has(a.name))];
 }
 
-function allAgents(settings, models, { dir = agentsDir() } = {}) {
-  return mergeTierAgents(enabledAgents(dir), settings, models);
+function allAgents(settings, models, { dir = agentsDir(), channel } = {}) {
+  return mergeTierAgents(enabledAgents(dir), settings, models, channel);
 }
 
 /** What the engine's model catalog offers: [{ slug, effort }]. */

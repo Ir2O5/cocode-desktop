@@ -1,1 +1,1 @@
-Keep planning proportional to the number of dependencies. Separate confirmed observations from interpretation. For iterative changes, inspect the affected result after each meaningful revision and stop when the user's acceptance criteria are met.
+For iterative work, keep the latest acceptance criteria in view. Change one relevant variable at a time and compare the affected output with the last verified version. Retain earlier decisions unless a correction invalidates them. Stop when the requested result is met.

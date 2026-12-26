@@ -57,10 +57,19 @@ const ALLOWED_INFINITE = new Set([
   // The picture-in-picture card exists only while the agent is operating the
   // screen: screen-pip.js removes it from the page when the work ends.
   '.screen-pip-dot',
+  // Side chat "answering" dots: the typing row is added only while a side
+  // chat turn runs and removed when it completes.
+  '.sidechat-dots i',
   // Screen-control component download, before its size is known: the row is
   // shown only while installing, and the page is redrawn when it ends.
   '.screen-install:not([hidden]) .install-bar.indeterminate i',
   '.voice-input:is([data-voice-state="starting"], [data-voice-state="transcribing"]) .voice-spinner',
+  // The composer screen-access pill: its ink flows only while the button is
+  // visible and the conversation's mode is window/takeover (JS adds both
+  // classes); off removes the animation entirely. Two small masked elements.
+  '#btn-screen-access.screen-flow.visible',
+  // The sidebar's takeover button: .on only while a takeover session runs.
+  '.takeover-btn.on',
   // Effort slider: the colour blobs of the top level / ∞ and the fast-mode
   // starfield. Attached but paused unless that state is on (so switching never
   // snaps them back), transform/opacity only, and only inside the model menu
@@ -324,6 +333,26 @@ test('only persisted native pages cool down; small views stay warm longer withou
     u.unloadIdleThread('b');
     assert.equal(large.turns.length, 0);
     assert.deepStrictEqual(u.rpc, []);
+  }
+});
+
+test('large saved attachments and tool responses leave the warm cache at the first idle check', () => {
+  const large = 'x'.repeat(300000);
+  for (const engine of ['claude', 'gemini']) {
+    const u = unloader();
+    for (const item of [
+      { content: [{ type: 'image', url: large }, { type: 'text', text: large }] },
+      { result: { content: [{ type: 'image', data: large }, { type: 'text', text: large }] } },
+      { summary: [large], content: [large] }
+    ]) {
+      const turn = { id: 'done', status: 'completed', _historySaved: true, items: [item] };
+      const view = u.view({ meta: { engine }, turns: [turn] });
+      u.S.views.set('a', view);
+      u.unloadIdleThread('a');
+      assert.deepStrictEqual(view.turns, []);
+      assert.equal(u.timers.length, 0);
+      assert.deepStrictEqual(u.rpc, []);
+    }
   }
 });
 

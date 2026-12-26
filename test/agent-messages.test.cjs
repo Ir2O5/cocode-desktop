@@ -81,6 +81,16 @@ function setup(overrides = {}) {
     assert.ok(/^agentmsg_1_/.test(start.params.clientUserMessageId));
   });
 
+  await test('delivered inbox rows leave the pending list once the engine has them', async () => {
+    const { am, calls } = setup();
+    await am.handle({ type: 'send', from: 'thr_alpha1', to: 'thr_beta22', text: 'once' });
+    assert.strictEqual(am.list('thr_beta22').length, 1, 'queued message is still pending');
+    await am.flush('thr_beta22');
+    assert.ok(calls.some((c) => c.method === 'turn/start'));
+    assert.deepStrictEqual(am.list('thr_beta22'), [], 'delivered message belongs to turn history, not the bottom inbox');
+    am.stop();
+  });
+
   await test('targets resolve by id, exact title or a unique part; ambiguity and self are refused', async () => {
     const { am } = setup();
     assert.strictEqual(am.resolve('thr_gamma3', await am.threads()).id, 'thr_gamma3');

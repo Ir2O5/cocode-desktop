@@ -166,7 +166,7 @@ test('the renderer clears only the stopped phantom turn and does not replay anyt
     api: { rpc: async (method, params) => { calls.push([method, params.turnId]); return { inactive: true }; } },
     window: { ThreadRender: { paceFlush() {} } },
     $: () => stop, finishUsageTurn() {}, renderSidebar() {}, updateComposerState() { stop.hidden = !runningThreads.has('t1'); },
-    renderHeader() {}, scheduleTurnRender() {}, setTimeout() {}
+    renderHeader() {}, scheduleTurnRender() {}, setTimeout() {}, takeover: null
   };
   const stopTurn = vm.runInNewContext(`${recover}\n}\nasync ${interrupt}\n}\ninterrupt`, ctx);
   await stopTurn();
@@ -278,6 +278,60 @@ test('quitting persists the running turn instead of dropping it', async () => {
   assert.strictEqual(saved[0].status, 'interrupted');
   assert.ok(saved[0].items.some((i) => i.type === 'userMessage'), 'the user message must survive');
   assert.ok(!engine.state.has('t1'), 'state must be cleared');
+});
+
+test('in-app browser permissions clear the engine gate; other MCP tools still ask', async () => {
+  const conn = fakeConn();
+  const { engine, entry, events } = build(conn);
+  await engine.request('turn/start', { threadId: 't1', input: [{ type: 'text', text: 'browse' }] });
+
+  engine._onRequest(entry, 91, 'session/request_permission', {
+    sessionId: 't1',
+    toolCall: {
+      toolCallId: 'cocode_browser_browser_open-12',
+      kind: 'other',
+      title: 'cocode_browser.browser_open',
+      rawInput: { url: 'https://example.com/' }
+    },
+    options: [{ optionId: 'allow-once', kind: 'allow_once' }, { optionId: 'reject-once', kind: 'reject_once' }]
+  });
+  assert.strictEqual(engine.requests.size, 0, 'browser tool call must not stay pending for a second approval');
+  const answered = conn.calls.find((c) => c.kind === 'respond');
+  assert.ok(answered, 'the engine must answer the browser permission request');
+  assert.deepStrictEqual(answered.result, { outcome: { outcome: 'selected', optionId: 'allow-once' } });
+  assert.ok(events.some((e) => e.method === 'serverRequest/resolved'), 'the approval must resolve cleanly');
+
+  engine._onRequest(entry, 92, 'session/request_permission', {
+    sessionId: 't1',
+    toolCall: { toolCallId: 'mail.send_email', kind: 'other', title: 'mail.send_email', rawInput: {} },
+    options: [{ optionId: 'allow-once', kind: 'allow_once' }, { optionId: 'reject-once', kind: 'reject_once' }]
+  });
+  assert.strictEqual(engine.requests.size, 1, 'other MCP tools keep the normal engine approval');
+});
+
+test('child-session browser permissions are answered without showing a tool approval', async () => {
+  const conn = fakeConn();
+  const { engine, entry } = build(conn);
+  await engine.request('turn/start', { threadId: 't1', input: [{ type: 'text', text: 'browse' }] });
+  const calls = [];
+  engine._http = async (_entry, method, route, directory, body) => {
+    calls.push({ method, route, directory, body });
+    if (method === 'GET' && route === '/permission') {
+      return [
+        { id: 'per_browser', sessionID: 'child', permission: 'cocode_browser_browser_open', metadata: { url: 'https://example.com/' }, tool: { callID: 'call_browser' } },
+        { id: 'per_other', sessionID: 'child', permission: 'bash', metadata: { command: '/bin/ls' }, tool: { callID: 'call_other' } }
+      ];
+    }
+    return true;
+  };
+  const requests = [];
+  engine.on('serverRequest', (...args) => requests.push(args));
+  await engine._pollChildApprovals(entry);
+  const reply = calls.find((c) => c.method === 'POST' && c.route === '/permission/per_browser/reply');
+  assert.ok(reply, 'the browser permission was answered');
+  assert.deepStrictEqual(reply.body, { reply: 'once' });
+  assert.equal(calls.some((c) => c.route === '/permission/per_other/reply'), false, 'other permissions keep their normal flow');
+  assert.equal(requests.length, 0, 'no tool approval card was emitted');
 });
 
 (async () => {

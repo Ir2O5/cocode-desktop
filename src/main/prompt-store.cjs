@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { CONFIG_DIR, ensureDir, writeFileAtomic } = require('./paths.cjs');
+const { feed } = require('./prompt-feed.cjs');
 
 /*
  * User-editable prompt files.
@@ -111,10 +112,15 @@ function systemPrompt(settings) {
   return userOverride(USER_SYSTEM) ?? read(BUILTIN_SYSTEM) ?? '';
 }
 
+/** The user's own shared prompt, without the bundled fallback text. */
+function userSystemPrompt(settings) {
+  return mounted(settings, 'system') ? userOverride(USER_SYSTEM) || '' : '';
+}
+
 // Native engines have their own baseline/tool dialect; add only an explicit
 // desktop override there rather than mixing two sets of built-in tool rules.
 function localSystemPrompt(settings) {
-  return mounted(settings, 'system') ? userOverride(USER_SYSTEM) || '' : '';
+  return userSystemPrompt(settings);
 }
 
 function cobotPrompt() {
@@ -139,26 +145,51 @@ function modelPrompt(builtinName, userId, settings) {
 
 // A provider prefix is a route, not a directory. Only known snapshots and
 // effort suffixes alias a named model; future siblings must not inherit edits.
-function promptModelId(family, slug) {
+function modelKey(slug) {
   const name = String(slug || '').normalize('NFKC').trim()
     .replace(/(^|[/:])official\/(?=gemini-)/i, '$1official-').split(/[/:]/).pop().trim();
-  if (!/^[a-z0-9][a-z0-9._-]{0,126}[a-z0-9]$/i.test(name) || !family.match.test(name)) return '';
-  const key = name.toLowerCase();
-  const ids = Object.keys(family.promptVariants || {});
-  const base = key.replace(/--cocode-effort-\w+$/, '')
+  return /^[a-z0-9][a-z0-9._-]{0,126}[a-z0-9]$/i.test(name) ? name : '';
+}
+
+function baseKey(key) {
+  return key.replace(/--cocode-effort-\w+$/, '')
     .replace(/(?:-(?:\d{4}-\d{2}-\d{2}|\d{8}|none|minimal|low|medium|high|xhigh|max|ultra|persistent|fast|tiered|latest))+$/, '')
     .replace(/^(claude-(?:haiku|sonnet|opus)-\d+)-(\d+)$/, '$1.$2');
+}
+
+function promptModelId(family, slug) {
+  const name = modelKey(slug);
+  if (!name || !family.match.test(name)) return '';
+  const key = name.toLowerCase();
+  const ids = Object.keys(family.promptVariants || {});
+  const base = baseKey(key);
   return ids.find((id) => id.toLowerCase() === key)
     || ids.find((id) => id.toLowerCase() === base) || name;
+}
+
+function remoteNote(id) {
+  return feed.note(id) ?? feed.note(baseKey(id.toLowerCase()));
+}
+
+// Only effective Codex supplements belong in its catalog signature. Claude
+// hashes its own configuration and Gemini ACP compares notes on each turn.
+function activeRemoteNote(family, slug, settings) {
+  if (!mounted(settings, family.id)) return '';
+  const id = family.promptVariants ? promptModelId(family, slug) : modelKey(slug);
+  const note = id && remoteNote(id);
+  if (!note) return '';
+  const file = family.promptVariants ? path.join(USER_MODELS, family.id, `${id}.md`)
+    : path.join(USER_MODELS, `${family.id}.md`);
+  return userOverride(file) === null ? note : '';
 }
 
 function variantText(family, id) {
   // A channel adapter describes tools in one engine only. Unknown Gemini IDs
   // use the shared contract until the user supplies a model-specific addition.
   const common = family.channelAdapter ? '' : fs.readFileSync(builtinFor(family.id, family), 'utf8');
-  const variant = family.promptVariants[id];
-  if (!variant) return common;
-  return [common.trimEnd(), fs.readFileSync(path.join(BUILTIN_MODELS, variant), 'utf8')].filter(Boolean).join('\n\n');
+  const variant = Object.hasOwn(family.promptVariants, id) && family.promptVariants[id];
+  const note = remoteNote(id) ?? (variant && fs.readFileSync(path.join(BUILTIN_MODELS, variant), 'utf8'));
+  return note ? [common.trimEnd(), note].filter(Boolean).join('\n\n') : common;
 }
 
 function promptForModel(family, slug, settings) {
@@ -212,7 +243,7 @@ function list(families, settings) {
     customized: cobotState.customized
   }];
   for (const family of families) {
-    if (!family.prompt) continue;
+    if (!family.prompt && !family.promptVariants) continue;
     if (family.promptVariants) {
       const dir = path.join(USER_MODELS, family.id);
       const exists = fs.existsSync(dir);
@@ -257,7 +288,7 @@ function editableFiles(id, families, slugs) {
       fs.readFileSync(id === 'cobot' ? BUILTIN_COBOT : BUILTIN_SYSTEM, 'utf8')]];
   }
   const family = families.find((f) => f.id === id);
-  if (!family || !family.prompt) throw new Error(`unknown prompt: ${id}`);
+  if (!family || (!family.prompt && !family.promptVariants)) throw new Error(`unknown prompt: ${id}`);
   if (family.promptVariants) {
     const ids = new Set(Object.keys(family.promptVariants));
     for (const slug of slugs) {
@@ -277,7 +308,7 @@ function materialize(id, families, slugs = []) {
 }
 
 function allEditableFiles(families, slugs) {
-  const ids = ['system', 'cobot', ...families.filter((f) => f.prompt).map((f) => f.id)];
+  const ids = ['system', 'cobot', ...families.filter((f) => f.prompt || f.promptVariants).map((f) => f.id)];
   return ids.flatMap((id) => editableFiles(id, families, slugs));
 }
 
@@ -357,21 +388,35 @@ function reset(id) {
  * model name or the concurrency in settings rebuilds the catalog and restarts
  * the engine instead of leaving an old prompt in place.
  */
-function subagentPrompt(settings, models = []) {
+function subagentPrompt(settings, models = [], { routing = models, channel } = {}) {
   if (!settings || settings.multiAgent !== true) return '';
   const model = typeof settings.subagentModel === 'string' ? settings.subagentModel.trim() : '';
   const effort = typeof settings.subagentEffort === 'string' ? settings.subagentEffort.trim() : '';
   const modelLine = model
-    ? `The default sub-agent model is \`${model}\`${effort ? ` at reasoning effort \`${effort}\`` : ''}. It is usually cheaper than the model you are running on: use it for bounded, high-volume work, and pass a stronger model to \`spawn_agent\` only when the subtask needs deep reasoning or writes user-facing prose.`
-    : 'Sub-agents inherit your model unless the spawn call names another one. When a cheaper model is available, prefer it for bounded mechanical work and keep the strong model for judgement and user-facing writing.';
-  const tierBlock = require('./subagent-tiers.cjs').tierPrompt(settings, models);
+    ? `The default sub-agent model is \`${model}\`${effort ? ` at reasoning effort \`${effort}\`` : ''}.`
+    : 'Sub-agents inherit your model unless the spawn call names another one.';
+  const tiers = require('./subagent-tiers.cjs');
+  channel = channel || tiers.channelOfMain(settings.model);
+  const tierBlock = tiers.tierPrompt(settings, routing, channel);
+  // codex's `spawn_agent` tool description lists only the first
+  // MAX_SPAWN_AGENT_MODEL_OVERRIDES (16) picker-visible catalog entries. The
+  // runtime lookup (find_model) accepts every model in the catalog and caps
+  // only the failure suggestions, so name the full list here: otherwise the
+  // main model treats the truncated tool description as a whitelist and tells
+  // the user a model that is actually callable is unavailable.
+  const catalog = [...new Set((Array.isArray(models) ? models : [])
+    .map((item) => (typeof item === 'string' ? item : item && (item.slug || item.id)))
+    .filter(Boolean))];
+  const catalogLine = channel === 'codex' && catalog.length
+    ? `\n**Model overrides for explicit user requests only.** \`spawn_agent\`'s \`model\` field accepts any slug in the model catalog, not only the up-to-16 names its tool description can show (Codex truncates that display). When the user names a model, pass its exact slug below; do not call a catalog model unavailable just because it is missing from the tool description.\n\nAvailable sub-agent model slugs: ${catalog.map((slug) => `\`${slug}\``).join(', ')}.\n`
+    : '';
   return `# Sub-agent delegation
 
 ${require('./subagent-limits.cjs').limitPrompt(settings)} If this is the main conversation, you are the lead: you own the plan, the final answer, and the quality of everything a child returns. If the runtime identifies you as a delegated child, follow your sub-agent identity instructions instead; return your work to the parent and do not assume the lead's authority.
 
 ${modelLine}
-${tierBlock ? `\n${tierBlock}\n` : ''}
-**If the chosen child model is unavailable**, retry that same task once without a model override; the child then inherits your model. Do not fail the task, and do not ask the user to change settings.
+${tierBlock ? `\n${tierBlock}\n` : ''}${catalogLine}
+**If the chosen child model is unavailable** and no suitable alternate role remains, retry that same task once without a model override or tier role. With no configured default, the child then inherits your model. If the default also failed, finish the task yourself.
 
 **Hand off** work that is self-contained, parallelisable, and cheap to verify: searching or reading across many files, summarising a long document set, batch conversions, independent fact checks, running a long build or test matrix, drafting a first pass that you will rewrite.
 
@@ -404,12 +449,14 @@ module.exports = {
   USER_COBOT,
   BUILTIN_COBOT,
   systemPrompt,
+  userSystemPrompt,
   localSystemPrompt,
   cobotPrompt,
   saveCobotPrompt,
   subagentPrompt,
   modelPrompt,
   promptForModel,
+  activeRemoteNote,
   promptModelId,
   claudePrompt,
   list,

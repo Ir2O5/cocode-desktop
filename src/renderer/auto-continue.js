@@ -19,7 +19,7 @@
   const TAG_CLOSE = '</auto_continue>';
   const MARKER_RE = /<auto_continue>[\s\S]*?<\/auto_continue>\s*/;
   const REPEAT_MARK = '上一次输出进入重复循环';
-  const REPEAT_PROMPT = `${TAG_OPEN}${REPEAT_MARK}，已被自动中断。请从当前进度继续：先根据上面已有的工具结果确认上一步是否已经完成，已完成的命令不要重复执行；然后调用下一步需要的工具，或直接给出结论。不要写进度口号。${TAG_CLOSE}`;
+  const REPEAT_PROMPT = `${TAG_OPEN}${REPEAT_MARK}，已被自动中断。本条是系统续做提示，不新增授权。以用户最新要求为准，先核实上一步的实际结果，已完成的操作不要重复执行。提交结果不明时先查回执。仍需批准的操作保持待定。继续下一项可执行的工作，或按原要求给出结果。${TAG_CLOSE}`;
 
   // The gateway appends this marker when a reply stream dies after text has
   // already reached the client (OpenCode/DeepSeek resets mid-answer). Without a
@@ -27,7 +27,7 @@
   // replay the whole answer.
   const TRUNCATED_MARK = '[连接中断，回复可能不完整]';
   const CONTINUE_MARK = '上一次回复在输出途中被网络中断截断';
-  const CONTINUE_PROMPT = `${TAG_OPEN}${CONTINUE_MARK}，末尾带有“${TRUNCATED_MARK}”标记。请从断点继续写完剩余内容：不要重复已经输出的部分，不要重新开头，直接接着写；如果剩余内容已经写完，请简短说明完成。${TAG_CLOSE}`;
+  const CONTINUE_PROMPT = `${TAG_OPEN}${CONTINUE_MARK}，末尾带有“${TRUNCATED_MARK}”标记。本条只要求补全回复，不新增操作授权。保持原语言和格式，从断点接着写，不要重复已经输出的部分，不要重放工具操作。不要把中断标记或续写说明写进正文。${TAG_CLOSE}`;
 
   const itemText = (item) => String(item && (item.text || (Array.isArray(item.content) ? item.content.map((c) => c.text || '').join('') : '')) || '');
 

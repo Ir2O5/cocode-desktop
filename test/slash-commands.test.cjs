@@ -49,7 +49,7 @@ console.log('Slash commands & persistent notice');
 
 check('GPT-6.3 Astra 的 persistent 档位显示为 ∞', () => {
   const levels = nativeLevelsFor('gpt-6.3-astra');
-  assert.deepStrictEqual(levels.map((l) => l.effort), ['low', 'medium', 'high', 'xhigh', 'max', 'persistent']);
+  assert.deepStrictEqual(levels.map((l) => l.effort), ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
   assert.strictEqual(levels.at(-1).label, '∞');
   assert.ok(/persistent: '∞'/.test(APP));
   assert.ok(!/persistent: tr\('持续'\)/.test(APP));
@@ -279,7 +279,7 @@ check('三通道命令目录：Codex 专属 / 通用命令按通道过滤', () =
     $: () => ({ click() {} }),
     window: { Settings: { open() {} }, ShortcutHelp: { open() {} } },
     isRunning: () => running,
-    currentModel: () => ({ id: 'gpt-6.3-astra', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'persistent'], defaultEffort: 'low' }),
+    currentModel: () => ({ id: 'gpt-6.3-astra', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'], defaultEffort: 'low' }),
     toast: () => {}, interrupt: () => {}, showNewThread: () => {},
     compactActiveThread: () => {}, forkActiveThread: () => {}, undoLastTurn: () => {},
     initProjectInstructions: () => {}, togglePersistentEffort: () => {}, toggleColorTheme: () => {},
@@ -326,7 +326,7 @@ check('三通道命令目录：Codex 专属 / 通用命令按通道过滤', () =
 
   // 6.2 Astra: no persistent option
   view.meta = {};
-  ctx.currentModel = () => ({ id: 'gpt-6.2-astra', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'low' });
+  ctx.currentModel = () => ({ id: 'gpt-6.2-astra', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], defaultEffort: 'low' });
   assert.ok(!display().includes('/persistent'));
 });
 

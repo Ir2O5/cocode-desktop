@@ -109,6 +109,7 @@ test('the reply puts a settled amount in the same hover row as the time', () => 
   vm.runInContext(`let costStore, costScope;
     ${['turnCostScope', 'turnCostStore', 'recordTurnCost'].map((name) => `${fnBody(renderer, name)}\n}`).join('\n')}
     ${fnBody(thread, 'replyDuration')}\n}
+    ${fnBody(thread, 'asyncQuestionCard')}\n}
     ${fnBody(thread, 'agentMessage')}\n}
     const reply = (status, timing) => agentMessage({ id: 'answer' }, { final: true,
       turn: { status, id: 'turn', startedAt: 1700000000, ...timing },

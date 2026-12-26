@@ -1,0 +1,127 @@
+/* Zoom controls shared by the browser, file previews and the image viewer
+   (pan-zoom.js), and the in-app browser's page viewport (browser-viewport.js). */
+.pz-controls { display: inline-flex; align-items: center; gap: 1px; flex: none; }
+.pz-btn {
+  min-width: 26px; height: 26px; padding: 0 5px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 0; border-radius: 7px; background: transparent; color: var(--text-2);
+  font: inherit; font-size: 14px; line-height: 1; cursor: pointer;
+}
+.pz-btn:hover { background: var(--bg-hover); color: var(--text); }
+.pz-btn:focus-visible { outline: 2px solid var(--link); outline-offset: -2px; }
+.pz-btn:disabled { opacity: .35; cursor: default; background: transparent; }
+.pz-btn svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.pz-label { min-width: 46px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.pz-hand.active { color: var(--link); background: var(--bg-hover); }
+
+/* ---- Page viewport ------------------------------------------------------- */
+.bv-bar { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.bv-preset, .bv-size {
+  height: 26px; box-sizing: border-box; border: 1px solid var(--border); border-radius: 7px;
+  background: var(--bg); color: var(--text-2); font: inherit; font-size: 12px; outline: none;
+}
+.bv-preset { min-width: 0; max-width: 168px; padding: 0 4px; cursor: pointer; }
+.bv-preset option { background: var(--bg-elev); color: var(--text); }
+.bv-size { width: 44px; padding: 0 4px; text-align: center; font-variant-numeric: tabular-nums; }
+.bv-preset:hover, .bv-size:hover { color: var(--text); }
+.bv-preset:focus-visible, .bv-size:focus { border-color: var(--text-3); color: var(--text); }
+.bv-preset:disabled, .bv-size:disabled { opacity: .4; }
+.bv-dims { display: inline-flex; align-items: center; gap: 3px; flex: none; color: var(--text-3); font-size: 12px; }
+
+@media (max-width: 860px) {
+  :is(.expanded, body.browser-window) .bv-dims { display: none; }
+  :is(.expanded, body.browser-window) .bv-preset { max-width: 104px; }
+}
+
+/* The page at a size of its own: centred while it fits, scrollable once it is
+   larger than the frame (auto margins never push content out of reach). */
+.bv-managed { position: relative; overflow: hidden; background: var(--bg-subtle); }
+.bv-managed.bv-cropped { overflow: auto; overscroll-behavior: contain; }
+.bv-managed .browser-view { flex: none !important; margin: auto; }
+.bv-shield { position: absolute; left: 0; top: 0; z-index: 6; cursor: grab; touch-action: none; }
+.bv-shield.panning { cursor: grabbing; }
+.bv-grip {
+  position: absolute; z-index: 7; width: 18px; height: 18px; margin: -14px 0 0 -14px;
+  border-right: 3px solid var(--text-3); border-bottom: 3px solid var(--text-3); border-bottom-right-radius: 6px;
+  cursor: nwse-resize; touch-action: none; opacity: .75;
+}
+.bv-grip:hover { border-color: var(--link); opacity: 1; }
+.bv-shield[hidden], .bv-grip[hidden] { display: none; }
+
+/* ---- Page hosts ---------------------------------------------------------- */
+/* Each web page has one fixed host for its whole life; panel.js moves it over
+   the panel body or, enlarged, over the window. The element box is the frame
+   the user sees: never a CSS transform while visible (a scaled <webview>
+   misroutes the pointer). A parked AI page is a tiny thumbnail that is as good
+   as invisible, but must not be hidden or filtered: it would stop painting. */
+.browser-host {
+  position: fixed; left: 0; top: 0; z-index: 50;
+  overflow: hidden; pointer-events: none; opacity: .011; transform-origin: 0 0;
+}
+.browser-host[hidden] { display: none; }
+.browser-host.on-stage { z-index: 33; pointer-events: auto; opacity: 1; background: var(--bg); }
+.browser-host > .panel-pane { position: absolute; inset: 0; padding: 0; }
+.panel-webview-holder { position: relative; }
+
+.browser-host .browser-collapse, .browser-host .browser-detach { display: none; }
+.browser-host:not(.expanded) .bv-bar { display: none; }
+.browser-host:not(.expanded) .browser-bar.show-view { flex-wrap: wrap; row-gap: 6px; }
+.browser-host:not(.expanded) .browser-bar.show-view .bv-bar { display: flex; order: 1; flex: 1 0 100%; justify-content: space-between; }
+.browser-host .browser-size.active { color: var(--link); background: var(--bg-hover); }
+
+/* Enlarged: the same live page as a full browser window over the app. */
+.browser-host.expanded.on-stage { z-index: 9980; animation: browser-expand 180ms var(--ease-out); }
+@keyframes browser-expand { from { opacity: .3; } to { opacity: 1; } }
+.expanded .browser-bar { min-height: 52px; box-sizing: border-box; padding: 0 14px; gap: 6px; -webkit-app-region: drag; }
+.expanded .browser-bar > * { -webkit-app-region: no-drag; }
+.expanded .browser-addr { flex: 1 1 120px; }
+body.platform-darwin .expanded .browser-bar { padding-left: 92px; }
+body:not(.platform-darwin) .expanded .browser-bar { padding-right: var(--caption-safe-right); }
+.browser-host.expanded .browser-size { display: none; }
+.browser-host.expanded .browser-collapse,
+.browser-host.expanded:not(.agent-browser-host) .browser-detach { display: inline-flex; }
+:root[data-motion="reduced"] .browser-host.expanded { animation: none; }
+
+/* ---- What the AI is doing ------------------------------------------------ */
+.browser-activity {
+  position: absolute; left: 50%; bottom: 14px; z-index: 12; max-width: calc(100% - 28px); box-sizing: border-box;
+  display: flex; align-items: center; gap: 7px; padding: 6px 12px; border-radius: 999px;
+  background: var(--bg-elev); border: 1px solid var(--border-strong); box-shadow: 0 6px 20px rgba(0, 0, 0, .16);
+  color: var(--text); font-size: 12px; pointer-events: none;
+  opacity: 0; transform: translate(-50%, 6px); transition: opacity 180ms ease, transform 180ms ease;
+}
+.browser-activity.show { opacity: 1; transform: translate(-50%, 0); }
+.browser-activity i { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--green); }
+.browser-activity span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.browser-agent-cursor {
+  position: absolute; left: 0; top: 0; z-index: 8; width: 0; height: 0; pointer-events: none;
+  opacity: 0; transition: left 160ms var(--ease-out), top 160ms var(--ease-out), opacity 180ms ease;
+}
+.browser-agent-cursor.show { opacity: 1; }
+.browser-agent-cursor svg {
+  /* Native 42pt canvas, with the tip at (55,30) in the 128-unit artwork. */
+  width: 42px; height: 42px;
+  position: absolute; left: calc(-42px * 55 / 128); top: calc(-42px * 30 / 128); overflow: visible;
+  transform-origin: calc(100% * 55 / 128) calc(100% * 30 / 128);
+  filter: drop-shadow(0 1px 1px #0003) drop-shadow(0 0 4px color-mix(in srgb, currentColor 45%, transparent));
+}
+.browser-agent-cursor .cursor-rays { opacity: 0; transform-origin: 55px 30px; }
+.browser-agent-cursor.press svg { animation: browser-agent-tap 667ms ease-out; }
+.browser-agent-cursor.press .cursor-rays { animation: browser-agent-rays 667ms ease-out; }
+@keyframes browser-agent-tap { 0%, 100% { transform: scale(1); } 35% { transform: scale(.93); } 60% { transform: scale(1.03); } }
+@keyframes browser-agent-rays { from { opacity: 0; } 20%, 55% { opacity: 1; } to { opacity: 0; transform: scale(1.4); } }
+.browser-agent-cursor.press::after {
+  content: ''; position: absolute; left: -13px; top: -13px; width: 28px; height: 28px; border-radius: 50%;
+  border: 2px solid currentColor; box-sizing: border-box; animation: browser-agent-press 520ms ease-out both;
+}
+@keyframes browser-agent-press { from { opacity: .9; transform: scale(.25); } to { opacity: 0; transform: scale(1.25); } }
+:root[data-motion="reduced"] .browser-agent-cursor { transition: none; }
+:root[data-motion="reduced"] .browser-agent-cursor.press :is(svg, .cursor-rays),
+:root[data-motion="reduced"] .browser-agent-cursor.press::after { animation: none; }
+:root[data-motion="reduced"] .browser-agent-cursor.press::after { opacity: 0; }
+
+.panel-toggle-btn.agent-live { position: relative; }
+.panel-toggle-btn.agent-live::after {
+  content: ''; position: absolute; right: 4px; top: 4px; width: 7px; height: 7px; border-radius: 50%;
+  background: var(--green); box-shadow: 0 0 0 2px var(--bg);
+}

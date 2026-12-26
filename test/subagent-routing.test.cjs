@@ -91,6 +91,7 @@ test('写入默认子代理模型、强度、并发和 v2 模型覆盖开关', (
   assert.ok(/default_subagent_model = "cheap-model"/.test(toml));
   assert.ok(/default_subagent_reasoning_effort = "medium"/.test(toml));
   assert.ok(/\[features\.multi_agent_v2\]/.test(toml));
+  assert.match(toml, /\[features\]\n[^\[]*wake_on_agent_messages = true/);
   assert.ok(/expose_spawn_agent_model_overrides = true/.test(toml));
   assert.ok(!/default_subagent_model = ""/.test(toml), 'empty model must be omitted, not written empty');
 });
@@ -113,6 +114,7 @@ test('关闭子智能体时不写 [agents]，也不暴露模型覆盖', () => {
   assert.ok(!/\[agents\]/.test(toml));
   assert.ok(!/default_subagent_model/.test(toml));
   assert.ok(!/multi_agent_v2/.test(toml));
+  assert.doesNotMatch(toml, /wake_on_agent_messages/);
 });
 
 process.stdout.write('\nprompt\n');
@@ -136,6 +138,15 @@ test('提示词要求子模型不可用时用当前模型重试', () => {
   const p = promptStore.subagentPrompt({ multiAgent: true, subagentModel: 'cheap-model', subagentConcurrency: 4 });
   assert.ok(/retry that same task once without a model override/.test(p));
   assert.ok(/child then inherits your model/.test(p));
+});
+
+test('Codex 通道派活提示语列出全部目录模型，避免把 16 个示例当成白名单', () => {
+  const offered = ['GPT-6.3-Astra', 'Deepseek-v4.1-flash', 'Kimi-k3', 'Qwen3.7-plus'];
+  const p = promptStore.subagentPrompt({ multiAgent: true, model: 'Deepseek-v4.1-flash' }, offered);
+  assert.ok(p.includes('not only the up-to-16 names'));
+  for (const id of offered) assert.ok(p.includes(`\`${id}\``), id);
+  const claude = promptStore.subagentPrompt({ multiAgent: true, model: 'Claude-Opus-5.5' }, ['Claude-Opus-5.5', 'Kimi-k3']);
+  assert.ok(!claude.includes('Available sub-agent model slugs'));
 });
 
 test('继承主模型时提示词不编造模型名', () => {
@@ -174,16 +185,45 @@ test('子代理型号简写只在唯一匹配时转换，精确 ID 优先', () =
 test('spawn 模型名额优先覆盖 GPT、DeepSeek、Gemini 和 Claude', () => {
   const ordered = catalog.prioritizeSpawnModels([
     'Deepseek-v4.1-flash', 'Gemini-3.5-flash-lite', 'Gemini-3.8-flash',
-    'Gemini-4-argon', 'Gemini-4-carbon', 'GPT-6.2-Astra', 'GPT-6.2-Sol', 'Claude-Sonnet-5.5'
+    'Gemini-4-argon', 'Gemini-4-carbon', 'GPT-6.2-Astra', 'GPT-6.2-Sol', 'GPT-6.3-Astra',
+    'Claude-Sonnet-5.5', 'Claude-Opus-5.5'
   ]);
-  assert.deepStrictEqual(ordered.slice(0, 5), [
-    'GPT-6.2-Astra', 'GPT-6.2-Sol', 'Deepseek-v4.1-flash', 'Gemini-4-carbon', 'Claude-Sonnet-5.5'
+  assert.deepStrictEqual(ordered.slice(0, 7), [
+    'GPT-6.3-Astra', 'GPT-6.2-Astra', 'GPT-6.2-Sol', 'Deepseek-v4.1-flash', 'Gemini-4-carbon',
+    'Claude-Sonnet-5.5', 'Claude-Opus-5.5'
   ]);
-  assert.strictEqual(ordered.length, 8, 'every model stays in the catalog');
+  assert.strictEqual(ordered.length, 10, 'every model stays in the catalog');
   const many = [...ordered, ...Array.from({ length: 20 }, (_, i) => `Filler-${i}`)];
   assert.ok(catalog.prioritizeSpawnModels(many).indexOf('Gemini-3.8-flash') >= 16,
     'the retiring Gemini does not take one of the 16 spawn slots');
   assert.strictEqual(ordered[ordered.length - 1], 'Gemini-3.8-flash', 'it stays available as the main model at the end');
+});
+
+test('完整的 provider 列表里 GPT-6.3-Astra 仍在前 16 个 spawn 模型名额内', () => {
+  // Same order the provider returns today: newest GPT models sort after the
+  // rest of the alphabetical list, so only the shortlist keeps 6.3 visible to
+  // spawn_agent (MAX_SPAWN_AGENT_MODEL_OVERRIDES = 16 in codex 0.177.4).
+  const offered = [
+    'Deepseek-v4.1-flash', 'Gemini-3.5-flash-lite', 'Gemini-3.8-flash', 'Gemini-4-carbon',
+    'Gemini-4-hydrogen', 'Gemini-4-neon', 'Gemini-4-Helium', 'Beam-Free',
+    'Claude-Haiku-5.5', 'Claude-Opus-4.6', 'Claude-Opus-4.7', 'Claude-Opus-4.8',
+    'Claude-Opus-5', 'Claude-Opus-5.5', 'Claude-Sonnet-4.6', 'Claude-Sonnet-5',
+    'Claude-Sonnet-5.5', 'Deepseek-v3.2', 'Deepseek-v4-flash', 'Deepseek-v4-pro',
+    'Deepseek-v4.1-flash-eco', 'GLM-5.2', 'GLM-5.3', 'GLM-5.3-flash',
+    'GPT-5.6-Sol', 'GPT-5.6-Terra', 'GPT-6-Astra', 'GPT-6-Luna',
+    'GPT-6-Sol', 'GPT-6.1-Sol', 'GPT-6.1-Terra', 'GPT-6.2-Astra',
+    'GPT-6.2-Sol', 'GPT-6.3-Astra', 'Kimi-k3', 'Kimi-k3.1-pro',
+    'Qwen3.7-plus', 'Step-5'
+  ];
+  const ordered = catalog.prioritizeSpawnModels(offered);
+  const index = ordered.indexOf('GPT-6.3-Astra');
+  assert.ok(index >= 0 && index < 16, `GPT-6.3-Astra must be among the 16 spawn_agent model overrides, got ${index}`);
+  assert.ok(ordered.indexOf('GPT-6.2-Astra') < 16, 'GPT-6.2-Astra stays inside the 16 slots');
+  assert.ok(ordered.indexOf('Claude-Opus-5.5') < 16, 'Claude-Opus-5.5 stays inside the 16 slots');
+  assert.deepStrictEqual(ordered.slice(0, 7), [
+    'GPT-6.3-Astra', 'GPT-6.2-Astra', 'GPT-6.2-Sol', 'Deepseek-v4.1-flash', 'Gemini-4-carbon',
+    'Claude-Sonnet-5.5', 'Claude-Opus-5.5'
+  ]);
 });
 
 test('兼容请求保留子代理任务正文，不展开模型的加密推理', () => {
@@ -253,6 +293,23 @@ test('关闭子智能体时 catalog 不再声明 v2', () => {
   assert.strictEqual(JSON.parse(fs.readFileSync(off, 'utf-8')).models[0].multi_agent_version, undefined);
   const on = catalog.writeCatalog(binary, ['gpt-6.1-sol'], { multiAgent: true, contextWindow: 1000000 });
   assert.strictEqual(JSON.parse(fs.readFileSync(on, 'utf-8')).models[0].multi_agent_version, 'v2');
+});
+
+test('catalog 的派活提示语列出写进 catalog 的每个模型，不依赖另一份 offered 列表', () => {
+  const fixture = {
+    entry: {
+      slug: 'gpt-5.5', comp_hash: 'fixture', max_context_window: 500000,
+      input_modalities: ['text'], model_messages: { instructions_template: 'template' }
+    },
+    entries: {}, persistent: {}, multiAgent: {}
+  };
+  const ids = ['GPT-6.3-Astra', 'Deepseek-v4.1-flash', 'Kimi-k3.1-pro'];
+  const settings = { multiAgent: true, model: 'Deepseek-v4.1-flash', contextWindow: 500000 };
+  const built = catalog.buildCatalog(fixture, ids, settings);
+  const text = built.models[0].model_messages.instructions_template || built.models[0].model_messages.instructions;
+  assert.ok(text.includes('Available sub-agent model slugs'));
+  for (const id of ids) assert.ok(text.includes(`\`${id}\``), id);
+  assert.strictEqual(built.signature, catalog.promptSignature(settings, ids));
 });
 
 process.stdout.write('\nClaude channel\n');

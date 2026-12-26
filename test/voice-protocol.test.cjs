@@ -2,19 +2,21 @@
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { runtimeFiles } = require('../src/main/voice-model.cjs');
 const { registerVoiceProtocol } = require('../src/main/voice-protocol.cjs');
 
 const fetched = [];
+const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cocode-voice-protocol-'));
+for (const name of Object.keys(runtimeFiles)) fs.writeFileSync(path.join(runtimeDir, name), 'fixture');
 let handler;
 registerVoiceProtocol({ handle(scheme, fn) { assert.equal(scheme, 'cocode-voice'); handler = fn; } },
-  { async fetch(url) { fetched.push(url); return new Response('ok', { status: 200 }); } });
+  { async fetch(url) { fetched.push(url); return new Response('ok', { status: 200 }); } }, { runtimeDir });
 const get = (pathname, method = 'GET') => handler({ url: `cocode-voice://local${pathname}`, method });
 
 (async () => {
-  const runtimeDir = path.join(__dirname, '../src/renderer/vendor/voice-runtime');
   for (const [name] of Object.entries(runtimeFiles)) {
     fetched.length = 0;
     const response = await get(`/voice/runtime/${name}`);
@@ -36,5 +38,6 @@ const get = (pathname, method = 'GET') => handler({ url: `cocode-voice://local${
   assert.equal((await get('/voice/voice-worker.js', 'POST')).status, 404);
   assert.equal((await get('/', 'POST')).status, 404);
   assert.equal(fetched.length, 0, 'unknown files or methods never touch the filesystem');
-  console.log('ok: voice protocol serves only the bundled SenseVoice runtime and worker files');
+  fs.rmSync(runtimeDir, { recursive: true, force: true });
+  console.log('ok: voice protocol serves only the downloaded SenseVoice runtime and worker files');
 })().catch((err) => { console.error(err); process.exitCode = 1; });

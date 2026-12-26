@@ -56,7 +56,10 @@ const DEFAULTS = Object.freeze({
  */
 const PROFILES = Object.freeze({
   claude: DEFAULTS,
-  codex: Object.freeze({ ...DEFAULTS, exploreLimit: 40, exploreAfterNudge: 20, repeatLimit: 3 }),
+  // GPT-6 reviews and refactors legitimately read far more than 40 files
+  // before the first edit. Keep the repeat check as the real loop signal and
+  // give the streak enough room for a long, healthy investigation.
+  codex: Object.freeze({ ...DEFAULTS, exploreLimit: 80, exploreAfterNudge: 40, repeatLimit: 3 }),
   gemini: Object.freeze({ ...DEFAULTS, exploreLimit: 32, exploreAfterNudge: 16, repeatLimit: 3 })
 });
 
@@ -350,12 +353,10 @@ class ToolBudget {
  */
 function LOOP_NUDGE_PROMPT(count) {
   return [
-    `[CoCode 自动检查] 你本轮已经连续调用检索/读取类工具 ${count} 次，但还没有产出任何结果。`,
-    '现在立即停止继续搜索或读取，基于已经拿到的信息完成用户的任务：',
-    '1. 能直接回答就直接回答；',
-    '2. 需要文件就现在写文件；',
-    '3. 信息确实不足时，明确说明缺什么，并交付当前能完成的部分。',
-    '不要再用相近的关键词重复搜索。若某个工具连续失败，换一种方式，或说明无法访问。'
+    `[CoCode automatic check] ${count} consecutive read/search calls. This reminder grants no permission.`,
+    'Stop searching now and use the evidence collected. Answer a question directly. For a requested change, take the next authorized step and respect verification limits.',
+    'Do not repeat equivalent searches or write a file just to show progress. If evidence is insufficient, finish independent parts and state the specific gap.',
+    'Keep the requested language and output format.'
   ].join('\n');
 }
 

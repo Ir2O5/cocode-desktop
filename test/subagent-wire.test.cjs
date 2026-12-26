@@ -13,6 +13,7 @@ async function run({ binary, home, parent, child, childOverride = child, native 
   const { writeCatalog } = require('../src/main/model-catalog.cjs');
   const { GatewayProxy } = require('../src/main/account/gateway-proxy.cjs');
   const { CodexAppServer } = require('../src/main/codex-client.cjs');
+  const { writeCodexConfig, ENV_ACCOUNT_KEY } = require('../src/main/codex-config.cjs');
   const fanout = Number(process.env.COCODE_TEST_SPAWN_FANOUT) || 1;
   const limited = process.env.COCODE_TEST_SPAWN_LIMIT === '1';
   const concurrency = 3;
@@ -20,8 +21,10 @@ async function run({ binary, home, parent, child, childOverride = child, native 
   const requests = [];
   const toolResults = [];
   let parentStarted = false;
-  let releaseChildren = false;
-  const pendingChildren = [];
+  let releaseChildren;
+  const childrenReady = new Promise((resolve) => { releaseChildren = resolve; });
+  const lateReply = 'wire child finished after parent';
+  const parentMail = [];
   const childIdentity = [];
   const childTasks = [];
   const task = (i) => `任务 ${i}: return OK.\n请保留换行。`;
@@ -58,10 +61,17 @@ async function run({ binary, home, parent, child, childOverride = child, native 
     const response = { id: `resp_${requests.length}`, model: body.model, status: 'completed', output: [] };
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     send('response.created', { response: { ...response, status: 'in_progress' } });
+    // Hold every child until the parent has seen all spawn results (so a slot
+    // cannot be reused), or until the parent turn ends in the late-reply case.
+    if (body.model === child) await childrenReady;
     if (body.model === parent && !parentStarted) {
       parentStarted = true;
-      const group = body.tools.find((t) => t.type === 'namespace' && (t.name === 'collaboration' || t.name === 'cocode_collaboration'));
-      const mail = group ? group.tools : body.tools;
+      // Direct mode puts tools at the top level; Responses Lite/code mode puts
+      // them in an additional_tools input item. Both carry the same namespace.
+      const extra = (body.input || []).find((item) => item.type === 'additional_tools');
+      const tools = Array.isArray(body.tools) ? body.tools : (extra && Array.isArray(extra.tools) ? extra.tools : []);
+      const group = tools.find((t) => t.type === 'namespace' && (t.name === 'collaboration' || t.name === 'cocode_collaboration'));
+      const mail = group ? group.tools : tools;
       const prefix = group ? '' : 'collaboration__';
       const field = (name) => mail?.find((t) => t.name === prefix + name)?.parameters?.properties?.message;
       aliasSeen = group?.name === 'cocode_collaboration';
@@ -77,21 +87,22 @@ async function run({ binary, home, parent, child, childOverride = child, native 
         send('response.output_item.done', { output_index: i, item: call });
         response.output.push(call);
       }
-    } else if (body.model === parent) {
-      releaseChildren = true;
-      for (const finish of pendingChildren.splice(0)) finish();
+    } else if (body.model === parent && fanout > 1) {
+      releaseChildren();
+    } else if (fanout === 1) {
+      if (body.model === parent) {
+        parentMail.push(...body.input.filter((item) => item.type === 'agent_message' && item.author === '/root/wire_child_0'));
+      }
+      const item = {
+        type: 'message', id: `msg_${response.id}`, role: 'assistant', phase: 'final_answer',
+        content: [{ type: 'output_text', text: body.model === child ? lateReply : 'Done.' }]
+      };
+      send('response.output_item.added', { output_index: 0, item: { ...item, content: [] } });
+      send('response.output_item.done', { output_index: 0, item });
+      response.output.push(item);
     }
-    const finish = () => {
-      send('response.completed', { response });
-      res.end();
-    };
-    // Keep children active until all spawn results reach the parent; otherwise
-    // a completed child could free a slot and hide a broken concurrency cap.
-    if (body.model === child && !releaseChildren && fanout > 1) {
-      pendingChildren.push(finish);
-      return;
-    }
-    finish();
+    send('response.completed', { response });
+    res.end();
   });
   let proxy;
   let client;
@@ -107,46 +118,38 @@ async function run({ binary, home, parent, child, childOverride = child, native 
     await proxy.start();
     const catalog = writeCatalog(binary, [parent, child], { model: parent, contextWindow: 100000, multiAgent: true });
     assert.ok(catalog);
-    const budget = require('../src/main/subagent-limits.cjs').codexThreadLimit({
+    writeCodexConfig({
+      authMode: 'account', model: parent, multiAgent: true,
       subagentLimitEnabled: limited, subagentConcurrency: concurrency
-    });
-    fs.writeFileSync(path.join(CODEX_HOME, 'config.toml'), [
-      `model = ${JSON.stringify(parent)}`,
-      'model_provider = "local"',
-      `model_catalog_json = ${JSON.stringify(catalog)}`,
-      '[features]',
-      'plugins = false',
-      '[features.multi_agent_v2]',
-      'expose_spawn_agent_model_overrides = true',
-      `subagent_developer_instructions = ${JSON.stringify(require('../src/main/subagent-contract.cjs').CHILD_INSTRUCTIONS)}`,
-      '[agents]',
-      `max_concurrent_threads_per_session = ${budget}`,
-      '[model_providers.local]',
-      'name = "Local test"',
-      `base_url = ${JSON.stringify(proxy.baseUrl)}`,
-      'env_key = "SPAWN_TEST_KEY"',
-      'wire_api = "responses"',
-      'request_max_retries = 0',
-      'stream_max_retries = 0'
-    ].join('\n'));
+    }, { accountGatewayUrl: proxy.baseUrl, catalogPath: catalog });
     client = new CodexAppServer({
       binary, cwd: home, clientInfo: { name: 'spawn-wire-test', version: '1' },
-      env: { ...process.env, HOME: home, CODEX_HOME, SPAWN_TEST_KEY: proxy.localKey }
+      env: { ...process.env, HOME: home, CODEX_HOME, [ENV_ACCOUNT_KEY]: proxy.localKey }
     });
     await client.start();
     const { thread } = await client.request('thread/start', {
       cwd: home, model: parent, sandbox: 'read-only', approvalPolicy: 'never'
     }, 10000);
-    const completed = (async () => {
+    const nextParentTurn = async () => {
       for await (const [method, params] of on(client, 'notification', { signal: AbortSignal.timeout(10000) })) {
         if (method === 'turn/completed' && params.threadId === thread.id) return params.turn;
       }
-    })();
+    };
     const [, turn] = await Promise.all([
       client.request('turn/start', { threadId: thread.id, model: parent, input: [{ type: 'text', text: 'Spawn the test child.' }] }, 10000),
-      completed
+      nextParentTurn()
     ]);
     assert.equal(turn.status, 'completed', turn.error?.message);
+    if (fanout === 1) {
+      const awakened = nextParentTurn();
+      releaseChildren();
+      const resumed = await awakened;
+      assert.notEqual(resumed.id, turn.id);
+      assert.equal(resumed.status, 'completed', resumed.error?.message);
+      assert.equal(parentMail.length, 1);
+      assert.equal(parentMail[0].recipient, '/root');
+      assert.ok(parentMail[0].content.some((part) => part.text?.endsWith(lateReply)));
+    }
     assert.equal(advertisedName, aliasParent ? 'spawn_agent' : 'collaboration__spawn_agent');
     assert.equal(aliasSeen, aliasParent, 'OpenAI parents must use the non-reserved collaboration namespace');
     assert.equal(nativeMail, false, 'task messages must stay plaintext');

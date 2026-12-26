@@ -69,6 +69,64 @@ test('the render path uses the state-aware append', () => {
   assert.ok(!/node\.appendChild\(memoryCard\(parsed\.suggest\)\)/.test(THREAD), 'old direct append removed');
 });
 
+process.stdout.write('\nmemory card: tag parsing\n');
+
+function splitter() {
+  const from = THREAD.indexOf('const MEMORY_TAG');
+  assert.ok(from >= 0, 'tag definitions missing');
+  const at = THREAD.indexOf('function splitMemorySuggest(', from);
+  assert.ok(at >= from, 'splitMemorySuggest must follow the tag definitions');
+  const close = '\n  }';
+  const end = THREAD.indexOf(close, at);
+  assert.ok(end > at, 'splitMemorySuggest body not found');
+  return new Function(`${THREAD.slice(from, end + close.length)}; return splitMemorySuggest;`)();
+}
+
+test('a translated Chinese tag becomes a card instead of leaking into the reply', () => {
+  const note = '用户要求 CoCode 性能优化不能以牺牲动画体验为代价，必须保留现有动画效果、流畅度和交互节奏。';
+  const parsed = splitter()(`正文\n\n<记忆>${note}</记忆>`);
+  assert.equal(parsed.suggest, note);
+  assert.equal(parsed.replaces, '');
+  assert.equal(parsed.text, '正文');
+});
+
+test('the canonical tag keeps working next to the Chinese one', () => {
+  const parsed = splitter()('前文 <memory-suggest replaces="abc123">记住这件事</memory-suggest> 后文');
+  assert.equal(parsed.suggest, '记住这件事');
+  assert.equal(parsed.replaces, 'abc123');
+  assert.equal(parsed.text, '前文  后文');
+});
+
+test('an unfinished Chinese tag never shows up in the streaming body', () => {
+  const parsed = splitter()('正文\n<记忆>正在写的一条记忆');
+  assert.equal(parsed.suggest, '');
+  assert.equal(parsed.text, '正文\n正在写的一条记忆');
+});
+
+test('a stray space inside the tag still yields the card instead of raw text', () => {
+  const parsed = splitter()('正文\n\n< memory-suggest>记住我喜欢简洁的回答</memory-suggest>');
+  assert.equal(parsed.suggest, '记住我喜欢简洁的回答');
+  assert.equal(parsed.replaces, '');
+  assert.equal(parsed.text, '正文');
+});
+
+test('underscore and padded closing spellings are recognised too', () => {
+  const parsed = splitter()('<memory_suggest>记住这件事</memory_suggest >');
+  assert.equal(parsed.suggest, '记住这件事');
+  assert.equal(parsed.text, '');
+});
+
+test('an empty tag is removed entirely rather than leaking into the prose', () => {
+  const parsed = splitter()('正文\n\n< memory-suggest> </memory-suggest>');
+  assert.equal(parsed.suggest, '');
+  assert.equal(parsed.text, '正文');
+});
+
+test('plain prose mentioning memory stays untouched', () => {
+  const text = '这条记忆不需要尖括号。';
+  assert.deepEqual(splitter()(text), { text, suggest: '', replaces: '' });
+});
+
 process.stdout.write('\nmemory card: user actions\n');
 
 test('“不用” persists the dismissal before hiding the card', () => {

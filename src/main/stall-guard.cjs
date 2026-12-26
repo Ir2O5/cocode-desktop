@@ -32,7 +32,10 @@ const TOOL_ITEM_TYPES = new Set([
   'dynamicToolCall',
   'webSearch',
   'imageGeneration',
-  'collabToolCall'
+  'collabToolCall',
+  // The current app-server reports sub-agent tool calls as collabAgentToolCall.
+  // Its `wait` item stays inProgress while a child runs, so it counts as work.
+  'collabAgentToolCall'
 ]);
 
 class StallGuard extends EventEmitter {
@@ -86,9 +89,13 @@ class StallGuard extends EventEmitter {
     const rec = this.turns.get(threadId);
     if (!rec) return;
     rec.lastAt = Date.now();
-    const type = params.item && params.item.type;
-    if (method === 'item/started' && params.itemId && TOOL_ITEM_TYPES.has(type)) rec.open.add(params.itemId);
-    if (method === 'item/completed' && params.itemId) rec.open.delete(params.itemId);
+    const item = params.item || {};
+    // app-server carries the id on `item` (item/started has no `itemId` field);
+    // some older notifications put it on the params instead.
+    const itemId = item.id || params.itemId;
+    const type = item.type;
+    if (method === 'item/started' && itemId && TOOL_ITEM_TYPES.has(type)) rec.open.add(itemId);
+    if (method === 'item/completed' && itemId) rec.open.delete(itemId);
     this._arm(threadId, rec);
   }
 
@@ -130,7 +137,7 @@ class StallGuard extends EventEmitter {
       turnId,
       code: STALL_CODE,
       silentSec,
-      message: `${t('{0} 分钟没有任何进展，已停止本次请求', [minutes])}（${STALL_CODE}）`
+      message: `${t('{0} 分钟未回复已自动终止', [minutes])}（${STALL_CODE}）`
     });
     try {
       await this.engine.request('turn/interrupt', { threadId, turnId }, 15000);

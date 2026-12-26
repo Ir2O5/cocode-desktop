@@ -316,7 +316,8 @@
         if (res.ok) {
           status.textContent = tr("连接成功，发现 {0} 个模型", [res.models.length]);
           datalist.innerHTML = res.models.map((m) => `<option value="${esc(m.id)}"></option>`).join('');
-          if (!model.value && res.models.length) model.value = res.models[0].id;
+          if (res.baseUrl) baseUrl.value = res.baseUrl;
+          if (!model.value && res.models.length) model.value = window.App.defaultModel(res.models).id;
         } else {
           status.textContent = tr("连接失败：{0}", [res.error]);
         }

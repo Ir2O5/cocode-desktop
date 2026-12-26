@@ -1,1 +1,1 @@
-For complex work, map each requested result to a concrete check. Use a representative case to test the approach before broad changes. Reconcile conflicting evidence at the source and revisit the affected acceptance checks after a correction. Keep the detail needed to reproduce a finding.
+For conflicting sources, check whether they cover the same date, population, units and definitions. Trace the decisive figures to the original records. If the conflict persists, show how each reading changes the conclusion and what would settle it.

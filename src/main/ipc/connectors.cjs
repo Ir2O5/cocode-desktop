@@ -8,7 +8,7 @@ const nodeRuntime = require('../node-runtime.cjs');
 const screenControl = require('../screen-control.cjs');
 const oauth = require('../oauth.cjs');
 const wecom = require('../wecom.cjs');
-const { resolveIndicator, glowSupported } = require('../screen-indicator.cjs');
+const { resolveIndicator, glowSupported, reportVoiceHud, reportReplyHud, reportTakeoverHud, refreshScreenIndicator } = require('../screen-indicator.cjs');
 const { statusRow, diagnose } = require('../mcp/servers.cjs');
 const { parseMcpImport } = require('../mcp/import.cjs');
 const { t } = require('../i18n.cjs');
@@ -48,7 +48,7 @@ function explainedRow(raw, servers) {
 
 /*
  * IPC for everything that ends up as an MCP server: Settings › Connectors and
- * screen control (Cua Driver). Both are rendered into config.toml (and handed to
+ * screen control (Cocode-cua). Both are rendered into config.toml (and handed to
  * the Claude engines), so every change follows the same path: save → rewrite the
  * config → ask codex to reload its servers.
  */
@@ -65,7 +65,7 @@ const STATUS_PARAMS = { detail: 'full', limit: 100 };
  * @param {(channel: string, payload: any) => void} deps.send  push to the renderer
  * @param {() => import('../native-tools.cjs').NativeTools} deps.nativeTools  downloads from the CoCode server
  */
-function registerConnectorIpc({ handle, engine, send, nativeTools }) {
+function registerConnectorIpc({ handle, engine, send, nativeTools, permissionGuide, takeoverHotkey = () => null, takeoverWindow = () => false }) {
   // OAuth completion and startup changes are app-server notifications. Forward
   // the two the connectors page can act on; listening once here keeps every
   // settings visit from re-subscribing to the engine's event stream.
@@ -276,33 +276,101 @@ function registerConnectorIpc({ handle, engine, send, nativeTools }) {
     return publicSettings();
   });
 
-  // Screen control (Cua Driver). Changing it rewrites config.toml and reloads MCP servers.
+  // Screen control (Cocode-cua). Changing it rewrites config.toml and reloads MCP servers.
   const screenTools = () => typeof nativeTools === 'function' ? nativeTools() : nativeTools;
   handle('screen:status', () => screenControl.status(screenTools()));
   let screenInstall = null;
-  handle('screen:install', () => {
+  handle('screen:install', async () => {
     const tools = screenTools();
     if (!tools) throw new Error(t('应用还在启动，请稍后再试'));
     if (!screenInstall) {
       screenInstall = screenControl.install(tools, (p) => send('screen:install-progress', p))
         .finally(() => { screenInstall = null; });
     }
-    return screenInstall;
+    const result = await screenInstall;
+    // Let a freshly unpacked driver enter config.toml immediately instead of
+    // waiting for the switch to be cycled or the app to restart.
+    if ((loadSettings().screenControl || {}).enabled !== false) await reloadMcp();
+    return result;
   });
-  handle('screen:request-permissions', () => screenControl.requestPermissions());
+  // macOS walks through the grants one at a time in the in-app guide.
+  handle('screen:request-permissions', (mode) => (process.platform === 'darwin'
+    ? permissionGuide().start({ mode: mode === 'takeover' ? 'takeover' : 'setup', keys: ['screen', 'accessibility', 'microphone'] })
+    : screenControl.requestPermissions()));
   handle('screen:relaunch', () => {
     const { app } = require('electron');
     app.relaunch();
-    app.exit(0);
+    app.quit();
   });
   // What the "操作提示" setting turns into on this desktop (the settings page explains it).
   handle('screen:indicator-info', () => ({ glowSupported: glowSupported(), resolved: resolveIndicator(loadSettings()) }));
+  // The global switch is independent of the default conversation permission:
+  // only a full-access conversation shows (and can use) its own in-composer
+  // screen-control authorization button.
+  // The active conversation's 屏幕操作 mode, read by mcp-image-relay.cjs as the
+  // hard scope gate (window / off may not capture or drive the whole screen).
+  // Written before every turn and whenever the pill changes; not a setting.
+  handle('screen:set-mode', (mode, threadId) => { const v = screenControl.setModeEx(mode, threadId); refreshScreenIndicator(); return v; });
+  // Per-app screen-control decisions (default allow). Settings writes them to
+  // screen-apps.json and mcp-image-relay.cjs reads that file on every call.
+  handle('screen:apps:list', () => screenControl.listScreenApps());
+  handle('screen:apps:set', (name, decision) => screenControl.setScreenApp(name, decision));
+  // The session is the authority the relay reads: mode, task state, revision
+  // and the target this conversation is driving.
+  handle('screen:session', () => screenControl.sessionSnapshot());
+  handle('screen:stop', () => {
+    const snap = screenControl.session.stop('stopped_by_user');
+    screenControl.setPaused(true);
+    screenControl.writeSessionFile();
+    refreshScreenIndicator();
+    return snap;
+  });
+  handle('screen:resume', () => { const v = screenControl.resumeSession(); refreshScreenIndicator(); return v; });
+  handle('screen:yield', (reason) => { const v = screenControl.yieldSession(reason); refreshScreenIndicator(); return v; });
+  // Double Esc pauses screen tools; the grant and the running turn stay as they are.
+  handle('screen:set-paused', (paused) => { const v = screenControl.setPaused(paused); refreshScreenIndicator(); return v; });
+  // Voice shortcuts: scroll/page/Enter/Esc run locally when the daemon is ready.
+  handle('screen:quick-command', (payload) => screenControl.quickCommand(payload));
+  // Live dictation text for the takeover HUD; main.cjs routes it to the indicator.
+  handle('screen:voice-hud', (payload) => { reportVoiceHud(payload); return true; });
+  // The takeover session itself: on/off, microphone, whether a turn is running.
+  // Ending it also withdraws the grant, so a reloaded page can never leave the
+  // screen in the hands of a session nobody is looking at.
+  handle('screen:takeover-hud', (payload) => {
+    if (!payload || payload.active !== true) screenControl.endTakeover();
+    reportTakeoverHud(payload);
+    refreshScreenIndicator();
+    return true;
+  });
+  handle('screen:takeover-window', (action) => takeoverWindow(action));
+  handle('screen:takeover-shortcut', () => takeoverHotkey());
+  handle('screen:reply-hud', (payload) => { reportReplyHud(payload); return true; });
+  // Wake the resident service before a turn (it may have been stopped while idle).
+  handle('screen:ensure-daemon', async () => {
+    const before = screenControl.daemonStatus().ready;
+    const ready = await screenControl.ensureDaemon().catch(() => false);
+    if (!before && ready) await reloadMcp();
+    return { ready, started: !before && ready };
+  });
+  handle('screen:daemon-status', () => screenControl.daemonStatus());
   handle('screen:set', async (patch) => {
     const cur = loadSettings().screenControl;
     const next = { ...cur, ...(patch || {}) };
-    if (next.enabled && !screenControl.driverPath()) throw new Error(t('请先安装屏幕操控组件'));
-    if (next.enabled && loadSettings().permissionMode !== 'fullAccess') throw new Error(t('屏幕操控需要先把设置里的默认对话权限设为完全访问'));
+    const speedChanged = next.actionSpeed !== cur.actionSpeed;
     updateSettings({ screenControl: next });
+    takeoverHotkey();
+    // The resident driver reads its pacing from the environment. Retire it
+    // when it is idle so the next run picks up the new speed; an active
+    // screen task keeps its current pacing until it finishes.
+    if (speedChanged) {
+      let state = '';
+      try { state = String((screenControl.sessionSnapshot() || {}).state || ''); } catch (_) {}
+      if (state !== 'running' && state !== 'awaiting_confirmation') {
+        try { screenControl.stopDaemon(); } catch (_) {}
+      }
+    }
+    // The takeover key is CoCode's own; the engines do not need to hear about it.
+    if (Object.keys(patch || {}).every((key) => key === 'takeoverShortcut')) return publicSettings();
     await reloadMcp();
     return publicSettings();
   });

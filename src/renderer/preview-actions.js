@@ -69,7 +69,7 @@
       if (inBrowser) items.push(row(tr('CoCode 浏览器'), inBrowser, { glyph: 'globe' }));
       if (loading) items.push(h('div.menu-header', { text: tr('正在查找应用…') }));
       if (risky && !primary) items.push(h('div.menu-header', { text: tr('脚本仅可使用文本编辑器打开') }));
-      items.push(h('div.menu-sep'), row(tr('选择其他应用…'), () => api.preview.chooseApp(filePath), { glyph: 'folder' }));
+      items.push(h('div.menu-sep'), row(tr('选择其他应用…'), () => api.preview.chooseApp(filePath), { glyph: 'appGrid' }));
       body.replaceChildren(...items);
     };
     draw({ apps: [], risky: false }, true);
@@ -100,7 +100,7 @@
     editButton.onclick = edit ? report(edit) : null;
     const open = button('打开', 'external', (event) => openMenu(event.currentTarget, { file, api, inBrowser }), { 'aria-haspopup': 'menu' });
     const element = h('div.preview-actions', null, editButton,
-      button('独立窗口', 'openWindow', detached, { disabled: !detached }),
+      button('独立窗口', 'expand', detached, { disabled: !detached }),
       open, button('在文件夹中显示', 'folder', () => api.showInFolder(current())));
     return {
       element, editButton,

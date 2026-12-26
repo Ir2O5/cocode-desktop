@@ -3,8 +3,9 @@ const { t } = require('./i18n.cjs');
 
 const { EventEmitter } = require('events');
 const { loadSettings, updateSettings, setApiKey, getApiKey } = require('./settings.cjs');
-const { nativeLevelsFor, nativeDefaultFor } = require('./model-profiles.cjs');
-const { readOfferedSlugs } = require('./model-catalog.cjs');
+const { nativeLevelsFor, nativeDefaultFor, modelInfoFor } = require('./model-profiles.cjs');
+const { readOfferedModels } = require('./model-catalog.cjs');
+const { routingModels, coolingModels, clearFailures } = require('./subagent-tiers.cjs');
 const geminiEffort = require('./gemini-effort.cjs');
 const { modelConfig: imageConfigFor } = require('../shared/image-options.js');
 
@@ -18,10 +19,15 @@ const safeFetch = (url, init) => (electronNet && typeof electronNet.fetch === 'f
 const DEFAULT_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
 
 /**
- * Model-picker sections, in display order. The server tags a model with one of
- * these in `/v1/models` (`section`); untagged models stay in the plain list.
+ * Model-picker sections. The server tags a model with one or more of these in
+ * `/v1/models` (`sections`, plus the legacy single `section`); untagged models
+ * stay in the plain list. MODEL_SECTION_ORDER is also the priority order that
+ * picks the legacy `section`: flagship > mainstream > value > discount.
  */
 const MODEL_SECTIONS = ['value', 'mainstream', 'flagship', 'discount'];
+const MODEL_SECTION_ORDER = ['flagship', 'mainstream', 'value', 'discount'];
+// Preset accent colours the server may attach to a model (pricing.MODEL_ACCENTS).
+const MODEL_ACCENTS = ['amber', 'red', 'pink', 'purple', 'blue', 'green'];
 
 /**
  * Model-specific restrictions win, followed by family field matching, then
@@ -58,15 +64,23 @@ function defaultEffortFor(id, efforts, preferred) {
 }
 
 // Official account server (package.json → codexAgent.accountServerUrl); the
-// environment variable points development runs at another server.
-const ACCOUNT_SERVER_DEFAULT = process.env.CODEX_AGENT_ACCOUNT_SERVER || require('../../package.json').codexAgent.accountServerUrl || '';
+// environment variable points development runs at another server. The legacy
+// origin stays served until 2027-05-31 and is normalised to the new default.
+const { accountServerUrl: OFFICIAL_ACCOUNT_SERVER, legacyAccountServerUrl } = require('../../package.json').codexAgent;
+const ACCOUNT_SERVER_DEFAULT = process.env.CODEX_AGENT_ACCOUNT_SERVER || OFFICIAL_ACCOUNT_SERVER || '';
+const LEGACY_ACCOUNT_SERVERS = new Set([legacyAccountServerUrl || 'https://cocode.one'].filter(Boolean));
 
 function normalizeBaseUrl(url) {
   return String(url || '').trim().replace(/\/+$/, '');
 }
 
-/** GET {baseUrl}/models on an OpenAI-style (`{data: [{id}]}`) endpoint. */
-async function fetchModelList(baseUrl, bearer, extraHeaders, timeoutMs = 10000) {
+/** The base that `/models` and `/responses` hang off; people also paste a full endpoint address. */
+function apiBaseUrl(url) {
+  return normalizeBaseUrl(url).replace(/\/(?:responses|chat\/completions|completions|messages|models)$/i, '');
+}
+
+/** GET {baseUrl}/models on an OpenAI-style endpoint; returns its rows as sent. */
+async function fetchModelRows(baseUrl, bearer, extraHeaders, timeoutMs = 10000) {
   const limit = Number(timeoutMs) > 0 ? Number(timeoutMs) : 10000;
   const res = await safeFetch(`${normalizeBaseUrl(baseUrl)}/models`, {
     headers: { ...(extraHeaders || {}), ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}) },
@@ -74,23 +88,89 @@ async function fetchModelList(baseUrl, bearer, extraHeaders, timeoutMs = 10000) 
   });
   if (!res.ok) {
     const text = (await res.text()).slice(0, 300);
-    throw new Error(`HTTP ${res.status}${text ? `：${text}` : ''}`);
+    throw Object.assign(new Error(`HTTP ${res.status}${text ? `：${text}` : ''}`), { status: res.status });
   }
-  const data = await res.json();
+  const text = await res.text();
+  let data = null;
+  try { data = JSON.parse(text); } catch (_) {} // a website's HTML page answers 200 too
   // Third-party endpoints vary: OpenAI uses `{data:[…]}`, some servers return
-  // `{models:[…]}` or `{result:[…]}`, and a few return a bare array. Accept
-  // all of them so refreshing a third-party list does not depend on one shape.
-  const rows = Array.isArray(data) ? data : (data && (data.data || data.models || data.result)) || [];
-  const models = (Array.isArray(rows) ? rows : [])
-    .map((m) => (typeof m === 'string' ? { id: m } : m))
-    .filter((m) => m && typeof m.id === 'string' && m.id)
-    .sort((a, b) => a.id.localeCompare(b.id));
-  geminiEffort.setRoutes(models);
-  return models.map((m) => {
+  // `{models:[…]}` or `{result:[…]}`, and a few return a bare array.
+  const rows = Array.isArray(data) ? data : data && [data.data, data.models, data.result].find(Array.isArray);
+  if (!rows) throw Object.assign(new Error(t('返回的内容不是模型列表，请检查 API 地址')), { status: res.status });
+  return rows;
+}
+
+/**
+ * Read a user's own endpoint. An address without a version segment is tried as
+ * given, then with `/v1`; `baseUrl` in the result is the one that answered.
+ */
+async function readApiModels(baseUrl, key) {
+  const base = apiBaseUrl(baseUrl);
+  const bases = /\/v\d[^/]*(?:\/|$)/i.test(base) ? [base] : [base, `${base}/v1`];
+  let failure = null;
+  for (const candidate of bases) {
+    try {
+      return { baseUrl: candidate, rows: await fetchModelRows(candidate, key) };
+    } catch (err) {
+      if (!err.status) throw err; // unreachable: another path on the same host will not help
+      // A rejected key says more than a missing page.
+      if (!failure || ![401, 403].includes(failure.status)) failure = err;
+    }
+  }
+  throw failure;
+}
+
+// Listed by many endpoints, but none of these can hold a conversation.
+const NON_CHAT_MODEL = /(?:^|[-_./:\s])(?:embed(?:ding)?s?|whisper|tts|moderation|rerank(?:er)?|transcribe|transcription|bge)(?=$|[-_./:\s\d])/i;
+const PRICE_UNIT = '元 / 百万 token';
+
+/** What the picker shows besides the name, as sent by a CoCode server. */
+function pickerFields(m) {
+  // `sections` 是新服务端的多分区数组；旧服务端只给单值 `section`。
+  const rawSections = Array.isArray(m.sections) ? m.sections : (m.section ? [m.section] : []);
+  const sections = MODEL_SECTION_ORDER.filter((id) => rawSections.includes(id));
+  return {
+    isDefault: m.isDefault === true,
+    imageOptions: imageConfigFor(m),
+    isVideo: m.isVideo === true || Boolean(m.videoOptions),
+    imagePrices: m.imagePrices || null,
+    price: m.price && typeof m.price === 'object' ? m.price : null, // 元 / 百万 token
+    // 折扣倍率：模型行的折扣标签由它算出
+    multiplier: Number(m.multiplier) > 0 ? Number(m.multiplier) : null,
+    // 模型选择器只显示客户端识别的分区；第一个是供旧逻辑使用的主分区。
+    section: sections[0] || null,
+    sections,
+    sectionNote: sections.length && typeof m.sectionNote === 'string' ? m.sectionNote.slice(0, 60) : null,
+    // 服务端下发的强调色；旧服务端没有这个字段，未知值一律忽略。
+    accent: MODEL_ACCENTS.includes(m.accent) ? m.accent : null
+  };
+}
+
+/** Shape rows from any OpenAI-style endpoint for the picker. */
+function formatApiModels(rows) {
+  const byId = new Map();
+  for (const row of rows) {
+    const m = typeof row === 'string' ? { id: row } : row;
+    const id = String((m && (m.id || m.model || m.name)) || '').trim().replace(/^models\//, '');
+    if (id && !byId.has(id) && !NON_CHAT_MODEL.test(id)) byId.set(id, { ...m, id });
+  }
+  return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id)).map((m) => {
     const { id } = m;
-    const efforts = effortsFor(id);
-    return { id, displayName: m.displayName || id, efforts, effortLabels: effortLabelsFor(id), defaultEffort: defaultEffortFor(id, efforts, nativeDefaultFor(id) || 'medium'),
-      imageOptions: imageConfigFor(m), imagePrices: m.imagePrices || null };
+    const efforts = effortsFor(id, Array.isArray(m.reasoningEfforts) && m.reasoningEfforts.length ? m.reasoningEfforts : null);
+    const name = [m.displayName, m.display_name, m.name].find((v) => typeof v === 'string' && v.trim());
+    // Other providers price in other currencies and units; showing those as ¥ would be wrong.
+    const priced = m.priceUnit === PRICE_UNIT;
+    return {
+      id,
+      displayName: name ? name.trim().replace(/^models\//, '') : id,
+      description: typeof m.description === 'string' ? m.description.replace(/\s+/g, ' ').trim().slice(0, 600) : '',
+      efforts,
+      effortLabels: effortLabelsFor(id),
+      defaultEffort: defaultEffortFor(id, efforts, nativeDefaultFor(id) || 'medium'),
+      inputModalities: modelInfoFor(id).inputModalities || null,
+      audioInput: Boolean(modelInfoFor(id).audioInput),
+      ...pickerFields(priced ? m : { ...m, price: null, imagePrices: null, multiplier: null })
+    };
   });
 }
 
@@ -107,15 +187,9 @@ function formatAccountModels(models) {
       efforts,
       effortLabels: effortLabelsFor(m.id),
       defaultEffort: defaultEffortFor(m.id, efforts, preferred),
-      isDefault: m.isDefault,
-      imageOptions: imageConfigFor(m),
-      imagePrices: m.imagePrices || null,
-      price: m.price && typeof m.price === 'object' ? m.price : null, // 元 / 百万 token
-      // 折扣倍率：模型行小字要显示它，服务端 /v1/models 已带上
-      multiplier: Number.isFinite(Number(m.multiplier)) ? Number(m.multiplier) : null,
-      // 模型选择器只显示客户端识别的分区。
-      section: MODEL_SECTIONS.includes(m.section) ? m.section : null,
-      sectionNote: m.section && typeof m.sectionNote === 'string' ? m.sectionNote.slice(0, 60) : null
+      inputModalities: modelInfoFor(m.id).inputModalities || null,
+      audioInput: Boolean(modelInfoFor(m.id).audioInput),
+      ...pickerFields(m)
     };
   });
 }
@@ -128,15 +202,17 @@ function formatAccountModels(models) {
  * Emits 'changed' when the auth status may have changed.
  */
 class AuthService extends EventEmitter {
-  constructor({ engine, accountManager, gatewayProxy }) {
+  constructor({ engine, accountManager, gatewayProxy, promptFeed }) {
     super();
     this.engine = engine;
     this.accountManager = accountManager;
     this.gatewayProxy = gatewayProxy;
+    this.promptFeed = promptFeed;
     this._modelsInflight = null;
     this._lastModels = null; // { at, models }: shared across conversations
-    this._modelsSync = null;
+    this.modelsEpoch = 0; // grows when the provider changes; older lists no longer apply
     this._catalogSync = null;
+    this._cooling = '';
 
     accountManager.on('changed', (status) => {
       // Device-code login finishes asynchronously; switch to account mode once it does.
@@ -152,9 +228,18 @@ class AuthService extends EventEmitter {
     });
   }
 
+  /** The provider changed: a list fetched (or still being fetched) from the old one must not be reused. */
+  _forgetModels() {
+    this.modelsEpoch++;
+    clearFailures();
+    this._lastModels = null;
+    this._modelsInflight = null;
+  }
+
   async _activate(mode) {
     const before = loadSettings().authMode;
     updateSettings({ authMode: mode });
+    this._forgetModels();
     if (mode === 'account') await this.gatewayProxy.start();
     await this.engine.restart({ force: before !== mode });
     this.emit('changed');
@@ -188,20 +273,34 @@ class AuthService extends EventEmitter {
   async testApi({ baseUrl, apiKey }) {
     const key = apiKey || getApiKey();
     try {
-      const models = await fetchModelList(baseUrl, key);
-      return { ok: true, models };
+      const read = await readApiModels(baseUrl, key);
+      return { ok: true, baseUrl: read.baseUrl, models: formatApiModels(read.rows) };
     } catch (err) {
       return { ok: false, error: err.message };
     }
   }
 
   async saveApi({ baseUrl, apiKey, model }) {
-    const url = normalizeBaseUrl(baseUrl);
+    let url = apiBaseUrl(baseUrl);
     if (!/^https?:\/\//i.test(url)) throw new Error(t('API 地址必须以 http:// 或 https:// 开头'));
     if (apiKey !== undefined && apiKey !== null) setApiKey(apiKey);
-    const patch = { api: { baseUrl: url } };
+    const before = loadSettings();
+    const patch = {};
     if (model !== undefined) patch.model = model;
-    updateSettings(patch);
+    // Save the address that really answers (with /v1 when it was left out), since
+    // chat requests use it too. An endpoint without a model list is still saved.
+    try {
+      const read = await readApiModels(url, getApiKey());
+      const moved = before.authMode !== 'apiKey' || normalizeBaseUrl(before.api.baseUrl) !== read.baseUrl;
+      url = read.baseUrl;
+      const current = String(before.model || '').toLowerCase();
+      // The old provider's model does not exist here; an empty choice picks a default.
+      if (model === undefined && moved && read.rows.length && !formatApiModels(read.rows).some((m) => m.id.toLowerCase() === current)) patch.model = '';
+    } catch (err) {
+      console.warn('[models] endpoint has no readable model list:', err.message);
+    }
+    updateSettings({ ...patch, api: { baseUrl: url } });
+    this._forgetModels();
     if (loadSettings().authMode === 'apiKey') await this.engine.restart();
     else await this._activate('apiKey');
     this.emit('changed');
@@ -211,7 +310,9 @@ class AuthService extends EventEmitter {
 
   /** The account server: what the user typed, else the saved one, else the build default. */
   defaultServerUrl() {
-    return loadSettings().account.serverUrl || ACCOUNT_SERVER_DEFAULT;
+    const saved = normalizeBaseUrl(loadSettings().account.serverUrl);
+    if (!saved || LEGACY_ACCOUNT_SERVERS.has(saved)) return ACCOUNT_SERVER_DEFAULT;
+    return saved;
   }
 
   _server(serverUrl) {
@@ -279,6 +380,7 @@ class AuthService extends EventEmitter {
       setApiKey('');
     }
     updateSettings({ authMode: null });
+    this._forgetModels();
     await this.engine.restart({ force: true });
     this.emit('changed');
   }
@@ -321,7 +423,7 @@ class AuthService extends EventEmitter {
    * saved endpoint); background reloads reuse a recent list across windows.
    */
   async listModels({ force = false } = {}) {
-    const models = await this.fetchModels({ maxAgeMs: force ? 0 : 10_000 });
+    const models = await this.fetchModels({ maxAgeMs: force ? 0 : 10_000, forcePrompts: force });
     this._syncModels(models).catch((err) => console.error('[catalog]', err.message));
     return models;
   }
@@ -346,19 +448,39 @@ class AuthService extends EventEmitter {
    * not pile up /v1/models requests. Concurrent callers always share the one
    * in-flight request, whatever their max age.
    */
-  fetchModels({ maxAgeMs = 0 } = {}) {
+  fetchModels({ maxAgeMs = 0, forcePrompts = false } = {}) {
     if (maxAgeMs > 0 && this._lastModels && Date.now() - this._lastModels.at < maxAgeMs) {
       return Promise.resolve(this._lastModels.models);
     }
     if (this._modelsInflight) return this._modelsInflight;
-    this._modelsInflight = Promise.resolve()
+    const epoch = this.modelsEpoch;
+    const request = Promise.resolve()
       .then(() => this._listModels())
-      .then((models) => {
+      .then(async (models) => {
+        if (epoch !== this.modelsEpoch) return this.fetchModels();
+        if (this.promptFeed && Array.isArray(models) && models.length) {
+          // Give new model notes a chance to reach the first turn. A slow site
+          // finishes in the background, without holding up the provider list.
+          const ids = models.map((m) => m?.id).filter(Boolean);
+          let timer;
+          try {
+            await Promise.race([
+              this.promptFeed.refresh(ids, { force: forcePrompts }),
+              new Promise((resolve) => { timer = setTimeout(resolve, 900); })
+            ]);
+          } catch (err) {
+            console.warn('[prompts] model refresh skipped:', err.message);
+          } finally {
+            clearTimeout(timer);
+          }
+          if (epoch !== this.modelsEpoch) return this.fetchModels();
+        }
         if (Array.isArray(models) && models.length) this._lastModels = { at: Date.now(), models };
         return models;
       })
-      .finally(() => { this._modelsInflight = null; });
-    return this._modelsInflight;
+      .finally(() => { if (this._modelsInflight === request) this._modelsInflight = null; });
+    this._modelsInflight = request;
+    return request;
   }
 
   /** Rebuild the local catalog from an already fetched list. */
@@ -368,27 +490,22 @@ class AuthService extends EventEmitter {
 
   /** Rebuild the local catalog when needed and notify native engines on change. */
   _syncModels(models) {
-    const ids = (Array.isArray(models) ? models : []).map((m) => m && m.id).filter(Boolean);
+    const rows = routingModels(models);
+    const ids = rows.map((row) => row.id);
     if (!ids.length) return Promise.resolve();
-    const key = ids.join('\0');
-    if (this._modelsSync && this._modelsSync.key === key) return this._modelsSync.promise;
-    const before = readOfferedSlugs().join('\0');
-    const promise = this._syncCatalog(ids).then(() => {
-      if (readOfferedSlugs().join('\0') === before) return;
-      this.emit('modelsChanged', { ids });
-    });
-    const entry = { key, promise };
-    this._modelsSync = entry;
-    promise.finally(() => { if (this._modelsSync === entry) this._modelsSync = null; }).catch(() => {});
-    return promise;
-  }
-
-  /** Serialize catalog rebuilds; concurrent callers asking for the same list share one. */
-  _syncCatalog(ids) {
-    const key = ids.join('\0');
+    const key = JSON.stringify(rows);
+    // Compare inside the queue so a second refresh can restore the original tags.
     if (this._catalogSync && this._catalogSync.key === key) return this._catalogSync.promise;
     const prev = this._catalogSync ? this._catalogSync.promise.catch(() => {}) : Promise.resolve();
-    const promise = prev.then(() => this.engine.syncCatalog(ids));
+    const promise = prev.then(async () => {
+      const before = JSON.stringify(readOfferedModels());
+      await this.engine.syncCatalog(ids, rows);
+      const cooling = coolingModels().join('\0');
+      if (JSON.stringify(readOfferedModels()) !== before || cooling !== this._cooling) {
+        this._cooling = cooling;
+        this.emit('modelsChanged', { ids });
+      }
+    });
     const entry = { key, promise };
     this._catalogSync = entry;
     promise.finally(() => { if (this._catalogSync === entry) this._catalogSync = null; }).catch(() => {});
@@ -398,18 +515,25 @@ class AuthService extends EventEmitter {
   async _listModels() {
     const settings = loadSettings();
     if (settings.authMode === 'apiKey') {
-      return settings.api.baseUrl ? fetchModelList(settings.api.baseUrl, getApiKey()) : [];
+      if (!settings.api.baseUrl) return [];
+      const { baseUrl, rows } = await readApiModels(settings.api.baseUrl, getApiKey());
+      // Addresses saved by older versions may lack /v1; chat requests need it as well.
+      if (baseUrl !== settings.api.baseUrl && loadSettings().api.baseUrl === settings.api.baseUrl) updateSettings({ api: { baseUrl } });
+      geminiEffort.setRoutes(rows.filter((m) => m && typeof m.id === 'string'));
+      return formatApiModels(rows);
     }
     if (settings.authMode === 'account') {
       const models = await this.accountManager.listModels().catch(() => []);
       if (models.length) return formatAccountModels(models);
       // Server has no model catalogue: ask the gateway directly.
       await this.gatewayProxy.start();
-      return fetchModelList(this.gatewayProxy.baseUrl, this.gatewayProxy.localKey, { 'X-CoCode-Model-Names': 'public' });
+      const rows = await fetchModelRows(this.gatewayProxy.baseUrl, this.gatewayProxy.localKey, { 'X-CoCode-Model-Names': 'public' });
+      geminiEffort.setRoutes(rows.filter((m) => m && typeof m.id === 'string'));
+      return formatApiModels(rows);
     }
     geminiEffort.setRoutes([]);
     return [];
   }
 }
 
-module.exports = { AuthService, MODEL_SECTIONS };
+module.exports = { AuthService, MODEL_SECTIONS, MODEL_ACCENTS };

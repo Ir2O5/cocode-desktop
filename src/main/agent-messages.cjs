@@ -255,7 +255,10 @@ class AgentMessages {
   }
 
   list(threadId) {
-    return (this.inbox.get(threadId) || []).map((row) => this.publicEntry(row));
+    // Delivered rows already live in the conversation's turn history; only
+    // pending rows belong in the transient inbox, otherwise reopening a busy
+    // conversation re-dumps its last 60 old peer messages at the bottom.
+    return (this.inbox.get(threadId) || []).filter((row) => !row.sent).map((row) => this.publicEntry(row));
   }
 
   saveInbox() {

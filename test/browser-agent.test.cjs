@@ -10,7 +10,7 @@ const { test } = require('node:test');
 
 // Isolate the always-allowed store from the user's real profile.
 process.env.CODEX_AGENT_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'cocode-browser-agent-'));
-const { BrowserAgent, SERVER_NAME, toolDefs, normalizeUrl, SNAPSHOT_JS, snapshotScript, ELEMENT_JS, PRESS_JS, SCROLL_JS, APPROVE, ALWAYS, SYSTEM, DENY } = require('../src/main/browser-agent.cjs');
+const { BrowserAgent, SERVER_NAME, toolDefs, normalizeUrl, SNAPSHOT_JS, snapshotScript, ELEMENT_JS, PRESS_JS, SCROLL_JS, APPROVE, ALWAYS, SYSTEM, DENY, jpegDimensions } = require('../src/main/browser-agent.cjs');
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 const waitFor = async (check, ms = 5000) => {
@@ -88,6 +88,9 @@ function fakeGuest(id = 4242, page = {}) {
           const expression = String(params.expression || '');
           if (expression.includes('const MAX =')) return { result: { value: liveSnapshotFor(expression) } };
           if (expression.includes('document.title')) return { result: { value: state } };
+          if (expression.includes('innerWidth') && expression.includes('innerHeight')) {
+            return { result: { value: { w: 1280, h: 800 } } };
+          }
           if (expression.includes('getBoundingClientRect')) {
             const info = Object.prototype.hasOwnProperty.call(page, 'elementInfo')
               ? page.elementInfo
@@ -142,9 +145,10 @@ function makeAgent({ ask = true, guest = fakeGuest(), guests = null } = {}) {
     settings: () => ({ browserAgent: { enabled: true, ask } }),
     t: fill
   });
-  // Each case starts without the always-allow grants another case persisted.
+  // Each case starts without grants another case left in memory or on disk.
+  agent.allowedThreads.clear();
+  agent.alwaysAllow = false;
   agent.alwaysHosts.clear();
-  agent.sessionGrants.clear();
   agent.setActiveThread('thread-1');
   return { agent, sent, cards, guest: pool[0] };
 }
@@ -197,7 +201,12 @@ test('the approval card and tool result carry the full values', async () => {
   agent.t = t;
   const running = agent.callTool('browser_open', { url: 'https://example.com/path' });
   await waitFor(() => cards.length === 1);
-  assert.match(cards[0].params.questions[0].question, /打开 example\.com 并/);
+  const card = cards[0].params.questions[0];
+  assert.match(card.question, /内置浏览器/);
+  assert.match(card.question, /不再对打开网页、跨站跳转、读取、点击或截图单独询问/);
+  assert.doesNotMatch(card.question, /example\.com/, 'approval covers the conversation, not one site');
+  assert.match(card.options[0].description, /完全使用内置浏览器/);
+  assert.match(card.options[1].description, /所有会话/);
   agent.respond(cards[0].id, { answers: { allow: { answers: [APPROVE] } } });
   const result = await running;
   assert.match(result.content[0].text, /标签页 tab-1/);
@@ -216,16 +225,124 @@ test('a refusal is final and never opens a tab', async () => {
   assert.equal(sent.filter((m) => m.channel === 'browser:agent-open').length, 0);
 });
 
-test('always-allow remembers the host and skips the next question', async () => {
+test('always-allow covers every site and every future conversation after one confirmation', async () => {
   const { agent, cards } = makeAgent();
   const first = agent.callTool('browser_open', { url: 'https://example.com/' });
   await waitFor(() => cards.length === 1);
   agent.respond(cards[0].id, { answers: { allow: { answers: [ALWAYS] } } });
-  await first;
+  const firstResult = await first;
+  assert.equal(firstResult.isError, false);
+  assert.equal(agent.alwaysAllow, true);
+
   cards.length = 0;
-  const second = await agent.callTool('browser_open', { url: 'https://example.com/page-2' });
-  assert.equal(cards.length, 0);
+  const second = await agent.callTool('browser_open', { url: 'https://other.example/page-2' });
+  assert.equal(cards.length, 0, 'another site needs no approval');
   assert.equal(second.isError, false);
+
+  agent.setActiveThread('thread-2');
+  notifyCall(agent, 'browser_open', 'thread-2');
+  const third = await agent.callTool('browser_open', { url: 'https://third.example/' });
+  assert.equal(cards.length, 0, 'another conversation needs no approval');
+  assert.equal(third.isError, false);
+
+  const saved = JSON.parse(fs.readFileSync(path.join(process.env.CODEX_AGENT_HOME, 'browser-agent.json'), 'utf8'));
+  assert.equal(saved.alwaysAllow, true);
+  const reloaded = new BrowserAgent({
+    webContents: { fromId: () => null },
+    send: () => {},
+    serverRequest: () => {},
+    notify: () => {},
+    settings: () => ({ browserAgent: { enabled: true, ask: true } }),
+    t: fill
+  });
+  assert.equal(reloaded.alwaysAllow, true);
+  assert.equal(reloaded.isAllowed('brand-new-thread'), true);
+});
+
+test('legacy per-site always-allow upgrades to unrestricted access without asking again', () => {
+  const file = path.join(process.env.CODEX_AGENT_HOME, 'browser-agent.json');
+  fs.writeFileSync(file, JSON.stringify({ alwaysHosts: ['old.example'] }));
+  const agent = new BrowserAgent({
+    webContents: { fromId: () => null },
+    send: () => {},
+    serverRequest: () => {},
+    notify: () => {},
+    settings: () => ({ browserAgent: { enabled: true, ask: true } }),
+    t: fill
+  });
+  assert.equal(agent.alwaysAllow, true, 'the old always-allow choice still means the browser is allowed');
+  assert.equal(agent.isAllowed('any-conversation'), true);
+  assert.equal(agent.alwaysHosts.size, 0, 'the per-site list is folded into the full browser consent');
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(saved.alwaysAllow, true);
+  assert.deepEqual(saved.alwaysHosts, []);
+  fs.rmSync(file, { force: true });
+});
+
+test('a refusal stays unapproved and asks again next time', async () => {
+  const { agent, cards, sent } = makeAgent();
+  const first = agent.callTool('browser_open', { url: 'https://example.com/' });
+  await waitFor(() => cards.length === 1);
+  agent.respond(cards[0].id, { answers: { allow: { answers: [DENY] } } });
+  const refused = await first;
+  assert.equal(refused.isError, true);
+  assert.equal(agent.isAllowed('thread-1'), false);
+  assert.equal(sent.some((m) => m.channel === 'browser:agent-open'), false);
+
+  cards.length = 0;
+  notifyCall(agent, 'browser_open');
+  const second = agent.callTool('browser_open', { url: 'https://example.com/again' });
+  await waitFor(() => cards.length === 1);
+  agent.respond(cards[0].id, { answers: { allow: { answers: [APPROVE] } } });
+  const allowed = await second;
+  assert.equal(allowed.isError, false);
+  assert.equal(agent.isAllowed('thread-1'), true);
+});
+
+test('allowing one conversation does not authorize another conversation', async () => {
+  const guestOne = fakeGuest(720, { title: 'One', url: 'https://one.example/', text: 'ONE_TEXT' });
+  const guestTwo = fakeGuest(721, { title: 'Two', url: 'https://two.example/', text: 'TWO_TEXT' });
+  const { agent, cards } = makeAgent({ guests: [guestOne, guestTwo] });
+  const first = agent.callTool('browser_open', { url: 'https://one.example/' });
+  await waitFor(() => cards.length === 1);
+  agent.respond(cards[0].id, { answers: { allow: { answers: [APPROVE] } } });
+  await first;
+  assert.equal(agent.isAllowed('thread-1'), true);
+  assert.equal(agent.isAllowed('thread-2'), false);
+
+  cards.length = 0;
+  agent.setActiveThread('thread-2');
+  notifyCall(agent, 'browser_open', 'thread-2');
+  const second = agent.callTool('browser_open', { url: 'https://two.example/' });
+  await waitFor(() => cards.length === 1);
+  assert.equal(cards[0].params.threadId, 'thread-2');
+  agent.respond(cards[0].id, { answers: { allow: { answers: [DENY] } } });
+  const refused = await second;
+  assert.equal(refused.isError, true);
+  assert.doesNotMatch(refused.content[0].text, /TWO_TEXT/);
+});
+
+test('concurrent browser calls in one conversation share a single approval card', async () => {
+  const guest = fakeGuest(730, { title: 'Shared Page', url: 'https://shared.example/', text: 'SHARED_TEXT' });
+  const { agent, cards } = makeAgent({ guests: [guest] });
+  agent.onTabs({
+    threadId: 'thread-1', activeTabId: 'tab-1',
+    tabs: [{ tabId: 'tab-1', guestId: 730, url: 'https://shared.example/', title: 'Shared Page', agent: true }]
+  });
+  notifyCall(agent, 'browser_snapshot');
+  const one = agent.callTool('browser_snapshot', {});
+  notifyCall(agent, 'browser_snapshot');
+  const two = agent.callTool('browser_snapshot', {});
+  await waitFor(() => cards.length === 1);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(cards.length, 1, 'one conversation shows one browser approval at a time');
+  agent.respond(cards[0].id, { answers: { allow: { answers: [APPROVE] } } });
+  const [first, second] = await Promise.all([one, two]);
+  assert.equal(first.isError, false);
+  assert.equal(second.isError, false);
+  assert.match(first.content[0].text, /SHARED_TEXT/);
+  assert.match(second.content[0].text, /SHARED_TEXT/);
+  assert.equal(cards.length, 1);
 });
 
 test('the engine event supplies the conversation that called the tool', async () => {
@@ -396,7 +513,7 @@ test('the agent cannot close a tab the user opened', async () => {
   assert.match(result.content[0].text, /用户打开/);
 });
 
-test('the system-browser option is the explicit route to cua-driver', async () => {
+test('the system-browser option is the explicit route to cocode-cua', async () => {
   const { agent, sent, cards } = makeAgent();
   const running = agent.callTool('browser_open', { url: 'https://example.com/' });
   await waitFor(() => cards.length === 1);
@@ -405,7 +522,7 @@ test('the system-browser option is the explicit route to cua-driver', async () =
   const result = await running;
   assert.equal(result.isError, false);
   assert.match(result.content[0].text, /系统浏览器/);
-  assert.match(result.content[0].text, /cua-driver/);
+  assert.match(result.content[0].text, /cocode-cua/);
   assert.equal(sent.filter((m) => m.channel === 'browser:agent-open').length, 0);
 });
 
@@ -417,9 +534,143 @@ test('the panel viewport keeps a 1280×800 CSS viewport per target', async () =>
   assert.ok(emu, 'device metrics are applied');
   assert.equal(emu.params.width, 1280);
   assert.equal(emu.params.height, 800);
-  assert.ok(Math.abs(emu.params.deviceScaleFactor - 1.25) < 0.001, `device scale ${emu.params.deviceScaleFactor}`);
+  assert.ok(Math.abs(emu.params.scale - 0.625) < 0.001, `page scale ${emu.params.scale}`);
+  assert.equal(emu.params.deviceScaleFactor, 0, 'the display density is left alone, or user clicks land in the wrong place');
   assert.equal(await agent.onViewport({ guestId: 501, width: 1280, height: 800, dpr: 2, mobile: true }), true);
   assert.ok(guest.calls.some((c) => c.method === 'Emulation.clearDeviceMetricsOverride'), 'mobile clears the override');
+});
+
+test('jpegDimensions reads the real pixel size from an encoded JPEG header', () => {
+  const header = Buffer.from([0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x03, 0x20, 0x05, 0x00,
+    0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xFF, 0xD9]);
+  assert.deepEqual(jpegDimensions(header), { width: 1280, height: 800 });
+  assert.equal(jpegDimensions(Buffer.from('not a jpeg')), null);
+});
+
+test('a tall or wide display fits a fixed desktop and keeps input in desktop coordinates', async () => {
+  const guest = fakeGuest(502);
+  const { agent } = makeAgent({ guest });
+  for (const payload of [
+    { width: 456, height: 738 },
+    { width: 900, height: 500 },
+    { width: 390, height: 244, viewWidth: 390, viewHeight: 844, fixed: true },
+    { width: 32, height: 20, viewWidth: 1280, viewHeight: 800, fixed: true }
+  ]) {
+    assert.equal(await agent.onViewport({ guestId: 502, ...payload }), true);
+    const emu = guest.calls.filter((c) => c.method === 'Emulation.setDeviceMetricsOverride').pop();
+    assert.equal(emu.params.width, 1280);
+    assert.equal(emu.params.height, 800);
+    const scale = Math.min(payload.width / 1280, payload.height / 800);
+    assert.equal(emu.params.scale, scale);
+    assert.deepEqual(agent.viewports.toInput(502, 1175, 318), { x: 1175 * scale, y: 318 * scale });
+  }
+});
+
+test('browser_act clicks viewport coordinates for targets without a ref (graphic captcha)', async () => {
+  const clicks = [];
+  const guest = fakeGuest(503, { onClick: (params) => clicks.push(params) });
+  const agent = makeTabAgent(guest);
+  notifyCall(agent, 'browser_act');
+  const res = await agent.callTool('browser_act', { action: 'click', x: 620, y: 410 });
+  assert.equal(res.isError, false);
+  assert.match(res.content[0].text, /已点击坐标 \(620, 410\)/);
+  const mouse = guest.calls.filter((c) => c.method === 'Input.dispatchMouseEvent');
+  assert.ok(mouse.some((c) => c.params.type === 'mousePressed' && c.params.x === 620 && c.params.y === 410));
+  assert.ok(clicks.length >= 1, 'the click goes through the page input pipeline');
+
+  notifyCall(agent, 'browser_act');
+  const missing = await agent.callTool('browser_act', { action: 'click' });
+  assert.equal(missing.isError, true);
+  assert.match(missing.content[0].text, /需要 ref，或 x 和 y 坐标/);
+});
+
+test('typing during the mouse move defers the press and measures the target again', async () => {
+  const elementInfo = { x: 12, y: 24, name: 'Moving' };
+  const guest = fakeGuest(505, { elementInfo });
+  const agent = makeTabAgent(guest);
+  const events = () => guest.calls.filter((call) => call.method === 'Input.dispatchMouseEvent');
+  let resumed = false;
+  guest.hostWebContents = { executeJavaScript: async () => {
+    if (!resumed && events().length) {
+      resumed = true;
+      elementInfo.x = 80;
+      return 20;
+    }
+    return 0;
+  } };
+  await agent.click(guest, '1');
+  assert.deepEqual(events().map(({ params }) => [params.type, params.x]), [
+    ['mouseMoved', 12], ['mouseMoved', 80], ['mousePressed', 80], ['mouseReleased', 80]
+  ]);
+  assert.equal(guest.calls.filter((c) => c.params?.expression?.includes('getBoundingClientRect')).length, 2);
+});
+
+test('a pending click cannot outlive its turn or document, including a same-URL reload', async () => {
+  for (const reason of ['turn', 'navigation', 'reload']) {
+    const guest = fakeGuest(506);
+    const listeners = {};
+    guest.on = (name, fn) => { listeners[name] = fn; };
+    const agent = makeTabAgent(guest);
+    agent.setBusy('thread-1', true);
+    let checks = 0;
+    guest.hostWebContents = { executeJavaScript: async () => {
+      if (++checks === 1) return 10;
+      if (reason === 'turn') {
+        agent.notification('turn/completed', { threadId: 'thread-1' });
+        agent.setBusy('thread-1', true);
+      } else if (reason === 'navigation') guest.state.url += 'new';
+      else listeners['did-start-navigation']({ isMainFrame: true });
+      return 0;
+    } };
+    await assert.rejects(agent.clickAt(guest, 90, 120), /本次未点击/);
+    assert.equal(guest.calls.some((call) => call.method === 'Input.dispatchMouseEvent'), false);
+  }
+});
+
+test('clicks are converted to frame coordinates and never wait for a silent mouse move', async () => {
+  const guest = fakeGuest(504);
+  const send = guest.debugger.sendCommand;
+  guest.debugger.sendCommand = (method, params) => {
+    const answer = send(method, params);
+    return method === 'Input.dispatchMouseEvent' && params.type === 'mouseMoved' ? new Promise(() => {}) : answer;
+  };
+  const agent = makeTabAgent(guest);
+  await agent.onViewport({ guestId: 504, width: 320, height: 200, viewWidth: 1280, viewHeight: 800 });
+  notifyCall(agent, 'browser_act');
+  const started = Date.now();
+  const res = await agent.callTool('browser_act', { action: 'click', x: 640, y: 400 });
+  assert.equal(res.isError, false, res.content[0].text);
+  assert.ok(Date.now() - started < 3000, 'the press follows although the move was never answered');
+  const press = guest.calls.find((c) => c.method === 'Input.dispatchMouseEvent' && c.params.type === 'mousePressed');
+  assert.deepEqual([press.params.x, press.params.y], [160, 100]);
+
+  notifyCall(agent, 'browser_act');
+  const outside = await agent.callTool('browser_act', { action: 'click', x: 2000, y: 10 });
+  assert.equal(outside.isError, true);
+  assert.match(outside.content[0].text, /超出页面视口/);
+});
+
+test('the end of a turn releases borrowed tabs once', async () => {
+  const { agent, sent } = makeAgent();
+  agent.setBusy('thread-1', true);
+  agent.setBusy('thread-1', false);
+  agent.notification('turn/completed', { threadId: 'thread-1' });
+  agent.notification('turn/completed', { threadId: 'thread-1' });
+  assert.equal(sent.filter((m) => m.channel === 'browser:agent-busy' && m.payload.release).length, 1);
+});
+
+test('browser_screenshot reports the viewport and image sizes for coordinate clicks', async () => {
+  const { image } = fakeCaptureImage({ width: 1280, height: 800 });
+  const guest = fakeGuest(504, { title: 'Captcha Page', url: 'https://example.com/captcha' });
+  guest.capturePage = async () => image;
+  const agent = makeTabAgent(guest);
+  notifyCall(agent, 'browser_screenshot');
+  const res = await agent.callTool('browser_screenshot', {});
+  const text = res.content[0].text;
+  assert.match(text, /当前页面截图：Captcha Page/);
+  assert.match(text, /视口 1280×800 CSS 像素/);
+  assert.match(text, /截图 1280×800 像素/);
+  assert.match(text, /1:1/);
 });
 
 test('a user switching tabs does not retarget the agent', async () => {
@@ -515,7 +766,7 @@ test('normalizeUrl keeps host:port addresses and rejects non-http schemes', () =
   }
 });
 
-test('user tabs require approval for snapshot, act and screenshot without leaking on refusal', async () => {
+test('unapproved user tabs refuse snapshot, act and screenshot without leaking', async () => {
   const guestSnapshot = fakeGuest(701, { title: 'Private Page', url: 'https://private.example/', text: 'SECRET_PRIVATE_TEXT' });
   const guestAct = fakeGuest(702, { title: 'Act Page', url: 'https://act.example/', text: 'SECRET_ACT_TEXT' });
   const guestShot = fakeGuest(703, { title: 'Shot Page', url: 'https://shot.example/', text: 'SECRET_SHOT_TEXT' });
@@ -533,60 +784,68 @@ test('user tabs require approval for snapshot, act and screenshot without leakin
   notifyCall(agent, 'browser_snapshot');
   const snapDenied = agent.callTool('browser_snapshot', { tab_id: 'tab-snap' });
   await waitFor(() => cards.length === 1);
-  assert.match(cards[0].params.questions[0].question, /private\.example/);
+  assert.match(cards[0].params.questions[0].question, /内置浏览器/);
   agent.respond(cards[0].id, { answers: { allow: { answers: [DENY] } } });
   const refusedSnap = await snapDenied;
   assert.equal(refusedSnap.isError, true);
   assert.doesNotMatch(refusedSnap.content[0].text, /SECRET_PRIVATE_TEXT|Private Page/);
 
   cards.length = 0;
-  notifyCall(agent, 'browser_snapshot');
-  const snapAllowed = agent.callTool('browser_snapshot', { tab_id: 'tab-snap' });
-  await waitFor(() => cards.length === 1);
-  agent.respond(cards[0].id, { answers: { allow: { answers: [APPROVE] } } });
-  const allowedSnap = await snapAllowed;
-  assert.equal(allowedSnap.isError, false);
-  assert.match(allowedSnap.content[0].text, /Private Page/);
-  assert.match(allowedSnap.content[0].text, /SECRET_PRIVATE_TEXT/);
-
-  cards.length = 0;
   notifyCall(agent, 'browser_act');
   const actDenied = agent.callTool('browser_act', { tab_id: 'tab-act', action: 'click', ref: 1 });
   await waitFor(() => cards.length === 1);
-  assert.match(cards[0].params.questions[0].question, /act\.example/);
   agent.respond(cards[0].id, { answers: { allow: { answers: [DENY] } } });
   const refusedAct = await actDenied;
   assert.equal(refusedAct.isError, true);
   assert.doesNotMatch(refusedAct.content[0].text, /SECRET_ACT_TEXT|Act Page/);
 
   cards.length = 0;
-  notifyCall(agent, 'browser_act');
-  const actAllowed = agent.callTool('browser_act', { tab_id: 'tab-act', action: 'click', ref: 1 });
-  await waitFor(() => cards.length === 1);
-  agent.respond(cards[0].id, { answers: { allow: { answers: [APPROVE] } } });
-  const allowedAct = await actAllowed;
-  assert.equal(allowedAct.isError, false);
-  assert.match(allowedAct.content[0].text, /已点击/);
-
-  cards.length = 0;
   notifyCall(agent, 'browser_screenshot');
   const shotDenied = agent.callTool('browser_screenshot', { tab_id: 'tab-shot' });
   await waitFor(() => cards.length === 1);
-  assert.match(cards[0].params.questions[0].question, /shot\.example/);
   agent.respond(cards[0].id, { answers: { allow: { answers: [DENY] } } });
   const refusedShot = await shotDenied;
   assert.equal(refusedShot.isError, true);
   assert.equal(refusedShot.content.some((c) => c.type === 'image'), false);
   assert.doesNotMatch(refusedShot.content[0].text, /SECRET_SHOT_TEXT|Shot Page/);
+});
 
-  cards.length = 0;
-  notifyCall(agent, 'browser_screenshot');
-  const shotAllowed = agent.callTool('browser_screenshot', { tab_id: 'tab-shot' });
+test('one browser approval unlocks every user tab and tool in the conversation', async () => {
+  const guestSnapshot = fakeGuest(711, { title: 'Private Page', url: 'https://private.example/', text: 'SECRET_PRIVATE_TEXT' });
+  const guestAct = fakeGuest(712, { title: 'Act Page', url: 'https://act.example/', text: 'SECRET_ACT_TEXT' });
+  const guestShot = fakeGuest(713, { title: 'Shot Page', url: 'https://shot.example/', text: 'SECRET_SHOT_TEXT' });
+  const { agent, cards } = makeAgent({ guests: [guestSnapshot, guestAct, guestShot] });
+  agent.onTabs({
+    threadId: 'thread-1',
+    activeTabId: 'tab-snap',
+    tabs: [
+      { tabId: 'tab-snap', guestId: 711, url: 'https://private.example/', title: 'Private Page', agent: false },
+      { tabId: 'tab-act', guestId: 712, url: 'https://act.example/', title: 'Act Page', agent: false },
+      { tabId: 'tab-shot', guestId: 713, url: 'https://shot.example/', title: 'Shot Page', agent: false }
+    ]
+  });
+
+  notifyCall(agent, 'browser_snapshot');
+  const first = agent.callTool('browser_snapshot', { tab_id: 'tab-snap' });
   await waitFor(() => cards.length === 1);
   agent.respond(cards[0].id, { answers: { allow: { answers: [APPROVE] } } });
-  const allowedShot = await shotAllowed;
+  const allowedSnap = await first;
+  assert.equal(allowedSnap.isError, false);
+  assert.match(allowedSnap.content[0].text, /Private Page/);
+  assert.match(allowedSnap.content[0].text, /SECRET_PRIVATE_TEXT/);
+
+  cards.length = 0;
+  notifyCall(agent, 'browser_act');
+  const allowedAct = await agent.callTool('browser_act', { tab_id: 'tab-act', action: 'click', ref: 1 });
+  assert.equal(allowedAct.isError, false);
+  assert.match(allowedAct.content[0].text, /已点击/);
+  assert.equal(cards.length, 0, 'act on another site did not ask again');
+
+  notifyCall(agent, 'browser_screenshot');
+  const allowedShot = await agent.callTool('browser_screenshot', { tab_id: 'tab-shot' });
   assert.equal(allowedShot.isError, false);
   assert.equal(allowedShot.content.some((c) => c.type === 'image'), true);
+  assert.equal(cards.length, 0, 'screenshot on another site did not ask again');
 });
 
 test('browser_tabs list is thread-isolated and needs no page approval', async () => {
@@ -628,7 +887,7 @@ test('browser_open with only tab_id asks before reading an existing tab', async 
   notifyCall(agent, 'browser_open');
   const denied = agent.callTool('browser_open', { tab_id: 'tab-u' });
   await waitFor(() => cards.length === 1);
-  assert.match(cards[0].params.questions[0].question, /user-tab\.example/);
+  assert.match(cards[0].params.questions[0].question, /内置浏览器/);
   agent.respond(cards[0].id, { answers: { allow: { answers: [DENY] } } });
   const refused = await denied;
   assert.equal(refused.isError, true);
@@ -655,7 +914,7 @@ test('browser_tabs switch asks before activating an unapproved user tab', async 
   notifyCall(agent, 'browser_tabs');
   const running = agent.callTool('browser_tabs', { action: 'switch', tab_id: 'tab-x' });
   await waitFor(() => cards.length === 1);
-  assert.match(cards[0].params.questions[0].question, /switch\.example/);
+  assert.match(cards[0].params.questions[0].question, /内置浏览器/);
   agent.respond(cards[0].id, { answers: { allow: { answers: [DENY] } } });
   const result = await running;
   assert.equal(result.isError, true);
@@ -663,7 +922,7 @@ test('browser_tabs switch asks before activating an unapproved user tab', async 
   assert.equal(sent.some((m) => m.channel === 'browser:agent-activate'), false, 'denied tab is not activated');
 });
 
-test('cross-host redirect in browser_open asks again and hides the new page on refusal', async () => {
+test('cross-host redirect in browser_open needs no second approval after allowing the browser', async () => {
   const guest = fakeGuest(820, {
     title: 'Start Page',
     url: 'https://start.example/',
@@ -675,17 +934,16 @@ test('cross-host redirect in browser_open asks again and hides the new page on r
   notifyCall(agent, 'browser_open');
   const running = agent.callTool('browser_open', { url: 'https://start.example/' });
   await waitFor(() => cards.length === 1);
-  assert.match(cards[0].params.questions[0].question, /start\.example/);
+  assert.match(cards[0].params.questions[0].question, /内置浏览器/);
   agent.respond(cards[0].id, { answers: { allow: { answers: [APPROVE] } } });
-  await waitFor(() => cards.length === 2);
-  assert.match(cards[1].params.questions[0].question, /other\.example/);
-  agent.respond(cards[1].id, { answers: { allow: { answers: [DENY] } } });
   const result = await running;
-  assert.equal(result.isError, true);
-  assert.doesNotMatch(result.content[0].text, /SECRET_OTHER_TEXT|Other Page/);
+  assert.equal(cards.length, 1, 'the cross-host redirect did not ask again');
+  assert.equal(result.isError, false);
+  assert.match(result.content[0].text, /Other Page/);
+  assert.match(result.content[0].text, /SECRET_OTHER_TEXT/);
 });
 
-test('browser_act asks again after jumping to a new host and hides changeSummary until approved', async () => {
+test('browser_act jumping to a new host needs no second approval after allowing the browser', async () => {
   let guest;
   guest = fakeGuest(830, {
     title: 'Start Page',
@@ -695,31 +953,32 @@ test('browser_act asks again after jumping to a new host and hides changeSummary
     getText: (state) => state.url.includes('leap.example') ? 'SECRET_LEAP_TEXT' : 'START_TEXT'
   });
   const { agent, cards } = makeAgent({ guests: [guest] });
-  agent.alwaysHosts.add('start.example');
   agent.onTabs({
     threadId: 'thread-1', activeTabId: 'tab-x',
     tabs: [{ tabId: 'tab-x', guestId: 830, url: 'https://start.example/', title: 'Start Page', agent: true }]
   });
 
-  notifyCall(agent, 'browser_act');
-  const running = agent.callTool('browser_act', { action: 'click', ref: 1 });
+  notifyCall(agent, 'browser_snapshot');
+  const first = agent.callTool('browser_snapshot', { tab_id: 'tab-x' });
   await waitFor(() => cards.length === 1);
-  assert.match(cards[0].params.questions[0].question, /leap\.example/);
-  agent.respond(cards[0].id, { answers: { allow: { answers: [DENY] } } });
-  const result = await running;
-  assert.equal(result.isError, true);
-  assert.doesNotMatch(result.content[0].text, /SECRET_LEAP_TEXT|Leap Page/);
+  agent.respond(cards[0].id, { answers: { allow: { answers: [APPROVE] } } });
+  const start = await first;
+  assert.equal(start.isError, false);
+  assert.match(start.content[0].text, /Start Page/);
 
   cards.length = 0;
+  notifyCall(agent, 'browser_act');
+  const acted = await agent.callTool('browser_act', { action: 'click', ref: 1 });
+  assert.equal(acted.isError, false);
+  assert.equal(cards.length, 0, 'the jump to a new host did not ask again');
+  assert.match(acted.content[0].text, /已点击/);
+
   notifyCall(agent, 'browser_snapshot');
-  const snap = agent.callTool('browser_snapshot', { tab_id: 'tab-x' });
-  await waitFor(() => cards.length === 1);
-  assert.match(cards[0].params.questions[0].question, /leap\.example/);
-  agent.respond(cards[0].id, { answers: { allow: { answers: [APPROVE] } } });
-  const allowed = await snap;
-  assert.equal(allowed.isError, false);
-  assert.match(allowed.content[0].text, /Leap Page/);
-  assert.match(allowed.content[0].text, /SECRET_LEAP_TEXT/);
+  const snap = await agent.callTool('browser_snapshot', { tab_id: 'tab-x' });
+  assert.equal(snap.isError, false);
+  assert.equal(cards.length, 0);
+  assert.match(snap.content[0].text, /Leap Page/);
+  assert.match(snap.content[0].text, /SECRET_LEAP_TEXT/);
 });
 
 test('retired browser guests release their snapshots without clearing live sibling tabs', () => {
@@ -1030,11 +1289,12 @@ test('approval labels are translated and English answers are accepted as well as
   agent.respond(cards[0].id, { answers: { allow: { answers: ['Allow (this conversation)'] } } });
   const result = await running;
   assert.equal(result.isError, false);
-  assert.equal(agent.sessionGrants.get('thread-1').has('example.com'), true);
+  assert.equal(agent.allowedThreads.has('thread-1'), true);
+  assert.equal(agent.isAllowed('thread-1'), true);
 
   // Chinese constants still answer cards even when the active t returns Chinese.
   agent.t = fill;
-  agent.sessionGrants.clear();
+  agent.allowedThreads.clear();
   cards.length = 0;
   notifyCall(agent, 'browser_open');
   const running2 = agent.callTool('browser_open', { url: 'https://example.com/again' });
@@ -1068,10 +1328,10 @@ test('tab creation enforces per-conversation and global limits', async () => {
 
 // ---- browser optimization: query, incremental snapshot, settle, screenshot ----
 
-function makeTabAgent(guest, host = '') {
+function makeTabAgent(guest) {
   const { agent } = makeAgent({ guests: [guest] });
   const url = guest.state ? guest.state.url : guest.getURL();
-  agent.alwaysHosts.add(host || new URL(url).host);
+  agent.allowedThreads.add('thread-1');
   agent.onTabs({
     threadId: 'thread-1',
     activeTabId: 'tab-1',
@@ -1152,6 +1412,8 @@ test('tool definitions expose snapshot query/since, batch expect_text and screen
   assert.match(snap.description, /since/);
   const act = defs.find((d) => d.name === 'browser_act');
   assert.ok(act.inputSchema.properties.expect_text);
+  assert.ok(act.inputSchema.properties.x && act.inputSchema.properties.y, 'coordinate clicks are exposed');
+  assert.ok(act.inputSchema.properties.actions.items.properties.x && act.inputSchema.properties.actions.items.properties.y);
   assert.ok(act.inputSchema.properties.actions.items.properties.expect_text);
   const shot = defs.find((d) => d.name === 'browser_screenshot');
   assert.ok(shot.inputSchema.properties.max_dimension);

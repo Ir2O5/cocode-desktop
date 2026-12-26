@@ -41,8 +41,10 @@
   const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
   /**
+   * `externalZoom` leaves the zoom buttons to the caller, which drives the view
+   * through setZoom() instead.
    * @param {HTMLElement} host empty container inside the preview document
-   * @param {{ file: string, read: (file: string) => Promise<Uint8Array>, h: Function, tr: Function }} opts
+   * @param {{ file: string, read: (file: string) => Promise<Uint8Array>, externalZoom?: boolean }} opts
    */
   features.pdfView = function ({ h, tr }) {
   async function mount(host, opts) {
@@ -79,7 +81,8 @@
     const zoomOut = h('button.fp-pdf-btn', { type: 'button', title: tr('缩小'), text: '−' });
     const zoomIn = h('button.fp-pdf-btn', { type: 'button', title: tr('放大'), text: '+' });
     const zoomLabel = h('button.fp-pdf-btn.fp-pdf-fit', { type: 'button', title: tr('适合宽度'), text: '100%' });
-    bar.append(prev, pageInput, pageTotal, next, h('span.fp-pdf-spacer'), zoomOut, zoomLabel, zoomIn);
+    bar.append(prev, pageInput, pageTotal, next);
+    if (!opts.externalZoom) bar.append(h('span.fp-pdf-spacer'), zoomOut, zoomLabel, zoomIn);
 
     const scroll = h('div.fp-pdf-scroll');
     const pagesBox = h('div.fp-pdf-pages');
@@ -98,8 +101,9 @@
     }
     loading.remove();
 
-    let zoom = 1; // 1 = fit width
-    let fitWidth = 0;
+    let zoom = 1; // This view's own buttons: a multiple of the automatic width.
+    let sizing = 'auto'; // setZoom(): 'auto' | 'width' | 'page' | a scale of the page's own size.
+    let onZoom = null;
     let pageWidth = 0;
     let dpr = pixelRatio();
     let resizeFrame = 0;
@@ -108,10 +112,18 @@
     const visible = new Set();
     let access = 0;
 
+    const natural = pages[0]?.base.width > 0 ? pages[0].base : { width: 900, height: 1200 };
+
     function widthFor() {
+      if (typeof sizing === 'number') return Math.round(natural.width * sizing);
       const avail = Math.max(240, scroll.clientWidth - 48);
-      return Math.min(avail, Math.round(pages[0] && pages[0].base.width ? pages[0].base.width : 900));
+      if (sizing === 'width') return avail;
+      if (sizing === 'page') return clamp(Math.floor((scroll.clientHeight - 24) * natural.width / natural.height), 1, avail);
+      return Math.round(Math.min(avail, Math.round(natural.width)) * zoom);
     }
+
+    /** Device pixels per CSS pixel, lowered when one enlarged page would exceed the cache on its own. */
+    const rasterRatio = (p) => Math.min(dpr, Math.sqrt(MAX_PIXELS / (pageWidth * pageWidth * p.base.height / p.base.width)));
 
     function drawVisible() {
       resizeFrame = 0;
@@ -120,17 +132,17 @@
     }
 
     function layout(resizing = false) {
-      fitWidth = widthFor();
-      const w = Math.round(fitWidth * zoom);
+      const w = widthFor();
+      const changed = pageWidth !== w;
+      pageWidth = w;
       dpr = pixelRatio();
       for (const p of pages) {
-        if (pageWidth !== w) {
+        if (changed) {
           p.el.style.width = `${w}px`;
           p.el.style.height = `${Math.round(w * (p.base.height / p.base.width))}px`;
         }
-        if (p.canvas && (p.width !== w || p.dpr !== dpr) && !visible.has(p.no)) release(p);
+        if (p.canvas && (p.width !== w || p.dpr !== rasterRatio(p)) && !visible.has(p.no)) release(p);
       }
-      pageWidth = w;
       if (resizeFrame) cancelAnimationFrame(resizeFrame);
       // Keep the last bitmap scaled to its page while a splitter or window is
       // moving. One quiet layout frame separates a resize burst from a redraw.
@@ -140,6 +152,7 @@
         drawVisible();
         zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
       }
+      if (changed) onZoom?.(pageWidth / natural.width);
     }
 
     function release(p) {
@@ -172,7 +185,7 @@
     async function draw(p) {
       if (destroyed) return;
       p.seen = ++access;
-      const w = pageWidth, ratio = dpr;
+      const w = pageWidth, ratio = rasterRatio(p);
       if (!w || (resizeFrame && p.canvas)) return;
       if (p.task && p.pendingWidth === w && p.pendingDpr === ratio) return;
       if (p.task) { p.task.cancel(); p.task = null; }
@@ -271,19 +284,19 @@
       pageInput.blur();
     });
     pageInput.addEventListener('blur', () => { pageInput.value = String(current); });
-    const setZoom = (v) => {
+    const setOwnZoom = (v) => {
       const nextZoom = clamp(Math.round(v * 100) / 100, 0.4, 3);
       if (nextZoom === zoom) return;
       zoom = nextZoom;
       layout();
     };
-    zoomOut.addEventListener('click', () => setZoom(zoom - 0.15));
-    zoomIn.addEventListener('click', () => setZoom(zoom + 0.15));
-    zoomLabel.addEventListener('click', () => setZoom(1));
+    zoomOut.addEventListener('click', () => setOwnZoom(zoom - 0.15));
+    zoomIn.addEventListener('click', () => setOwnZoom(zoom + 0.15));
+    zoomLabel.addEventListener('click', () => setOwnZoom(1));
 
     function resize() {
       if (destroyed || !scroll.clientWidth) return;
-      if (widthFor() !== fitWidth || dpr !== pixelRatio()) layout(true);
+      if (widthFor() !== pageWidth || dpr !== pixelRatio()) layout(true);
     }
     const ro = window.ResizeObserver ? new ResizeObserver(resize) : null;
     if (ro) ro.observe(scroll);
@@ -339,6 +352,14 @@
       pageAt,
       destroy,
       pageCount,
+      /** Shown size relative to the page's own size; 1 is 100%. */
+      zoom: () => pageWidth / natural.width,
+      /** Redraws like a resize does: the last bitmap stretches until the zoom settles. */
+      setZoom: (value) => {
+        sizing = value;
+        layout(true);
+      },
+      onZoom: (fn) => { onZoom = fn; },
       scrollTop: () => scroll.scrollTop,
       scrollTo: (top) => { scroll.scrollTop = Number(top) || 0; }
     };

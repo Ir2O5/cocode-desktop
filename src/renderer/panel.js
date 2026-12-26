@@ -80,8 +80,9 @@
   const keyNow = () => state.threadId || draftKey;
 
   const FILE_ICONS = [
-    [/\.(docx?|md|markdown|txt|rtf|wps)$/i, 'file', tr('文档')],
-    [/\.(xlsx?|csv|tsv|et)$/i, 'list', tr('表格')],
+    [/\.(md|markdown)$/i, 'file', tr('文档')],
+    [/\.(docx?|txt|rtf|wps)$/i, 'fileText', tr('文档')],
+    [/\.(xlsx?|csv|tsv|et)$/i, 'table', tr('表格')],
     [/\.(pptx?|key|dps)$/i, 'slides', tr('演示')],
     [/\.pdf$/i, 'book', 'PDF'],
     [/\.(png|jpe?g|gif|webp|bmp)$/i, 'image', tr('图片')],
@@ -130,7 +131,8 @@
       // another conversation. The strip marks it.
       agent: Boolean(spec.agent),
       keepAlive: Boolean(spec.agent),
-      threadId: spec.threadId || ''
+      threadId: spec.threadId || '',
+      sideChatId: spec.sideChatId || ''
     };
     ts.tabs.push(tab);
     return tab;
@@ -292,13 +294,14 @@
     }
     // keepAlive protects a working guest from eviction, not explicit closure.
     tab.keepAlive = false;
+    if (tab.kind === 'side') window.SideChat?.dispose(tab);
     sleepTab(tab);
-    removeAgentHost(tab);
+    removePageHost(tab);
     const i = ts.tabs.indexOf(tab);
     if (i < 0) return;
     ts.tabs.splice(i, 1);
     if (tab.pane) { tab.pane.remove(); tab.pane = null; }
-    scheduleAgentSync();
+    schedulePageSync();
     if (!ts.tabs.length) {
       const outputs = makeTab(ts, { kind: 'outputs', title: tr('成果'), pinned: true });
       ts.active = outputs.id;
@@ -425,6 +428,7 @@
     tab.live = null;
     tab.sleeping = true;
     if (tab.pane) { tab.pane.remove(); tab.pane = null; }
+    removePageHost(tab);
   }
 
   // ---- Chrome ---------------------------------------------------------------
@@ -434,6 +438,8 @@
     if (!btn) return;
     const on = isOpen();
     btn.classList.toggle('active', on);
+    // A folded panel hides the page the AI is working in; say that there is one.
+    btn.classList.toggle('agent-live', !on && agentBusyThreads.has(state.threadId));
     btn.setAttribute('aria-pressed', on ? 'true' : 'false');
   }
 
@@ -446,6 +452,7 @@
     if (tab.kind === 'project') return 'folder';
     if (tab.kind === 'diff') return 'edit';
     if (tab.kind === 'url') return 'globe';
+    if (tab.kind === 'side') return 'sideChat';
     return fileKind(tab.path)[0];
   }
 
@@ -495,12 +502,15 @@
       endTabDrag(false);
       stripOwner = ts;
     }
-    const old = new Map([...strip.children].map((el) => [el.dataset.id, el]));
+    const old = new Map(stripTabs(strip).map((el) => [el.dataset.id, el]));
     const move = animate && !switched && !reduceMotion();
     const positions = move ? new Map([...old].map(([id, el]) => [id, el.getBoundingClientRect().left + strip.scrollLeft])) : null;
-    strip.style.setProperty('--tab-count', ts.tabs.length);
     const order = ts.tabs.map((tab) => {
-      const btn = old.get(tab.id) || createTabButton(ts, tab);
+      const known = old.get(tab.id);
+      const btn = known || createTabButton(ts, tab);
+      // Start a new tab at zero width before its neighbours are measured, so
+      // they make room by shrinking instead of jumping to their final places.
+      if (!known && move) enterTab(btn);
       old.delete(tab.id);
       const active = tab.id === ts.active;
       const sleeping = tab.sleeping && !tab.live;
@@ -511,13 +521,23 @@
       btn.setAttribute('aria-selected', String(active));
       btn.title = `${tab.title}${(tab.agent || tab.agentBound) ? tr('（AI 正在操作）') : ''}${sleeping ? tr('（已休眠，切换后重新加载）') : ''}`;
       btn.querySelector('.panel-tab-title').textContent = `${tab.title || tr('未命名')}${tab.textDraft ? ' •' : ''}`;
+      // Like a pinned tab in Safari: just the icon once there is anything beside it.
+      const compact = tab.pinned && ts.tabs.length > 1;
+      btn.classList.toggle('compact', compact);
+      btn.setAttribute('aria-label', btn.title);
       const close = btn.querySelector('.panel-tab-close');
-      close.hidden = tab.kind === 'outputs' && ts.tabs.length === 1;
+      close.hidden = compact || (tab.kind === 'outputs' && ts.tabs.length === 1);
       close.tabIndex = active ? 0 : -1;
       return btn;
     });
-    for (const btn of old.values()) btn.remove();
-    order.forEach((btn, i) => { if (strip.children[i] !== btn) strip.insertBefore(btn, strip.children[i] || null); });
+    for (const btn of old.values()) { if (move) leaveTab(btn); else btn.remove(); }
+    if (switched) strip.querySelectorAll('.panel-tab-ghost').forEach((ghost) => ghost.remove());
+    let at = strip.firstElementChild;
+    for (const btn of order) {
+      while (at?.classList.contains('panel-tab-ghost')) at = at.nextElementSibling;
+      if (at === btn) at = at.nextElementSibling;
+      else strip.insertBefore(btn, at);
+    }
     if (switched) strip.scrollLeft = ts.stripScroll || 0;
     if (positions) {
       for (const btn of order) {
@@ -532,6 +552,33 @@
     }
     updateTabEdges(strip);
     scheduleTabsReport();
+  }
+
+  const stripTabs = (strip) => [...strip.children].filter((el) => el.classList.contains('panel-tab'));
+
+  function enterTab(btn) {
+    if (reduceMotion() || btn.classList.contains('entering')) return;
+    btn.classList.add('entering');
+    btn.addEventListener('animationend', (e) => {
+      if (e.target !== btn) return;
+      btn.classList.remove('entering');
+      if (btn.classList.contains('active')) revealActiveTab();
+    });
+  }
+
+  /** The closed tab folds to nothing while the others grow into its place. */
+  function leaveTab(btn) {
+    const width = btn.offsetWidth;
+    btn._slide?.cancel();
+    btn.classList.replace('panel-tab', 'panel-tab-ghost');
+    btn.classList.remove('entering');
+    btn.setAttribute('aria-hidden', 'true');
+    btn.inert = true;
+    btn.removeAttribute('data-id');
+    btn.removeAttribute('role');
+    const done = () => { btn.remove(); revealActiveTab(); };
+    btn.animate([{ width: `${width}px`, opacity: 1 }, { width: '0px', opacity: 0 }],
+      { duration: 240, easing: 'cubic-bezier(.22,1,.36,1)', fill: 'forwards' }).finished.then(done, done);
   }
 
   function updateTabEdges(strip) {
@@ -563,7 +610,7 @@
     if (distance < 26) strip.scrollLeft -= Math.min(15, (26 - distance) / 2);
     else if (distance > box.width - 26) strip.scrollLeft += Math.min(15, (distance - box.width + 26) / 2);
     const center = distance + strip.scrollLeft - drag.grab + button.offsetWidth / 2;
-    const siblings = [...strip.children].filter((el) => el !== button);
+    const siblings = stripTabs(strip).filter((el) => el !== button);
     const to = siblings.filter((el) => el.dataset.pinned === 'true' || center > el.offsetLeft + el.offsetWidth / 2).length;
     const from = ts.tabs.indexOf(drag.tab);
     if (to !== from && from >= 0) {
@@ -650,20 +697,50 @@
   function animateNewTab(tab) {
     const strip = $('panel-tabstrip');
     const el = strip && strip.querySelector(`[data-id="${tab.id}"]`);
-    if (!el || reduceMotion()) return;
-    el.classList.add('entering');
-    el.addEventListener('animationend', () => el.classList.remove('entering'), { once: true });
+    if (el) enterTab(el);
+  }
+
+  function updateExpandButton() {
+    const btn = $('btn-browser-expand');
+    if (!btn) return;
+    const tab = activeTab();
+    const show = Boolean(tab && tab.kind === 'url' && tab.url);
+    btn.hidden = !show;
+    btn.disabled = !show;
+  }
+
+  function browserTabUrl(tab) {
+    try {
+      const live = tab && tab.live && tab.live.webview;
+      const current = live && typeof live.getURL === 'function' ? live.getURL() : '';
+      if (current && current !== 'about:blank') return current;
+    } catch (_) {}
+    return tab ? tab.url : '';
+  }
+
+  function openBrowserWindow(tab) {
+    if (!tab || tab.kind !== 'url') return;
+    const url = browserTabUrl(tab);
+    if (!url) return;
+    const open = api.browserWindow && api.browserWindow.open;
+    if (!open) {
+      toast(tr('无法打开独立窗口'), { kind: 'error' });
+      return;
+    }
+    Promise.resolve(open({
+      url, localPreview: Boolean(tab.localPreview), mobile: Boolean(tab.mobile)
+    })).catch((err) => toast(err && err.message ? err.message : tr('无法打开独立窗口'), { kind: 'error' }));
   }
 
   function renderBody() {
     const ts = threadState();
     const active = activeTab();
+    updateExpandButton();
     for (const other of state.threads.values()) {
       for (const tab of other.tabs) {
         if (!tab.pane) continue;
-        // Agent panes live in the dock: their viewport is never collapsed, and
-        // stage/off-stage is decided by syncAgentPanes().
-        if (tab.agent || tab.agentBound) continue;
+        // AI pages are parked, never collapsed; see syncPages().
+        if (isAgentTab(tab)) continue;
         const hidden = !(other === ts && tab === active);
         if (hidden && (tab.kind === 'outputs' || tab.kind === 'diff')) {
           sleepTab(tab);
@@ -673,7 +750,7 @@
         tab.pane.hidden = hidden;
       }
     }
-    scheduleAgentSync();
+    schedulePageSync();
     if (!active) return;
     const pane = paneFor(active);
     pane.hidden = false;
@@ -681,6 +758,7 @@
     else if (active.kind === 'project') renderProjectPane(active, pane);
     else if (active.kind === 'diff') renderDiffPane(active, pane);
     else if (active.kind === 'file') renderFilePane(active, pane);
+    else if (active.kind === 'side') window.SideChat?.render(active, pane);
     else if (active.kind === 'url') {
       renderUrlPane(active, pane);
       syncAnnotButton(active);
@@ -694,207 +772,236 @@
     pane?.querySelectorAll('.file-preview-media').forEach((media) => media.pause());
   }
 
-  // ---- Agent dock -----------------------------------------------------------
-  // The agent gets a stable desktop viewport, not the panel's current width.
-  // A 380px panel would make every site serve its mobile layout, and resizing
-  // the panel mid-task would reflow refs under the agent. 1280×800 keeps the
-  // page looking like a normal desktop browser.
+  // ---- Page hosts -----------------------------------------------------------
+  // Every web page lives in its own fixed host on <body>, laid over the panel
+  // (or, enlarged, over the whole window). Showing it somewhere else only moves
+  // the host: a <webview> that changes parent is torn down and reloaded, which
+  // lost the user's page and every ref the AI held whenever a tab was borrowed.
   //
-  // The panel shows that viewport in a smaller frame by resizing the <webview>
-  // while the main process pins the guest's CSS viewport through device
-  // metrics. CSS "transform: scale()" is deliberately not used: a scaled
-  // <webview> keeps its unscaled hit region, so clicks land in the wrong place
-  // and the guest can swallow pointer events outside the frame it appears to
-  // fill.
+  // An AI page keeps a 1280×800 desktop layout; a 380px panel would make every
+  // site serve its mobile layout. browser-viewport.js fits that layout into the
+  // frame. CSS "transform: scale()" is not used on a visible page: a scaled
+  // <webview> keeps its unscaled hit region, so clicks land in the wrong place.
   //
-  // A parked host stays inside the window as a small, faded thumbnail: a
-  // webview outside the window (or fully covered) is never composited, and one
-  // without a frame cannot be screenshotted.
+  // A parked AI host stays inside the window as a tiny, almost transparent
+  // thumbnail. A webview that is hidden, off screen or under filter: opacity(0)
+  // stops producing frames: timers based on requestAnimationFrame stall, clicks
+  // wait for an answer that never comes, and screenshots are empty.
   const AGENT_VIEW = { width: 1280, height: 800 };
   const AGENT_PARK = { width: 32, height: 20 };
-  let agentSyncFrame = 0;
-  let agentSyncTimer = 0;
-  const agentHosts = new Set();
-  let agentResizeObserver = null;
+  const pageHosts = new Map(); // tab id -> { host, tab }
+  let expandedId = '';
+  let pageSyncFrame = 0;
+  let pageSyncTimer = 0;
+  let pageSyncUntil = 0;
+  let pageResizeObserver = null;
 
-  function agentHostBox() {
+  const isAgentTab = (tab) => Boolean(tab && (tab.agent || tab.agentBound));
+
+  function pageHostBox() {
     const el = body();
-    const width = el && el.clientWidth;
-    const height = el && el.clientHeight;
-    if (!width || !height) return { width: AGENT_VIEW.width, height: AGENT_VIEW.height };
-    const scale = Math.min(width / AGENT_VIEW.width, height / AGENT_VIEW.height, 1);
-    return { width: Math.max(1, Math.round(AGENT_VIEW.width * scale)), height: Math.max(1, Math.round(AGENT_VIEW.height * scale)) };
+    return { width: (el && el.clientWidth) || AGENT_VIEW.width, height: (el && el.clientHeight) || AGENT_VIEW.height };
   }
 
-  // Keep the guest's CSS viewport at 1280×800 while the element is as large as
-  // the panel allows. The main process applies it as CDP device metrics: unlike
-  // webContents.setZoomFactor (a per-origin Chromium setting) this is per
-  // target, so opening another tab of the same site cannot reset it, and it
-  // leaves click coordinates in the same 1280×800 space the agent uses.
-  // Mobile mode is the exception; its phone viewport is the point of the mode.
-  function applyAgentViewport(tab) {
-    if (!tab || (!tab.agent && !tab.agentBound)) return;
-    const view = tab.live && tab.live.webview;
-    if (!view) return;
-    let guestId = 0;
-    try { guestId = view.getWebContentsId(); } catch (_) {}
-    if (!guestId) return;
-    const host = tab.pane && tab.pane.parentElement;
-    // clientWidth/Height are the layout box: a parked host's transform must
-    // not shrink the resolution of the page.
-    const width = Math.max(1, Math.round((host && host.clientWidth) || AGENT_VIEW.width));
-    const height = Math.max(1, Math.round((host && host.clientHeight) || AGENT_VIEW.height));
-    const dpr = window.devicePixelRatio || 1;
-    const key = `${width}x${height}@${dpr}:${tab.mobile ? 'm' : 'd'}`;
-    if (tab._agentViewportKey === key) return;
-    tab._agentViewportKey = key;
-    Promise.resolve(api.browserAgent?.viewport?.({
-      threadId: tab.threadId || '',
-      tabId: tab.id,
-      guestId,
-      width,
-      height,
-      dpr,
-      mobile: Boolean(tab.mobile)
-    })).then((ok) => {
-      // A guest that is not attached yet answers false; ask again next sync.
-      if (ok === false) tab._agentViewportKey = '';
-    }).catch(() => { tab._agentViewportKey = ''; });
+  function sizeHost(host, { width, height }) {
+    host.style.width = `${Math.max(1, Math.round(width))}px`;
+    host.style.height = `${Math.max(1, Math.round(height))}px`;
   }
 
-  function agentHost(tab) {
-    const id = `agent-host-${tab.id}`;
-    let host = document.getElementById(id);
-    if (host) return host;
-    host = h('div.agent-browser-host', { id, 'data-tab': tab.id });
-    const box = agentHostBox();
-    host.style.width = `${box.width}px`;
-    host.style.height = `${box.height}px`;
+  function pageHost(tab) {
+    const known = pageHosts.get(tab.id);
+    if (known) return known.host;
+    const host = h('div.browser-host', { id: `browser-host-${tab.id}`, 'data-tab': tab.id });
+    sizeHost(host, pageHostBox());
     document.body.appendChild(host);
-    agentHosts.add(host);
-    if (agentHosts.size === 1) {
+    pageHosts.set(tab.id, { host, tab });
+    if (pageHosts.size === 1) {
       if (window.ResizeObserver) {
-        agentResizeObserver = new ResizeObserver(queueAgentSync);
-        agentResizeObserver.observe(body());
+        pageResizeObserver = new ResizeObserver(queuePageSync);
+        pageResizeObserver.observe(body());
       }
-      window.addEventListener('resize', queueAgentSync);
+      window.addEventListener('resize', queuePageSync);
     }
     return host;
   }
 
-  function removeAgentHost(tab) {
-    const host = document.getElementById(`agent-host-${tab.id}`);
-    if (!host) return;
-    host.remove();
-    agentHosts.delete(host);
-    if (agentHosts.size) return;
-    agentResizeObserver?.disconnect();
-    agentResizeObserver = null;
-    window.removeEventListener('resize', queueAgentSync);
-    cancelAnimationFrame(agentSyncFrame);
-    agentSyncFrame = 0;
-    clearTimeout(agentSyncTimer);
+  function removePageHost(tab) {
+    const known = pageHosts.get(tab.id);
+    if (!known) return;
+    known.host.remove();
+    pageHosts.delete(tab.id);
+    if (expandedId === tab.id) expandedId = '';
+    if (pageHosts.size) return;
+    pageResizeObserver?.disconnect();
+    pageResizeObserver = null;
+    window.removeEventListener('resize', queuePageSync);
+    cancelAnimationFrame(pageSyncFrame);
+    pageSyncFrame = 0;
+    clearTimeout(pageSyncTimer);
   }
 
-  function parkAgentHost(host) {
+  function parkPage(host, tab) {
+    host.hidden = false;
     host.classList.remove('on-stage');
-    // Keep the page's own size and viewport; only move it out of the way. The
-    // thumbnail stays visible so Chromium keeps producing frames for
-    // screenshots while the user reads another tab.
     const width = host.offsetWidth || AGENT_VIEW.width;
     const height = host.offsetHeight || AGENT_VIEW.height;
     const scale = Math.min(1, AGENT_PARK.width / width, AGENT_PARK.height / height);
-    const shownW = Math.min(AGENT_PARK.width, Math.round(width * scale));
-    const shownH = Math.min(AGENT_PARK.height, Math.round(height * scale));
-    host.style.left = `${Math.max(0, window.innerWidth - shownW - 2)}px`;
-    host.style.top = `${Math.max(0, window.innerHeight - shownH - 2)}px`;
+    host.style.left = `${Math.max(0, window.innerWidth - Math.round(width * scale) - 2)}px`;
+    host.style.top = `${Math.max(0, window.innerHeight - Math.round(height * scale) - 2)}px`;
     host.style.transform = `scale(${scale})`;
-    host.style.transformOrigin = '0 0';
-    host.style.clipPath = 'none';
-    host.style.opacity = '0.06';
-    host.style.zIndex = '50';
+    tab.live?.viewport?.layout();
   }
 
-  function stageAgentHost(host, tab) {
-    const box = body().getBoundingClientRect();
-    if (!box.width || !box.height) { parkAgentHost(host); return; }
-    // The frame never grows past the panel body: a host that overhangs the
-    // panel would take clicks meant for the conversation. A very narrow panel
-    // just gets a small page; the viewport stays 1280×800 regardless.
-    const fit = Math.min(box.width / AGENT_VIEW.width, box.height / AGENT_VIEW.height, 1);
-    const width = Math.max(1, Math.round(AGENT_VIEW.width * fit));
-    const height = Math.max(1, Math.round(AGENT_VIEW.height * (width / AGENT_VIEW.width)));
+  function stagePage(host, tab, box) {
+    host.hidden = false;
     host.classList.add('on-stage');
-    host.style.left = `${Math.round(box.left + (box.width - width) / 2)}px`;
-    host.style.top = `${Math.round(box.top + (box.height - height) / 2)}px`;
-    host.style.width = `${width}px`;
-    host.style.height = `${height}px`;
-    host.style.transform = 'none';
-    host.style.transformOrigin = '0 0';
-    host.style.clipPath = 'none';
-    host.style.opacity = '1';
-    host.style.zIndex = '';
-    applyAgentViewport(tab);
+    host.style.left = `${Math.round(box.left)}px`;
+    host.style.top = `${Math.round(box.top)}px`;
+    host.style.transform = '';
+    sizeHost(host, box);
+    tab.live?.viewport?.layout();
   }
 
-  function queueAgentSync() {
-    if (!agentHosts.size || agentSyncFrame) return;
-    agentSyncFrame = requestAnimationFrame(() => {
-      agentSyncFrame = 0;
-      syncAgentPanes();
+  function queuePageSync() {
+    if (!pageHosts.size || pageSyncFrame) return;
+    pageSyncFrame = requestAnimationFrame(() => {
+      pageSyncFrame = 0;
+      syncPages();
+      if (performance.now() < pageSyncUntil) queuePageSync();
     });
   }
 
-  function scheduleAgentSync() {
-    if (!agentHosts.size) return;
-    // Run once now so a panel toggle never depends on a throttled timer, then
-    // again after the open/close animation settles the body's box.
-    syncAgentPanes();
-    queueAgentSync();
-    clearTimeout(agentSyncTimer);
-    agentSyncTimer = setTimeout(syncAgentPanes, 360);
+  function schedulePageSync() {
+    if (!pageHosts.size) return;
+    // Once now, so a panel toggle never depends on a throttled timer; then along
+    // with the panel's open/close animation, and once more after it settled.
+    syncPages();
+    pageSyncUntil = performance.now() + 400;
+    queuePageSync();
+    clearTimeout(pageSyncTimer);
+    pageSyncTimer = setTimeout(syncPages, 420);
   }
 
-  function syncAgentPanes() {
-    let stage = null;
-    // While the user types, the agent's page stays parked in the background:
-    // bringing it on stage would cover the conversation mid-keystroke.
-    if (isOpen() && !typingTarget()) {
-      for (const ts of state.threads.values()) {
-        const tab = ts.tabs.find((t) => t.id === ts.active);
-        if (tab && (tab.agent || tab.agentBound) && tab.pane && tab.threadId === state.threadId) { stage = tab; break; }
-      }
+  function syncPages() {
+    const active = isOpen() ? activeTab() : null;
+    const stage = active && active.kind === 'url' && active.pane ? active : null;
+    if (expandedId && expandedId !== stage?.id) {
+      const previous = pageHosts.get(expandedId)?.tab;
+      const follow = previous?.agent && stage?.agent && previous.threadId === stage.threadId;
+      setExpanded(follow ? stage : null);
     }
-    for (const ts of state.threads.values()) {
-      for (const tab of ts.tabs) {
-        if (!tab.agent && !tab.agentBound) continue;
-        const host = document.getElementById(`agent-host-${tab.id}`);
-        if (!host) continue;
-        if (!tab.pane) { removeAgentHost(tab); continue; }
-        if (tab === stage) stageAgentHost(host, tab); else parkAgentHost(host);
-      }
+    for (const { host, tab } of [...pageHosts.values()]) {
+      if (!tab.pane) { removePageHost(tab); continue; }
+      host.classList.toggle('agent-browser-host', isAgentTab(tab));
+      tab.pane.classList.toggle('mobile-mode', Boolean(tab.mobile) && !isAgentTab(tab));
+      const box = tab !== stage ? null
+        : tab.id === expandedId ? { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight }
+        : body().getBoundingClientRect();
+      if (box && box.width && box.height) stagePage(host, tab, box);
+      else if (isAgentTab(tab)) parkPage(host, tab);
+      else { host.hidden = true; host.classList.remove('on-stage'); }
     }
+  }
+
+  /** Enlarge a page over the whole window, or fold it back with null. */
+  function setExpanded(tab) {
+    const previous = pageHosts.get(expandedId);
+    expandedId = tab ? tab.id : '';
+    if (previous && previous.tab !== tab) {
+      previous.host.classList.remove('expanded');
+      sizeHost(previous.host, pageHostBox());
+      previous.tab.live?.viewport?.use('default');
+    }
+    if (!tab) return;
+    // The composer is covered now; keystrokes must not keep going there.
+    if (!previous) {
+      document.activeElement?.blur?.();
+      lastUserFocus = null;
+    }
+    pageHost(tab).classList.add('expanded');
+    tab.live?.viewport?.use('expanded');
+  }
+
+  function toggleExpanded(tab) {
+    if (!tab || tab.kind !== 'url' || !tab.url || !tab.pane) return;
+    setExpanded(expandedId === tab.id ? null : tab);
+    schedulePageSync();
   }
 
   function paneFor(tab) {
     if (!tab.pane) {
       tab.pane = h('div.panel-pane', { 'data-kind': tab.kind });
-      ((tab.agent || tab.agentBound) ? agentHost(tab) : body()).appendChild(tab.pane);
-    }
-    // A user tab that the agent takes over moves into the dock too: it needs
-    // the stable desktop viewport even when the panel shows a different tab.
-    if ((tab.agent || tab.agentBound) && tab.pane.parentElement !== agentHost(tab)) {
-      const host = agentHost(tab);
-      const box = agentHostBox();
-      host.style.width = `${box.width}px`;
-      host.style.height = `${box.height}px`;
-      host.appendChild(tab.pane);
-      applyAgentViewport(tab);
-    } else if (!tab.agent && !tab.agentBound && tab.pane.parentElement !== body()) {
-      // Released back to the user: the pane leaves the agent dock.
-      body().appendChild(tab.pane);
+      (tab.kind === 'url' ? pageHost(tab) : body()).appendChild(tab.pane);
     }
     return tab.pane;
+  }
+
+  // ---- What the AI is doing on a page ----------------------------------------
+
+  function activityText({ action, name }) {
+    switch (action) {
+      case 'click': return name ? tr('正在点击「{0}」', [name]) : tr('正在点击页面');
+      case 'hover': return name ? tr('正在查看「{0}」', [name]) : tr('正在移动指针');
+      case 'type': return tr('正在输入文字');
+      case 'press': return tr('正在按 {0} 键', [name || 'Enter']);
+      case 'scroll': return tr('正在滚动页面');
+      case 'select': return tr('正在选择选项');
+      case 'wait': return tr('正在等待页面');
+      case 'read': return tr('正在阅读页面');
+      case 'screenshot': return tr('正在截图');
+      case 'open': return tr('正在打开 {0}', [name || '']);
+      default: return tr('正在操作网页');
+    }
+  }
+
+  function showActivity({ threadId, tabId, action, name, x, y } = {}) {
+    const tab = state.threads.get(threadId)?.tabs.find((t) => t.id === tabId);
+    const live = tab?.live;
+    if (!live?.activity) return;
+    live.activity.querySelector('span').textContent = `AI ${activityText({ action, name })}`;
+    live.activity.classList.add('show');
+    hideActivity(tab, 6000);
+    if (typeof x !== 'number' || typeof y !== 'number') return;
+    const { cursor, holder } = live;
+    cursor.style.color = cursorColor(threadId);
+    live.point = { x, y };
+    const at = placeCursor(live);
+    if (!at) return;
+    cursor.classList.add('show');
+    cursor.classList.remove('press');
+    if (action === 'click') { void cursor.offsetWidth; cursor.classList.add('press'); }
+    // Follow the AI when it works outside the part the user zoomed in on.
+    const hiddenPoint = at.x < holder.scrollLeft || at.x > holder.scrollLeft + holder.clientWidth ||
+      at.y < holder.scrollTop || at.y > holder.scrollTop + holder.clientHeight;
+    if (live.viewport.frame?.cropped && hiddenPoint && !holder.querySelector('.panning')) {
+      holder.scrollTo({ left: at.x - holder.clientWidth / 2, top: at.y - holder.clientHeight / 2, behavior: reduceMotion() ? 'instant' : 'smooth' });
+    }
+  }
+
+  // Also after every zoom: a cursor left at its old place beyond the page would
+  // stretch the holder's scroll area.
+  function placeCursor(live) {
+    const at = live?.point && live.viewport.locate(live.point.x, live.point.y);
+    const { viewWidth, viewHeight } = live.viewport.frame || {};
+    if (!at) return null;
+    if (live.point.x > viewWidth || live.point.y > viewHeight) {
+      live.point = null;
+      live.cursor.classList.remove('show');
+      return null;
+    }
+    live.cursor.style.left = `${at.x}px`;
+    live.cursor.style.top = `${at.y}px`;
+    return at;
+  }
+
+  function hideActivity(tab, delay) {
+    const live = tab.live;
+    if (!live?.activity) return;
+    clearTimeout(live.activityTimer);
+    live.activityTimer = setTimeout(() => {
+      live.activity.classList.remove('show');
+      live.cursor.classList.remove('show', 'press');
+    }, delay);
   }
 
   // ---- Outputs list ---------------------------------------------------------
@@ -902,6 +1009,7 @@
   function renderOutputsPane(pane) {
     pane.innerHTML = '';
     const list = state.view?.displayOutputs || state.view?.outputs || [];
+    if (list.length) window.OutputList?.refresh?.(state.view);
     if (!list.length) {
       pane.appendChild(h('div.panel-empty', null,
         h('div.panel-empty-icon', { html: icon('file') }),
@@ -1388,12 +1496,17 @@
     try {
       await view.executeJavaScript('window.__cocodeAnnot.captureMode(true)', true);
       const wr = view.getBoundingClientRect();
+      const clip = tab.live.holder.getBoundingClientRect();
+      const scale = tab.live.viewport.frame?.scale || 1;
+      const left = Math.max(clip.left, wr.left + rect.x * scale);
+      const top = Math.max(clip.top, wr.top + rect.y * scale);
       const area = {
-        x: Math.round(wr.left + (view.clientLeft || 0) + rect.x),
-        y: Math.round(wr.top + (view.clientTop || 0) + rect.y),
-        width: Math.round(rect.width),
-        height: Math.round(rect.height)
+        x: Math.round(left),
+        y: Math.round(top),
+        width: Math.round(Math.min(clip.right, wr.left + (rect.x + rect.width) * scale) - left),
+        height: Math.round(Math.min(clip.bottom, wr.top + (rect.y + rect.height) * scale) - top)
       };
+      if (area.width < 1 || area.height < 1) return;
       const shot = await api.preview.capture(area, {
         threadId: (window.App && window.App.activeThreadId && window.App.activeThreadId()) || '',
         file: tab.url,
@@ -1471,6 +1584,29 @@
     } catch (_) {}
   }
 
+  // cua.default (Cua Driver 0.73.7, MIT). Match the native overlay's
+  // session_fill_rgba so the same conversation keeps its pointer colour.
+  function cursorColor(id) {
+    if (!id || id === 'default') return '#5ec0e8';
+    const palette = ['#b284ff', '#f784aa', '#60daae', '#f4b242', '#4ccce0', '#dd71ec', '#e85262', '#b8dc36', '#507eec'];
+    const suffix = id.split(/[-_.]/).pop();
+    if (/^\d+$/.test(suffix) && Number(suffix) > 0) return palette[(Number(suffix) - 1) % palette.length];
+    if (/^[a-z]$/i.test(suffix)) return palette[(suffix.toLowerCase().charCodeAt(0) - 97) % palette.length];
+    let hash = 2166136261;
+    for (const c of id) hash = Math.imul(hash ^ c.codePointAt(0), 16777619) >>> 0;
+    return palette[hash % palette.length];
+  }
+
+  const VIEW_ICONS = {
+    size: '<svg viewBox="0 0 24 24"><path d="M4 9V5a1 1 0 0 1 1-1h4M20 15v4a1 1 0 0 1-1 1h-4M8 12h8M12 8v8"/></svg>',
+    collapse: '<svg viewBox="0 0 24 24"><path d="M10 4v6H4M14 20v-6h6M10 10 4 4M14 14l6 6"/></svg>',
+    cursor: `<svg viewBox="0 0 128 128" width="42" height="42" stroke-linejoin="round" stroke-linecap="round">
+      <path class="cursor-rays" d="M35 20l-1-9M27 25l-8-6M25 34H15" fill="none" stroke="currentColor" stroke-width="5"/>
+      <path transform="rotate(20 55 30)" d="M55 30C48 28 42 33 43 41L64 98C67 106 73 106 77 99L86 79C88 75 91 72 95 70L108 63C115 59 114 53 107 50Z"
+        fill="currentColor" stroke="white" stroke-width="5"/>
+    </svg>`
+  };
+
   function renderUrlPane(tab, pane) {
     if (tab.live) return;
     pane.innerHTML = '';
@@ -1487,7 +1623,9 @@
     const mobile = h('button.mini-btn', { type: 'button', title: tr('请求移动端网页'), html: icon('phone') });
     const inspect = h('button.mini-btn.browser-inspect', { type: 'button', title: tr('网页开发者工具'), 'aria-label': tr('网页开发者工具'), html: icon('terminal'), disabled: true });
     const ext = h('button.mini-btn', { type: 'button', title: tr('用默认浏览器打开'), html: icon('globe') });
-    bar.append(back, fwd, reload, addr, annotBtn, mobile, inspect, ext);
+    const sizeBtn = h('button.mini-btn.browser-size', { type: 'button', title: tr('缩放与网页比例'), 'aria-label': tr('缩放与网页比例'), 'aria-expanded': 'false', html: VIEW_ICONS.size });
+    const detach = h('button.mini-btn.browser-detach', { type: 'button', title: tr('在独立窗口打开'), 'aria-label': tr('在独立窗口打开'), html: icon('windows'), onclick: () => openBrowserWindow(tab) });
+    const collapse = h('button.mini-btn.browser-collapse', { type: 'button', title: tr('退出放大'), 'aria-label': tr('退出放大'), html: VIEW_ICONS.collapse, onclick: () => toggleExpanded(tab) });
     const holder = h('div.panel-webview-holder');
 
     const view = document.createElement('webview');
@@ -1511,12 +1649,31 @@
     phoneBody.appendChild(phoneScreen);
     phone.appendChild(phoneBody);
     holder.appendChild(phone);
-    // The agent's page is shown at exactly its 1280×800 viewport: an address
-    // bar would take height from the frame and skew the ratio. Navigation for
-    // an AI tab belongs to the agent (or to a page of the user's own).
-    if (tab.agent || tab.agentBound) bar.hidden = true;
-    pane.append(bar, holder);
-    tab.live = { webview: view, history: [tab.url], index: 0, ready: false, annotBtn };
+    const viewport = window.BrowserViewport.create({
+      h, tr, holder, view,
+      fixedView: () => isAgentTab(tab) ? AGENT_VIEW : null,
+      suspended: () => (!tab.url || Boolean(tab.mobile)) && !isAgentTab(tab),
+      forceFit: () => Boolean(tab.capturing) || !pageHosts.get(tab.id)?.host.classList.contains('on-stage'),
+      onLayout: () => placeCursor(tab.live),
+      report: (payload) => {
+        const guestId = guestIdOf(tab);
+        if (!guestId || !api.browserAgent?.viewport) return false;
+        return api.browserAgent.viewport({ guestId, ...payload });
+      }
+    });
+    const cursor = h('div.browser-agent-cursor', { 'aria-hidden': 'true', html: VIEW_ICONS.cursor });
+    const activity = h('div.browser-activity', { role: 'status' }, h('i'), h('span'));
+    holder.append(cursor);
+    bar.append(back, fwd, reload, addr, viewport.bar, annotBtn, mobile, inspect, ext, sizeBtn, detach, collapse);
+    pane.append(bar, holder, activity);
+    tab.live = { webview: view, history: [tab.url], index: 0, ready: false, annotBtn, holder, viewport, cursor, activity };
+    if (expandedId === tab.id) viewport.use('expanded');
+    sizeBtn.addEventListener('click', () => {
+      const shown = bar.classList.toggle('show-view');
+      sizeBtn.classList.toggle('active', shown);
+      sizeBtn.setAttribute('aria-expanded', String(shown));
+      viewport.layout();
+    });
     tab.sleeping = false;
 
     const start = h('div.browser-start');
@@ -1552,6 +1709,9 @@
       ext.hidden = isLocalPreviewUrl(tab.url);
       ext.disabled = empty;
       inspect.disabled = empty || !tab.live?.ready;
+      sizeBtn.disabled = empty;
+      viewport.layout();
+      updateExpandButton();
       if (empty) renderRecent();
       syncAnnotButton(tab);
     };
@@ -1675,11 +1835,11 @@
     // Phone preview is an explicit, per-tab developer mode. Switch the UA
     // before reloading so the server can return its mobile layout.
     const applyMode = () => {
-      pane.classList.toggle('mobile-mode', Boolean(tab.mobile));
+      pane.classList.toggle('mobile-mode', Boolean(tab.mobile) && !isAgentTab(tab));
       mobile.classList.toggle('active', Boolean(tab.mobile));
       mobile.title = tab.mobile ? tr('请求桌面网页') : tr('请求移动端网页');
       mobile.setAttribute('aria-pressed', tab.mobile ? 'true' : 'false');
-      applyAgentViewport(tab);
+      viewport.layout();
     };
     mobile.addEventListener('click', async () => {
       const enabled = tab.mobile = !tab.mobile;
@@ -1705,6 +1865,10 @@
       syncNav();
       syncAnnotButton(tab);
       applyAnnotMode(tab, view);
+      // Queue the override before announcing a guest to the agent.
+      viewport.invalidate();
+      applyMode();
+      showStart();
       if ((tab.agent || tab.agentBound) && tab.threadId) {
         let guestId = 0;
         try { guestId = view.getWebContentsId(); } catch (_) {}
@@ -1731,11 +1895,6 @@
           if (tab.url) view.reload();
         }
       } catch (_) {}
-      // A navigation may rebuild the renderer; ask for the viewport again so
-      // the page cannot fall back to the frame's own 800×500 size.
-      tab._agentViewportKey = '';
-      applyMode();
-      showStart();
     });
     applyMode();
     const bindAddress = (input) => {
@@ -1780,7 +1939,7 @@
       }
       tab.title = hostOf(e.url);
       tab.loadFailed = false;
-      addr.value = e.url;
+      if (document.activeElement !== addr) addr.value = e.url;
       rememberSite(e.url);
       showStart();
       syncNav();
@@ -1792,7 +1951,7 @@
       if (!e.isMainFrame || tab.live?.webview !== view) return;
       tab.url = e.url;
       tab.live.ready = true;
-      addr.value = e.url;
+      if (document.activeElement !== addr) addr.value = e.url;
       rememberSite(e.url);
       syncAnnotButton(tab);
       syncNav();
@@ -1870,7 +2029,7 @@
     const tab = activeTab();
     if (tab?.pane && !tab.pane.classList.contains('fp-embedded-host')) tab.pane.scrollTop = tab.scroll || 0;
     enforceBudget();
-    scheduleAgentSync();
+    schedulePageSync();
   }
 
   function close() {
@@ -1880,7 +2039,7 @@
     state.wantOpen = false;
     persistOpen(false);
     updateToggleButton();
-    scheduleAgentSync();
+    schedulePageSync();
   }
 
   function toggle() {
@@ -1917,6 +2076,25 @@
     ts.active = tab.id;
     tab.lastActive = Date.now();
     show();
+  }
+
+  function openSideChat({ sideChatId, title } = {}) {
+    if (!sideChatId) return null;
+    const ts = threadState();
+    const prev = activeTab();
+    let tab = ts.tabs.find((item) => item.kind === 'side' && item.sideChatId === sideChatId);
+    const created = !tab;
+    if (!tab) {
+      const count = ts.tabs.filter((item) => item.kind === 'side').length + 1;
+      const base = title || tr('侧边聊天');
+      tab = makeTab(ts, { kind: 'side', title: count > 1 ? `${base} ${count}` : base, sideChatId });
+    }
+    if (prev && prev.id !== tab.id) captureScroll(prev);
+    ts.active = tab.id;
+    tab.lastActive = Date.now();
+    show();
+    if (created) animateNewTab(tab);
+    return tab;
   }
 
   function openDiff(view, turn) {
@@ -2010,6 +2188,8 @@
   // normal user tab, and its renderer is no longer pinned. AI tabs (tab.agent)
   // are left untouched; the main process owns their lifecycle.
   function releaseThreadBounds(threadId) {
+    clearTimeout(releaseTimers.get(threadId));
+    releaseTimers.delete(threadId);
     const ts = state.threads.get(threadId);
     if (!ts) return;
     let changed = false;
@@ -2017,24 +2197,29 @@
       if (!tab.agentBound || tab.agent) continue;
       tab.agentBound = false;
       tab.keepAlive = false;
-      tab._agentViewportKey = '';
       changed = true;
-      if (!isOpen()) {
-        sleepTab(tab);
-      } else if (tab.pane && tab.pane.parentElement !== body()) {
-        body().appendChild(tab.pane);
-        tab.pane.hidden = true;
-      }
-      removeAgentHost(tab);
+      if (!isOpen()) sleepTab(tab);
     }
     if (!changed) return;
     if (isOpen() && state.threadId === threadId) renderBody();
     else renderTabStrip();
     enforceBudget();
+    schedulePageSync();
+  }
+
+  // Between two tool calls the model is thinking, not finished. Giving the tab
+  // back after every call reflowed (or unloaded) the page under the AI's refs.
+  // The turn's end releases it; this is only the fallback for a lost event.
+  const RELEASE_IDLE = 3 * 60 * 1000;
+  const releaseTimers = new Map();
+  function holdThreadBounds(threadId, busy) {
+    clearTimeout(releaseTimers.get(threadId));
+    if (busy) releaseTimers.delete(threadId);
+    else releaseTimers.set(threadId, setTimeout(() => releaseThreadBounds(threadId), RELEASE_IDLE));
   }
 
   function typingTarget(el = document.activeElement) {
-    if (!el || !el.tagName || el.closest?.('.agent-browser-host')) return false;
+    if (!el || !el.tagName) return false;
     if (el.tagName === 'TEXTAREA') return true;
     if (el.tagName === 'INPUT') {
       const type = String(el.type || 'text').toLowerCase();
@@ -2051,6 +2236,28 @@
   let legacyAgentBusy = 0;
   const agentBusyThreads = new Map(); // threadId -> busy (main sends the aggregate state)
   let lastUserFocus = null;
+  const INPUT_PAUSE = 1200;
+  let quietAfter = 0;
+  let composing = null;
+
+  // Report only a delay to the browser agent. Focus alone can last hours,
+  // while a pause to pick an IME candidate is still part of the same edit.
+  function browserInputDelay() {
+    if (composing?.isConnected && composing === document.activeElement) return INPUT_PAUSE;
+    return Math.max(0, Math.ceil(quietAfter - performance.now()));
+  }
+  function noteEditing(e) {
+    if (!typingTarget(e.target)) return;
+    quietAfter = performance.now() + INPUT_PAUSE;
+    if (e.type === 'compositionstart' || e.isComposing) composing = e.target;
+    if (e.type === 'compositionend' || e.type === 'focusout') composing = null;
+  }
+  for (const type of ['keydown', 'beforeinput', 'input', 'compositionstart', 'compositionend']) {
+    document.addEventListener(type, noteEditing, true);
+  }
+  document.addEventListener('focusout', (e) => {
+    if (e.target === composing) noteEditing(e);
+  }, true);
   function updateAgentBusy() {
     let total = legacyAgentBusy;
     for (const n of agentBusyThreads.values()) total += n;
@@ -2058,31 +2265,40 @@
   }
   document.addEventListener('focusin', (e) => {
     const el = e.target;
-    if (!el || el.closest?.('.agent-browser-host')) return;
-    lastUserFocus = { el, start: el.selectionStart, end: el.selectionEnd };
+    // A page may have been focused by the AI's own click. When it was the user,
+    // the main process says so (browserAgentUserInput).
+    if (!el || el.tagName === 'WEBVIEW') return;
+    if (el !== lastUserFocus) noteEditing(e);
+    lastUserFocus = typingTarget(el) ? el : null;
   }, true);
   document.addEventListener('pointerdown', (e) => {
-    if (e.target?.closest?.('.agent-browser-host')) lastUserFocus = null;
+    if (e.target !== lastUserFocus) lastUserFocus = null;
   }, true);
-
   function restoreUserFocus() {
-    const saved = lastUserFocus;
-    const el = saved && saved.el;
+    const el = lastUserFocus;
+    const current = document.activeElement;
+    if (current?.tagName !== 'WEBVIEW') return false;
     if (!el || !el.isConnected || !typingTarget(el)) return false;
+    // Text controls retain the *latest* selection on blur. Replaying the
+    // selection from focusin rewinds every edit made since the field opened.
     el.focus({ preventScroll: true });
-    try {
-      if (typeof saved.start === 'number' && typeof el.setSelectionRange === 'function') {
-        el.setSelectionRange(saved.start, saved.end);
-      }
-    } catch (_) {}
     return true;
   }
 
   function guardAgentFocus(view) {
     view.addEventListener('focus', () => {
       if (!agentBusy) return;
-      setTimeout(() => { if (agentBusy) restoreUserFocus(); }, 0);
+      setTimeout(() => { if (agentBusy) restoreUserFocus(); }, 20);
     });
+  }
+
+  // While the panel only shows the outputs list, a start page or another AI
+  // page, the AI's page may take the stage. A page or file the user is reading
+  // stays where it is.
+  function followsAgent(ts) {
+    const tab = ts.tabs.find((t) => t.id === ts.active);
+    if (tab?.pane?.contains(document.activeElement) && typingTarget()) return false;
+    return !isOpen() || !tab || tab.kind === 'outputs' || (tab.kind === 'url' && (tab.agent || !tab.url));
   }
 
   /**
@@ -2142,27 +2358,24 @@
       pane.hidden = false;
       renderUrlPane(tab, pane);
     }
-    // Do not move the user's view: the agent's tab runs in the background. A
-    // folded panel still remembers it, so opening the panel shows the work.
-    if (!isOpen() || ts.active === tab.id) ts.active = tab.id;
-    if (!typingTarget()) {
-      if (state.threadId === threadId) {
-        renderTabStrip();
-        revealActiveTab();
-        if (isOpen()) renderBody();
-      }
+    // A folded panel remembers the page too, so opening it shows the work.
+    if (followsAgent(ts)) ts.active = tab.id;
+    if (state.threadId === threadId) {
+      renderTabStrip(isOpen());
+      revealActiveTab();
+      if (isOpen()) renderBody();
     }
     // A reused tab may already be loaded; dom-ready will not fire again.
     try {
       const view = tab.live && tab.live.webview;
-      const guestId = view && view.getWebContentsId();
+      const guestId = tab.live?.ready && view && view.getWebContentsId();
       if (guestId) {
         api.browserAgent?.ready?.({
           threadId, tabId: tab.id, requestId, guestId, url: tab.url, title: tab.title
         }).catch(() => {});
       }
     } catch (_) {}
-    scheduleAgentSync();
+    schedulePageSync();
     reportAgentTabsNow();
   }
 
@@ -2213,6 +2426,7 @@
         if (tab.textDraft) parkedTextDrafts.set(tab.path, tab.textDraft);
         sleepTab(tab);
         tab.pane?.remove();
+        removePageHost(tab);
       }
       state.threads.delete(draftKey);
       draftKey = Symbol('draft');
@@ -2257,6 +2471,17 @@
   document.addEventListener('DOMContentLoaded', () => {
     const newTab = $('btn-new-tab');
     if (newTab) newTab.addEventListener('click', () => openBrowser(''));
+    const expandBtn = $('btn-browser-expand');
+    if (expandBtn) {
+      expandBtn.innerHTML = icon('expand');
+      expandBtn.addEventListener('click', () => toggleExpanded(activeTab()));
+    }
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || !expandedId || e.isComposing || document.querySelector('.file-preview:not(.embedded)')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      toggleExpanded(pageHosts.get(expandedId)?.tab);
+    }, true);
     const strip = $('panel-tabstrip');
     if (strip) bindTabStrip(strip);
     let open = false;
@@ -2281,7 +2506,7 @@
   });
 
   api.on.browserAgentOpen?.((payload) => openAgentTab(payload || {}));
-  api.on.browserAgentActivate?.(({ threadId, tabId } = {}) => {
+  api.on.browserAgentActivate?.(({ threadId, tabId, background } = {}) => {
     const ts = state.threads.get(threadId);
     const tab = ts && ts.tabs.find((t) => t.id === tabId && t.kind === 'url');
     if (!tab) return;
@@ -2293,30 +2518,51 @@
     const pane = paneFor(tab);
     pane.hidden = false;
     if (!tab.live) renderUrlPane(tab, pane);
-    if (!isOpen() || ts.active === tab.id) ts.active = tab.id;
-    if (!typingTarget()) {
-      if (state.threadId === threadId) { renderTabStrip(); revealActiveTab(); renderBody(); }
+    if (!background && followsAgent(ts)) ts.active = tab.id;
+    if (state.threadId === threadId) {
+      renderTabStrip();
+      revealActiveTab();
+      if (isOpen()) renderBody();
     }
-    scheduleAgentSync();
+    schedulePageSync();
     reportAgentTabsNow();
   });
-  api.on.browserAgentBusy?.(({ threadId, busy } = {}) => {
+  api.on.browserAgentBusy?.(({ threadId, busy, release } = {}) => {
     if (threadId) {
       // Main sends the thread's aggregate busy state, so one busy unit per thread.
       if (busy) agentBusyThreads.set(threadId, 1);
-      else {
-        agentBusyThreads.delete(threadId);
-        releaseThreadBounds(threadId);
-      }
+      else agentBusyThreads.delete(threadId);
+      if (release) releaseThreadBounds(threadId);
+      else holdThreadBounds(threadId, busy);
+      if (!busy) for (const tab of state.threads.get(threadId)?.tabs || []) hideActivity(tab, 1600);
     } else {
       // Legacy calls without a thread keep the old counter behavior.
       legacyAgentBusy = Math.max(0, legacyAgentBusy + (busy ? 1 : -1));
     }
     updateAgentBusy();
+    updateToggleButton();
     if (!agentBusy) setTimeout(restoreUserFocus, 0);
   });
-  api.on.browserAgentRefocus?.(() => {
-    if (agentBusy) setTimeout(restoreUserFocus, 0);
+  api.on.browserAgentActivity?.((payload) => showActivity(payload));
+  // The user pressed inside a page: the keyboard belongs there from now on.
+  api.on.browserAgentUserInput?.(() => { lastUserFocus = null; });
+  // capturePage only sees what is on screen: show the whole page for one shot.
+  api.on.browserAgentCapture?.(({ guestId, active } = {}) => {
+    for (const { tab } of pageHosts.values()) {
+      if (guestIdOf(tab) !== guestId || !tab.live) continue;
+      const { holder, viewport } = tab.live;
+      if (active) tab.capturing = { left: holder.scrollLeft, top: holder.scrollTop };
+      const back = tab.capturing;
+      if (!active) tab.capturing = null;
+      viewport.layout();
+      if (!active && back) holder.scrollTo({ ...back, behavior: 'instant' });
+    }
+  });
+  api.on.browserAgentRefocus?.(({ pressing } = {}) => {
+    if (!agentBusy) return;
+    // A known agent press needn't wait for a possible user mouseDown IPC.
+    if (pressing && restoreUserFocus()) return;
+    setTimeout(() => { if (agentBusy) restoreUserFocus(); }, 20);
   });
   api.on.browserAgentClose?.(({ threadId, tabId } = {}) => {
     const ts = state.threads.get(threadId);
@@ -2329,7 +2575,7 @@
   });
 
   window.Panel = {
-    openOutputs, openProjectFiles, openDiff, openBrowser, openFileInBrowser, close, toggle, refresh, follow,
-    isOpen, tab: tabKind, previewPath, clearWebAnnotations, removeWebAnnotation, resolveAddress
+    openOutputs, openProjectFiles, openDiff, openSideChat, openBrowser, openFileInBrowser, close, toggle, refresh, follow,
+    isOpen, tab: tabKind, previewPath, clearWebAnnotations, removeWebAnnotation, resolveAddress, browserInputDelay
   };
 })();

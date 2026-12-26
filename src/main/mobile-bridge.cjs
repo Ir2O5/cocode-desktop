@@ -15,7 +15,6 @@ const MAX_BODY = 256 * 1024;
 const MAX_ATTACHMENT_BODY = 12 * 1024 * 1024;
 const EVENT_BUFFER = 800;
 const POLL_MAX_WAIT = 25;
-const APPROVAL_TTL = 30 * 60 * 1000;
 const MAX_CLIENT_FAILS = 12;
 // Undelivered deltas of these types merge up to this many characters; past it a
 // new event starts instead of dropping the head of the text (the phone appends).
@@ -145,6 +144,7 @@ class MobileBridge extends EventEmitter {
     this.lastError = null;
     this.streamId = crypto.randomUUID();
     this.seq = 0;
+    this.deliveryBoundary = 0;
     this.sourceSeq = 0;
     this.buffer = [];
     this.waiters = new Set();
@@ -262,6 +262,7 @@ class MobileBridge extends EventEmitter {
       enabled: c.enabled,
       running: this.running,
       desktopId: c.desktopId,
+      ...this._relayIdentity(),
       name: c.name,
       version: this.appVersion,
       cursor: this.seq,
@@ -387,6 +388,11 @@ class MobileBridge extends EventEmitter {
   }
 
   /** 设备唯一二维码：包含设备唯一ID与配对密钥，支持长期有效且直接扫码添加设备 */
+  _relayIdentity() {
+    const id = this.remoteStatus?.()?.enabled ? this.getSettings().mobile?.relay?.id : '';
+    return typeof id === 'string' && /^dev_[a-f0-9]{1,64}$/.test(id) ? { rid: id } : {};
+  }
+
   pairing(forceNew = false) {
     if (!this.running) throw new Error('局域网服务没有启动');
     if (forceNew) {
@@ -398,8 +404,6 @@ class MobileBridge extends EventEmitter {
     const address = primaryAddress();
     // The phone falls back to the account relay when the LAN stops answering.
     // Telling it which relay device this computer is spares it from guessing by name.
-    const remote = this.remoteStatus?.();
-    const relayId = remote?.enabled ? String(this.getSettings().mobile?.relay?.id || '') : '';
     const payload = {
       v: 3,
       kind: 'lan',
@@ -408,7 +412,7 @@ class MobileBridge extends EventEmitter {
       id: c.desktopId,
       key: c.pairKey,
       code,
-      ...(/^dev_[a-f0-9]{1,64}$/.test(relayId) ? { rid: relayId } : {}),
+      ...this._relayIdentity(),
     };
     if (forceNew) this._emitStatus();
     return {
@@ -503,7 +507,7 @@ class MobileBridge extends EventEmitter {
     this._emitStatus();
 
     const safeDevice = { id: device.id, name: device.name, platform: device.platform, pairedAt: device.pairedAt, lastSeenAt: device.lastSeenAt };
-    return { token, device: safeDevice, desktop: { id: c.desktopId, name: c.name, version: this.appVersion } };
+    return { token, device: safeDevice, desktop: { id: c.desktopId, name: c.name, version: this.appVersion, ...this._relayIdentity() } };
   }
 
   _auth(req) {
@@ -613,7 +617,7 @@ class MobileBridge extends EventEmitter {
       if (!type) throw new HttpError(400, 'bad_command', '缺少命令类型');
       if (hasAttachments && type !== 'send_message') throw new HttpError(400, 'bad_command', '仅任务消息支持上传附件');
       if (type === 'approval') {
-        json(res, 200, { ok: true, data: this.respondApproval(String(payload.id || ''), String(payload.decision || ''), 'phone') });
+        json(res, 200, { ok: true, data: this.respondApproval(String(payload.id || ''), String(payload.decision || ''), 'phone', payload.requestKey) });
         return;
       }
       if (type === 'pending_approvals' || type === 'recent_tasks') {
@@ -636,7 +640,8 @@ class MobileBridge extends EventEmitter {
     if (url.pathname === '/v1/events' && req.method === 'GET') {
       const after = Number(url.searchParams.get('after')) || 0;
       const wait = Math.min(Math.max(Number(url.searchParams.get('wait')) || POLL_MAX_WAIT, 1), POLL_MAX_WAIT);
-      const batch = await this._waitEvents(after, wait * 1000, url.searchParams.get('stream'));
+      const batch = await this._waitEvents(after, wait * 1000, url.searchParams.get('stream'), res);
+      if (res.destroyed) return;
       this._auth(req);
       this._touchDevice(cfg);
       json(res, 200, { ok: true, streamId: this.streamId, ...batch });
@@ -664,17 +669,19 @@ class MobileBridge extends EventEmitter {
     this._emitStatus();
   }
 
-  _waitEvents(after, waitMs, streamId) {
+  _waitEvents(after, waitMs, streamId, response) {
     if ((streamId && streamId !== this.streamId) || after > this.seq || after < this._earliestSeq() - 1) {
       return Promise.resolve({ reset: true, cursor: this.seq, events: [] });
     }
     const ready = this._take(after);
     if (ready.length) return Promise.resolve({ reset: false, cursor: ready[ready.length - 1].seq, events: ready });
     return new Promise((resolve) => {
+      const close = () => waiter.resolve(null);
       const waiter = {
         after,
         resolve: (batch) => {
           clearTimeout(timer);
+          response?.off('close', close);
           this.waiters.delete(waiter);
           resolve(batch);
         }
@@ -683,6 +690,8 @@ class MobileBridge extends EventEmitter {
         waiter.resolve({ reset: false, cursor: this.seq, events: [] });
       }, waitMs);
       this.waiters.add(waiter);
+      response?.once('close', close);
+      if (response?.destroyed) close();
     });
   }
 
@@ -690,6 +699,7 @@ class MobileBridge extends EventEmitter {
   _take(after) {
     const ready = this.buffer.filter((e) => e.seq > after);
     for (const event of ready) event.delivered = true;
+    if (ready.length) this.deliveryBoundary = this.sourceSeq;
     return ready;
   }
 
@@ -751,6 +761,7 @@ class MobileBridge extends EventEmitter {
     // loaded this snapshot would ignore a coalesced delta under the old seq.
     const last = this.buffer.at(-1);
     if (last) last.delivered = true;
+    this.deliveryBoundary = this.sourceSeq;
     return this.seq;
   }
 
@@ -833,17 +844,21 @@ class MobileBridge extends EventEmitter {
       if (method === 'turn/started' && threadId) task = this._task(threadId, params.turn, 'running', !watched);
       if (method === 'turn/completed' && threadId) task = this._task(threadId, params.turn, params.turn?.status || 'completed', !watched);
     }
+    // Keep the reconnect snapshot above, but avoid resolving the account and
+    // relay URLs for every token of a conversation no phone is watching.
+    const deliver = watched && !bot && NOTIFY_METHODS.has(method);
+    const resolved = method === 'serverRequest/resolved';
+    if (!deliver && !resolved && method !== 'turn/completed') return;
     if (!this.running && !this.remoteStatus?.()?.enabled) return;
-    if (method === 'serverRequest/resolved') {
+    if (resolved) {
       // The engine withdrew the request (turn interrupted, timed out): drop the phone card.
       this.hub.markResolved(params.requestId, 'engine');
       return;
     }
-    if (!NOTIFY_METHODS.has(method)) return;
     if (method === 'turn/completed' && threadId && params.turn?.id && ['completed', 'complete'].includes(params.turn.status)) {
       this.onMobileEvent?.(this.isBotThread?.(threadId) ? 'bot' : 'tasks', params.turn.id);
     }
-    if (!watched || bot) return;
+    if (!deliver) return;
     if (method === 'turn/started') {
       this._push('turn_started', { ...task, threadId, turnId: params.turn?.id, startedAt: params.turn?.startedAt || Date.now() });
     } else if (method === 'turn/completed') {
@@ -891,8 +906,8 @@ class MobileBridge extends EventEmitter {
     this.hub.markResolved(id, by);
   }
 
-  respondApproval(id, decision, by) {
-    return this.hub.respond(id, decision, by);
+  respondApproval(id, decision, by, requestKey) {
+    return this.hub.respond(id, decision, by, requestKey);
   }
 }
 

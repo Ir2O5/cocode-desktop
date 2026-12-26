@@ -33,6 +33,13 @@ assert.strictEqual(ensureWebSearch(tooled, 'GPT-6-Astra'), tooled, 'already has 
 const preview = encode({ model: 'gpt-5.6-luna', tools: [{ type: 'web_search_preview' }] });
 assert.strictEqual(ensureWebSearch(preview, 'gpt-5.6-luna'), preview);
 
+// Responses Lite carries tools in an input item and rejects a top-level array.
+const lite = encode({
+  model: 'gpt-6.3-astra',
+  input: [{ type: 'additional_tools', tools: [{ type: 'namespace', name: 'functions' }] }]
+});
+assert.strictEqual(ensureWebSearch(lite, 'gpt-6.3-astra'), lite, 'Lite shape stays untouched');
+
 const other = encode({ model: 'Deepseek-v4.1-flash', input: [] });
 assert.strictEqual(ensureWebSearch(other, 'Deepseek-v4.1-flash'), other);
 

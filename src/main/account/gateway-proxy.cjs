@@ -10,7 +10,9 @@ const { guardBody } = require('./loop-guard.cjs');
 const { shrinkRequest } = require('./request-guard.cjs');
 const { DeltaBases, sha256, MIN_BODY: DELTA_MIN_BODY } = require('./delta-upload.cjs');
 const toolShape = require('./tool-shape.cjs');
-const { restrictChildTools } = require('../subagent-depth.cjs');
+const { restrictChildTools, isChildRequest } = require('../subagent-depth.cjs');
+const { CONTRACT_MARK } = require('../subagent-contract.cjs');
+const { recordChildFailure } = require('../subagent-tiers.cjs');
 const autoBg = require('./auto-bg.cjs');
 const toolPairing = require('./tool-pairing.cjs');
 const citation = require('./citation.cjs');
@@ -28,6 +30,7 @@ const streamLeak = require('./stream-leak.cjs');
 const { RECEIPT_HEADER, SESSION_HEADER, PARENT_HEADER } = require('./turn-costs.cjs');
 const { loadSettings } = require('../settings.cjs');
 const { readCatalogSlugs, resolveCatalogSlug } = require('../model-catalog.cjs');
+const { familyOf } = require('../model-profiles.cjs');
 
 // The CoCode account gateway applies this limit after decompressing the body.
 const COCODE_GEMINI_REQUEST_LIMIT = 32 * 1024 * 1024;
@@ -346,9 +349,10 @@ class GatewayProxy {
    * @param {number} [opts.geminiPayloadLimit] uncompressed native request limit; 0 for user-provided endpoints
    * @param {(sessionId: string, bytes: number, limit: number) => void} [opts.onGeminiPayload]
    */
-  constructor({ getUpstream, getAccessToken, deltaUpload = true, claudeStreamGuard = 'local', adaptTools = defaultAdaptTools, onContextOverflow = null, onToolProgress = null, turnCosts = null, geminiPayloadLimit = 0, onGeminiPayload = null }) {
+  constructor({ getUpstream, getAccessToken, search = null, deltaUpload = true, claudeStreamGuard = 'local', adaptTools = defaultAdaptTools, onContextOverflow = null, onToolProgress = null, turnCosts = null, geminiPayloadLimit = 0, onGeminiPayload = null }) {
     this.getUpstream = getUpstream;
     this.getAccessToken = getAccessToken;
+    this.search = search;
     this.deltaUpload = deltaUpload;
     this.claudeStreamGuard = claudeStreamGuard;
     this.adaptTools = adaptTools;
@@ -465,6 +469,29 @@ class GatewayProxy {
     this.imageTurns.active.clear();
   }
 
+  async _handleSearch(body, res) {
+    const reply = (status, payload) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    };
+    if (body.length > 16 * 1024) return reply(413, { error: { code: 'payload_too_large', message: '搜索请求体过大' } });
+    let payload;
+    try {
+      payload = body.length ? JSON.parse(body.toString('utf8')) : {};
+    } catch (_) {
+      return reply(400, { error: { code: 'invalid_query', message: '搜索请求格式不正确' } });
+    }
+    if (typeof this.search !== 'function') {
+      return reply(503, { error: { code: 'search_unavailable', message: '在线搜索暂不可用' } });
+    }
+    try {
+      reply(200, await this.search(payload));
+    } catch (err) {
+      const status = Number(err && err.status) || 502;
+      reply(status, { error: { code: (err && err.code) || 'search_unavailable', message: (err && err.message) || '在线搜索暂时不可用' } });
+    }
+  }
+
   async _handle(req, res) {
     const startedAt = Date.now();
     const receivedAt = performance.now();
@@ -490,7 +517,7 @@ class GatewayProxy {
     const limit = native && this.geminiPayloadLimit;
     const rejectPayload = (bytes) => {
       res.writeHead(413, { 'Content-Type': 'application/json', Connection: 'close' });
-      res.end(JSON.stringify({ error: { code: 413, status: 'INVALID_ARGUMENT', message: 'Gemini 请求体过大。' } }));
+      res.end(JSON.stringify({ error: { code: 413, status: 'INVALID_ARGUMENT', message: `Gemini 请求体超过 ${Math.round(limit / 1048576)} MiB 上限，请删减附件后重试。` } }));
       req.resume();
       logStream({ started: startedAt, bytes: 0, status: 413, end: 'request-too-large', model: native[1],
         note: `request-bytes=${bytes} limit=${limit}` });
@@ -517,6 +544,12 @@ class GatewayProxy {
         return;
       }
     }
+    // CoCode account search: the websearch CLI talks only to this loopback route,
+    // authenticated by the local gateway key; the access token stays in the app.
+    if (req.method === 'POST' && url.pathname === '/v1/search') {
+      await this._handleSearch(body || Buffer.alloc(0), res);
+      return;
+    }
     const charge = req.method === 'POST' ? this.turnCosts?.request(url.pathname, req.headers) : null;
     const model = native ? native[1] : modelOf(body);
     // Gemini-only: append a stop directive when the transcript shows a tool loop.
@@ -524,7 +557,12 @@ class GatewayProxy {
     // Reduce upload size with deterministic per-image re-encoding.
     // The agent owns compaction for every model. A sliding image window or
     // threshold-based tool truncation rewrites previously cached history.
-    const shrunk = shrinkRequest(guarded, req.headers['content-type'], { keepContent: true });
+    const shrunk = shrinkRequest(guarded, req.headers['content-type'], {
+      keepContent: true,
+      // OpenAI ranks developer above system. Only flatten the role for
+      // providers whose API rejects it.
+      keepDeveloper: familyOf(model).id === 'openai'
+    });
     if (shrunk.stats) {
       const mb = (n) => (n / 1048576).toFixed(1);
       console.log(
@@ -819,6 +857,15 @@ class GatewayProxy {
       console.warn(`[gateway] ${model} opened with leaked reasoning; asking again (${leaks + 1}/${MAX_LEAK_RETRIES})`);
       logStream({ started: Date.now(), bytes: 0, status: 200, end: 'leak-retry', model });
       upstreamRes = await send(false, false);
+    }
+    // Only a rejected child request can cool down a tier. Never replay its work.
+    if (!upstreamRes.ok && body?.includes(CONTRACT_MARK)) {
+      let request;
+      try { request = JSON.parse(body.toString('utf8')); } catch (_) {}
+      const system = request?.systemInstruction?.parts || request?.system_instruction?.parts || request?.system;
+      const child = typeof system === 'string' ? system.includes(CONTRACT_MARK)
+        : Array.isArray(system) && system.some((part) => part?.text?.includes?.(CONTRACT_MARK));
+      if (child || isChildRequest(request)) recordChildFailure(request?.model || model, upstreamRes.status);
     }
     const stored = upstreamRes.headers.get('x-cocode-body-stored');
     if (fullSha && stored === fullSha) this.deltaBases.remember(route, fullSha, full);

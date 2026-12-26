@@ -21,7 +21,15 @@
 
   // Keyed children are matched by these attributes instead of by position.
   const MORPH_KEYS = ['data-item', 'data-turn', 'data-key', 'data-peer-message'];
-  const keyOf = (n) => (n.nodeType === 1 ? MORPH_KEYS.map((k) => n.getAttribute(k)).find((v) => v !== null) || null : null);
+  function keyOf(node) {
+    if (node.nodeType === 1) {
+      for (const name of MORPH_KEYS) {
+        const key = node.getAttribute(name);
+        if (key !== null) return key || null;
+      }
+    }
+    return null;
+  }
   const stripDelay = (s) => (s || '').replace(/animation-delay:[^;]*;?/g, '').trim();
 
   /**
@@ -41,8 +49,12 @@
     }
     if (a.nodeType !== 1) return a;
     // Attributes. A changed animation-delay alone is ignored: the running animation already has its timing.
-    for (const { name } of [...a.attributes]) if (!b.hasAttribute(name)) a.removeAttribute(name);
+    // A control holding a transient visual state (a copy button's check) reserves
+    // its attributes until its own timer releases them.
+    const held = a.__heldAttrs;
+    for (const { name } of [...a.attributes]) if (!b.hasAttribute(name) && !held?.has(name)) a.removeAttribute(name);
     for (const { name, value } of [...b.attributes]) {
+      if (held?.has(name)) continue;
       const cur = a.getAttribute(name);
       if (cur === value) continue;
       if (name === 'style' && stripDelay(cur) === stripDelay(value) && a.classList.contains('enter') === b.classList.contains('enter')) continue;
@@ -61,13 +73,26 @@
     if (b.__prefix) {
       if (a.__stable === b.__prefix && a.childNodes.length > b.__prefix.count) skip = b.__prefix.count;
       else fillShells(b);
+    } else if (b.__mdStableCount > 0) {
+      const count = b.__mdStableCount;
+      let rows = a.childNodes.length >= count;
+      for (let i = 0; rows && i < count; i++) rows = a.childNodes[i].nodeName === 'TR';
+      if (rows) skip = count;
+      else if (a.nodeName === 'TBODY') {
+        a.innerHTML = (b.__mdStableHtml || '') + (b.__mdTailHtml || '');
+        return a;
+      } else fillShells(b);
     }
     if (a.__stable || b.__stable) a.__stable = b.__stable;
     if (b.__sig !== undefined) {
       if (a.__sig === b.__sig) return a;
       // An empty shell (see activityRow) only makes sense against its twin;
       // anywhere else, fill it from the signature instead of blanking `a`.
-      if (b.__shell) {
+      if (b.__shell === 'morph') {
+        // A changing label can contain a transition already running on the
+        // live node. Parse only the changed shell, then reconcile its children.
+        fillShells(b);
+      } else if (b.__shell) {
         a.innerHTML = b.__sig;
         a.__sig = b.__sig;
         return a;
@@ -76,13 +101,65 @@
     } else if (a.__sig !== undefined) {
       a.__sig = undefined;
     }
-    if (b.__fadeTokens) {
-      syncFadeTokens(a, b.__fadeTokens);
-      return a;
+    // Most streaming updates leave siblings in place. Patch the matching
+    // prefix directly, then build the key map only for a changed suffix.
+    let oldChild = skip ? a.childNodes[skip] : a.firstChild;
+    let newChild = b.firstChild;
+    const tail = a.__fadeTail;
+    if (tail) a.__fadeTail = undefined;
+    let tokenIndex = 0;
+    while (oldChild && newChild) {
+      if (b.__fadeRuns && newChild.__fadeRun) {
+        // A single incoming text node represents several live animation spans.
+        const { tokens, className } = newChild.__fadeRun;
+        // A growing paragraph can have hundreds of spans. Compare the last
+        // run in JS and touch only its unfinished word and the new spans.
+        // Any structural change or edit goes through normal reconciliation.
+        const first = oldChild;
+        if (!newChild.nextSibling && first === tail?.first && a.lastChild === tail.last &&
+            tail.className === className && tail.tokens.length <= tokens.length &&
+            a.childNodes.length === skip + tail.tokens.length) {
+          const last = tail.tokens.length - 1;
+          let i = 0;
+          while (i < last && tokens[i] === tail.tokens[i]) i++;
+          if (i === last) {
+            oldChild = tail.last;
+            tokenIndex = last;
+            skip += last;
+          }
+        }
+        while (tokenIndex < tokens.length && oldChild?.className === className) {
+          const text = oldChild.firstChild;
+          if (text?.nodeType !== 3 || text.nextSibling) break;
+          if (text.nodeValue !== tokens[tokenIndex]) text.nodeValue = tokens[tokenIndex];
+          oldChild = oldChild.nextSibling;
+          tokenIndex++;
+          skip++;
+        }
+        if (!oldChild && !newChild.nextSibling && tokenIndex) {
+          if (tokenIndex < tokens.length) a.append(...fadeSpans(newChild.__fadeRun, tokenIndex));
+          a.__fadeTail = { first, last: a.lastChild, tokens, className };
+          return a;
+        }
+        if (tokenIndex < tokens.length) break;
+        tokenIndex = 0;
+      } else {
+        if (oldChild.nodeName !== newChild.nodeName || keyOf(oldChild) !== keyOf(newChild)) break;
+        morph(oldChild, newChild);
+        oldChild = oldChild.nextSibling;
+        skip++;
+      }
+      newChild = newChild.nextSibling;
     }
-    // Children
+    if (!oldChild && !newChild) return a;
     const oldKids = skip ? Array.prototype.slice.call(a.childNodes, skip) : [...a.childNodes];
-    const newKids = [...b.childNodes];
+    const newKids = [];
+    for (let child = newChild; child; child = child.nextSibling) {
+      if (child.__fadeRun) {
+        newKids.push(...fadeSpans(child.__fadeRun, tokenIndex));
+        tokenIndex = 0;
+      } else newKids.push(child);
+    }
     const byKey = new Map();
     const unkeyed = [];
     for (const n of oldKids) {
@@ -120,40 +197,34 @@
     return a;
   }
 
-  // Reuse the actual spans, including their running animations and any text
-  // selection. A growing word updates the last text node without replaying it.
-  function syncFadeTokens(node, tokens) {
-    let child = node.firstChild;
-    let i = 0;
-    while (i < tokens.length && child?.className === 'tok' && child.firstChild?.nodeType === 3 && !child.firstChild.nextSibling) {
-      const text = child.firstChild;
-      if (text.nodeValue !== tokens[i]) text.nodeValue = tokens[i];
-      child = child.nextSibling;
-      i++;
-    }
-    while (child) {
-      const next = child.nextSibling;
-      child.remove();
-      child = next;
-    }
-    if (i === tokens.length) return;
-    const frag = document.createDocumentFragment();
+  function deferFade(text, tokens, className) {
+    text.__fadeRun = { tokens, className };
+    (text.parentNode.__fadeRuns ??= []).push(text);
+  }
+
+  function fadeSpans({ tokens, className }, i = 0) {
+    const spans = [];
     for (; i < tokens.length; i++) {
       const span = document.createElement('span');
-      span.className = 'tok';
+      span.className = className;
       span.textContent = tokens[i];
-      frag.appendChild(span);
+      spans.push(span);
     }
-    node.appendChild(frag);
+    return spans;
   }
 
   /** A shell that lands without a partner gets its real content after all. */
   function fillShells(node) {
     if (node.nodeType !== 1) return;
-    if (node.__fadeTokens) {
-      syncFadeTokens(node, node.__fadeTokens);
-      node.__fadeTokens = undefined;
-      return;
+    if (node.__mdStableHtml !== undefined) {
+      if (node.__mdStableHtml) node.insertAdjacentHTML('afterbegin', node.__mdStableHtml);
+      node.__mdStableCount = undefined;
+      node.__mdStableHtml = undefined;
+      node.__mdTailHtml = undefined;
+    }
+    if (node.__fadeRuns) {
+      for (const text of node.__fadeRuns) text.replaceWith(...fadeSpans(text.__fadeRun));
+      node.__fadeRuns = undefined;
     }
     if (node.__prefix) {
       node.insertAdjacentHTML('afterbegin', node.__prefix.html);
@@ -202,6 +273,8 @@
     panelRight: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/>',
     panelLeft: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/>',
     more: '<path d="M5 12h.01M12 12h.01M19 12h.01"/>',
+    message: '<path d="M21 12a8 8 0 0 1-8 8H8l-5 3V12a8 8 0 0 1 8-8h2a8 8 0 0 1 8 8z"/>',
+    sideChat: '<path d="M7 4h10a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-7l-5 3v-3.5A4 4 0 0 1 3 14V8a4 4 0 0 1 4-4Z"/><path d="M15 4v14"/>',
     check: '<path d="M5 12.5 10 17 19 7"/>',
     terminal: '<path d="m4 17 6-6-6-6"/><path d="M12 19h8"/>',
     file: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>',
@@ -218,6 +291,7 @@
     copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>',
     download: '<path d="M12 3v12m-4-4 4 4 4-4M4 16v4h16v-4"/>',
     openWindow: '<rect x="3" y="7" width="14" height="14" rx="2"/><path d="M12 3h9v9M21 3l-9 9"/>',
+    expand: '<path d="M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7"/>',
     broadcast: '<path d="M4 10v4a1 1 0 0 0 1 1h3l10 4V5L8 9H5a1 1 0 0 0-1 1Z"/><path d="m8 15 1.7 5h2.8l-1.8-4M21 10l1-1m-1 5 1 1"/>',
     external: '<path d="M13 4h7v7m0-7-9 9"/><path d="M10 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-4"/>',
     archive: '<rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4"/>',
@@ -251,7 +325,41 @@
     chart: '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
     slides: '<rect x="3" y="4" width="18" height="12" rx="1.5"/><path d="M12 16v4M8 20h8M7 12l3-3 2 2 4-4"/>',
     bolt: '<path d="M13 2 4 14h7l-1 8 9-12h-7z"/>',
-    bell: '<path d="M18 15V10a6 6 0 1 0-12 0v5l-2 3h16z"/><path d="M10 21h4"/>'
+    bell: '<path d="M18 15V10a6 6 0 1 0-12 0v5l-2 3h16z"/><path d="M10 21h4"/>',
+    wecom: '<path d="M17.45 9.65C16.85 6.52 13.75 4.2 10.05 4.2 5.88 4.2 2.5 7.1 2.5 10.7c0 1.93.98 3.66 2.63 4.87L4.9 18.45 7.65 16.86c.98.28 2.02.39 3.1.3"/>' +
+      [0, 90, 180, 270].map((angle) => `<path fill="currentColor" stroke="none" transform="rotate(${angle} 17.25 16.5)" d="M17.25 14.3a1.2 1.2 0 1 1 1.2-1.2c0 .54.28 1 .66 1.38a.34.34 0 0 1-.48.48c-.38-.38-.84-.66-1.38-.66Z"/>`).join(''),
+    sheetRun: '<path d="M9 9v10.5H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2v3H3.5"/><path d="M13.5 12.5l7 4-7 4Z"/>',
+    paperPlane: '<path d="M3.5 10.5 20.5 3.5 13.5 20.5 11 13ZM11 13l4.5-4.5"/>',
+    feather: '<path d="M7 17C6 14 7 10.5 10 8S16.5 4.5 20 4C19 12 15.5 18 7 17Z"/><path d="M4 20 14 10"/>',
+    mail: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3.6 7.4 12 13l8.4-5.6"/>',
+    calendar: '<rect x="4" y="5" width="16" height="15" rx="2"/><path d="M8 3v4m8-4v4M4.5 10h15"/>',
+    cloud: '<path d="M7.5 18.5a4.5 4.5 0 0 1 0-9C8 7.15 9.65 5.5 12 5.5A5 5 0 0 1 17 10.5a4 4 0 0 1 0 8Z"/>',
+    sheetHeader: '<rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M4 10h16M10 10.5v8"/>',
+    fileText: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 13h6m-6 3.5h4"/>',
+    mailOpen: '<path d="M5 11V6a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v5M3 10l9 4.5 9-4.5v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+    inbox: '<path d="M3 13l3-8h12l3 8v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM3 13h5l2 3h4l2-3h5"/>',
+    pageTurn: '<path d="M12 20H7a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v7zM12 20v-5a2 2 0 0 1 2-2h5"/>',
+    board: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 9v4m4-4v6m4-6v2"/>',
+    hash: '<path d="M10 4 7 20M17 4l-3 16M5 9h15M4 15h15"/>',
+    messageDots: '<path d="M6 5h12a3 3 0 0 1 3 3v6a3 3 0 0 1-3 3h-7l-5 3v-3a3 3 0 0 1-3-3V8a3 3 0 0 1 3-3Z"/><path d="M8 11h.01m4 0h.01m4 0h.01"/>',
+    database: '<ellipse cx="12" cy="7" rx="7" ry="3"/><path d="M5 7v10c0 1.7 3.1 3 7 3s7-1.3 7-3V7M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3"/>',
+    pulse: '<path d="M3 12h4l3-7 4 14 3-7h4"/>',
+    penTool: '<path d="M4 20 6 9l8-3 4 4-3 8zM4 20l6.5-6.5M16 3l5 5"/><circle cx="12" cy="12" r="2.121320343559643"/>',
+    cube: '<path d="M12 3 20 7.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9"/>',
+    paragraph: '<path d="M5 5h14M8 10h11M5 15h14M5 20h8"/>',
+    stamp: '<path d="M9 14v-2c0-2-1-3.5-1-5a4 4 0 0 1 8 0c0 1.5-1 3-1 5v2M4 17a3 3 0 0 1 3-3h10a3 3 0 0 1 3 3M5 20h14"/>',
+    receipt: '<path d="M5 4h14v16l-3.5-2L12 20l-3.5-2L5 20zM9 9h6m-6 4h4"/>',
+    mindMap: '<circle cx="5.5" cy="12" r="2.5"/><circle cx="18.5" cy="6" r="2.5"/><circle cx="18.5" cy="18" r="2.5"/><path d="M8 12h1.5c3.5 0 2.5-6 6.5-6M9.5 12c3.5 0 2.5 6 6.5 6"/>',
+    bookmark: '<path d="M6 20V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v15l-6-4z"/>',
+    table: '<rect x="4" y="5" width="16" height="14" rx="2"/><path d="M4.5 12h15M10 5.5v13"/>',
+    windows: '<rect x="3" y="8" width="13" height="12" rx="2"/><path d="M8 7.5V6a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.5"/>',
+    appGrid: '<rect x="4" y="4" width="6" height="6" rx="1.5"/><rect x="14" y="4" width="6" height="6" rx="1.5"/><rect x="4" y="14" width="6" height="6" rx="1.5"/><rect x="14" y="14" width="6" height="6" rx="1.5"/>',
+    hourglass: '<path d="M6 4h12M6 20h12M7 4c0 4 2 5.5 5 8-3 2.5-5 4-5 8M17 4c0 4-2 5.5-5 8 3 2.5 5 4 5 8"/>',
+    userPlus: '<circle cx="9" cy="8" r="3.5"/><path d="M3 20a6.5 6.5 0 0 1 12 0M18 9v6m-3-3h6"/>',
+    reload: '<path d="M4 9C6.2 3.3 13.7 1.7 18 6l2 2M20 3v5h-5M20 15c-2.2 5.7-9.7 7.3-14 3l-2-2M4 21v-5h5"/>',
+    scan: '<path d="M4 9V6a2 2 0 0 1 2-2h3m6 0h3a2 2 0 0 1 2 2v3M4 15v3a2 2 0 0 0 2 2h3m6 0h3a2 2 0 0 0 2-2v-3M5 12h14"/>',
+    bookOpen: '<path d="M12 6C9.5 4.5 6.5 4 3 5v13c3.5-1 6.5-.5 9 1 2.5-1.5 5.5-2 9-1V5c-3.5-1-6.5-.5-9 1ZM12 6v13"/>',
+    layout: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M10 4.5v15M10.5 12h10"/>'
   };
 
   function icon(name, cls) {
@@ -348,6 +456,20 @@
     frames.setLimited(refreshLimited(settings));
     motionPreference = settings.powerSaving ? 'reduced' : settings.motionPreference || 'system';
     syncMotion();
+  }
+
+  // Conversation text size, shared by the transcript, thinking blocks, the
+  // composer and the Settings preview. Matches main/settings.cjs (12–20 px).
+  const FONT_SIZE_LIMITS = Object.freeze({ min: 12, max: 20, defaultValue: 14 });
+  function normalizeFontSize(value) {
+    const n = typeof value === 'number' ? value : typeof value === 'string' && value.trim() ? Number(value) : NaN;
+    if (!Number.isFinite(n)) return FONT_SIZE_LIMITS.defaultValue;
+    return Math.min(FONT_SIZE_LIMITS.max, Math.max(FONT_SIZE_LIMITS.min, Math.round(n)));
+  }
+
+  function applyFontSize(settings) {
+    const size = normalizeFontSize(settings && settings.fontSize);
+    document.documentElement.style.setProperty('--chat-font-size', `${size}px`);
   }
 
   systemMotion?.addEventListener?.('change', syncMotion);
@@ -902,7 +1024,8 @@
 
   window.UI = {
     frames, refreshLimited,
-    $, h, on, morph, fillShells, esc, icon, popover, closePopover, dialog, toast, applyMotion, motionReduced, hideAnimated, showView, flash,
+    $, h, on, morph, fillShells, deferFade, esc, icon, popover, closePopover, dialog, toast, applyMotion, applyFontSize, motionReduced, hideAnimated, showView, flash,
+    fontSizeLimits: FONT_SIZE_LIMITS, normalizeFontSize,
     relativeTime, duration, formatTokens, spinnerHtml, spinnerEl, dotsHtml, basename, shortenPath, diffStats, renderDiff, splitDiffByFile,
     contextMenu, closeContextMenu
   };

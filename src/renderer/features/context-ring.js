@@ -50,13 +50,14 @@
       // A small nonzero partial sample can arrive before the failed/interrupt
       // notification. Defer only a drastic drop until the turn's outcome is known.
       const suspiciousDrop = before >= 10000 && incoming > 0 && incoming < before * 0.2;
-      if (suspiciousDrop && (turn || (prev && prev.interrupted))) {
-        if (turn) turn.pending = next;
+      if (suspiciousDrop && !turn?.awaitingCompactUsage && (turn || prev?.interrupted)) {
+        if (turn) turn.pending = next.last;
         merged = { ...next, last: prev.last, modelContextWindow: next.modelContextWindow || prev.modelContextWindow };
       } else if (!contextOf(next) && contextOf(prev)) {
         merged = { ...next, last: prev.last, modelContextWindow: next.modelContextWindow || prev.modelContextWindow };
       } else if (turn && incoming) {
         turn.pending = null;
+        turn.awaitingCompactUsage = false;
       }
       const interrupted = !!(prev && prev.interrupted);
       if (next.total === undefined && prev?.total) merged = { ...merged, total: prev.total };
@@ -80,8 +81,23 @@
       return usageMap()[threadId] || null;
     }
 
-    function startUsageTurn(threadId) {
-      usageTurns.set(threadId, { pending: null });
+    function startUsageTurn(threadId, turnId) {
+      usageTurns.set(threadId, { turnId, pending: null, awaitingCompactUsage: false });
+    }
+
+    // Codex can compact and keep working in the same turn. The smaller sample
+    // can arrive on either side of item/completed, long before turn/completed.
+    function confirmUsageCompaction(threadId, turnId) {
+      const turn = usageTurns.get(threadId);
+      if (!turn || (turn.turnId && turnId !== turn.turnId)) return null;
+      turn.awaitingCompactUsage = !turn.pending;
+      const prev = storedUsage(threadId);
+      if (!prev) return null;
+      if (turn.pending) prev.last = turn.pending;
+      turn.pending = null;
+      prev.interrupted = false;
+      try { localStorage.setItem(USAGE_KEY, JSON.stringify(usageMap())); } catch (_) {}
+      return prev;
     }
 
     function finishUsageTurn(threadId, status, compacted) {
@@ -90,12 +106,8 @@
       const map = usageMap();
       const prev = map[threadId];
       if (!prev) return null;
-      const didCompact = compacted;
-      prev.interrupted = status !== 'completed' && !didCompact;
-      if ((status === 'completed' || didCompact) && turn && turn.pending) {
-        prev.interrupted = false;
-        return mergeUsage(threadId, turn.pending);
-      }
+      prev.interrupted = status !== 'completed' && !compacted;
+      if (!prev.interrupted && turn?.pending) prev.last = turn.pending;
       try { localStorage.setItem(USAGE_KEY, JSON.stringify(map)); } catch (_) {}
       return prev;
     }
@@ -134,10 +146,8 @@
     }
 
     /**
-     * The window a thread should plan for: the configured one, or the provider's
-     * real window when it rejected a request and said so — a user's own endpoint may
-     * serve a 128K model while the setting says 1M. Same rule as the main process
-     * (context-windows.cjs · threadConfig).
+     * Apply catalog and provider caps before reserving the engine's 5%, just
+     * like the main process (context-windows.cjs · threadConfig).
      */
     function modelWindow(modelId) {
       const ow = windowOverride();
@@ -355,10 +365,8 @@
     }
 
     /**
-     * codex reports token usage from its own estimator, which assumes roughly four
-     * characters per token. A failed turn also never emits `thread/tokenUsage/updated`,
-     * so the ring would freeze at the last successful value. Estimating from the
-     * transcript keeps the number honest in both cases; we take the larger of the two.
+     * Estimate from the transcript only until the first usage measurement.
+     * Even the latest turn can include content that was already compacted.
      *
      * Images are counted by pixels, not by bytes — see imageTokenCost().
      */
@@ -414,12 +422,7 @@
       // printed "1.3M / 950K · 对话 139.7%". Trust codex's own number whenever it
       // exists; estimate only when no usage event has arrived (e.g. a failed turn).
       const estimated = reported ? 0 : estimateTokensFromView(view);
-      // A reported number smaller than the last turn's own text is impossible: the
-      // request that produced it carried at least that much. Seen as "819 / 950K"
-      // after a provider reported a partial sample; clamp to the floor instead.
-      const lastTurn = (view && view.turns && view.turns.length) ? view.turns[view.turns.length - 1] : null;
-      const floor = lastTurn ? estimateTokensFromView({ turns: [lastTurn] }) : 0;
-      const used = Math.max(reported || estimated, floor);
+      const used = reported || estimated;
       const pct = windowSize ? Math.min(1, used / windowSize) : 0;
       const eff = effectiveLimit(view, model);
       const threshold = windowSize ? Math.min(1, eff.limit / windowSize) : compactPercentFor(view && view.id) / 100;
@@ -681,6 +684,6 @@
       renderContextRing();
     }
 
-    return { bindContextRing, forgetUsage, mergeUsage, startUsageTurn, finishUsageTurn, renderContextRing, storedUsage, threadConfig, afterTurn, threadPercent, setThreadPercent };
+    return { bindContextRing, forgetUsage, mergeUsage, startUsageTurn, confirmUsageCompaction, finishUsageTurn, renderContextRing, storedUsage, threadConfig, afterTurn, threadPercent, setThreadPercent };
   };
 })();

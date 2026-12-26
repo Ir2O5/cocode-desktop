@@ -79,6 +79,18 @@ function restoreNativeMailTools(tools) {
   return changed;
 }
 
+/** Top-level tools plus the Responses Lite `additional_tools` input item. */
+function requestToolArrays(body) {
+  const arrays = [];
+  if (Array.isArray(body && body.tools)) arrays.push(body.tools);
+  if (Array.isArray(body && body.input)) {
+    for (const item of body.input) {
+      if (item && item.type === 'additional_tools' && Array.isArray(item.tools)) arrays.push(item.tools);
+    }
+  }
+  return arrays;
+}
+
 const COLLAB_NAMESPACE = 'collaboration';
 // OpenAI reserves the `collaboration` namespace and validates its tool schemas
 // byte for byte, which also makes the server encrypt every task message. A
@@ -102,10 +114,11 @@ function aliasCollaborationRequest(buffer) {
   let body;
   try { body = JSON.parse(buffer.toString('utf8')); } catch (_) { return { buffer, changed: false }; }
   if (!body || typeof body !== 'object') return { buffer, changed: false };
-  let changed = portableMailTools(body.tools);
+  let changed = false;
   let aliased = false;
-  if (Array.isArray(body.tools)) {
-    for (const tool of body.tools) {
+  for (const tools of requestToolArrays(body)) {
+    changed = portableMailTools(tools) || changed;
+    for (const tool of tools) {
       if (tool?.type === 'namespace' && tool.name === COLLAB_NAMESPACE) {
         tool.name = COLLAB_ALIAS;
         aliased = true;
@@ -168,7 +181,9 @@ function restoreNativeSchema(buffer) {
   let body;
   try { body = JSON.parse(buffer.toString('utf8')); } catch (_) { return { buffer, changed: false }; }
   if (!body || typeof body !== 'object') return { buffer, changed: false };
-  if (!restoreNativeMailTools(body.tools)) return { buffer, changed: false };
+  let changed = false;
+  for (const tools of requestToolArrays(body)) changed = restoreNativeMailTools(tools) || changed;
+  if (!changed) return { buffer, changed: false };
   return { buffer: Buffer.from(JSON.stringify(body)), changed: true };
 }
 

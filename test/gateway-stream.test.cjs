@@ -55,6 +55,35 @@ async function post(port, key, body, route = '/v1/chat/completions', headers = {
 const tests = [];
 const test = (name, fn) => tests.push({ name, fn });
 
+test('failed child requests cool down only the selected model on each channel', async () => {
+  const tiers = require('../src/main/subagent-tiers.cjs');
+  const { CONTRACT_MARK } = require('../src/main/subagent-contract.cjs');
+  const upstream = http.createServer((_req, res) => {
+    res.writeHead(503, { 'Content-Type': 'application/json' });
+    res.end('{"error":{"message":"unavailable"}}');
+  });
+  const port = await listen(upstream);
+  const proxy = new GatewayProxy({ getUpstream: () => `http://127.0.0.1:${port}`, getAccessToken: async () => 't' });
+  await proxy.start();
+  try {
+    const send = async (body, route, headers) => {
+      const result = await post(proxy.port, proxy.localKey, body, route, headers);
+      assert.strictEqual(result.status, 503);
+    };
+    const input = (role) => [{ type: 'message', role, content: CONTRACT_MARK }];
+    await send({ model: 'parent', input: input('user') }, '/v1/responses');
+    assert.deepStrictEqual(tiers.coolingModels(), []);
+    await send({ model: 'child', input: input('developer') }, '/v1/responses');
+    await send({ model: 'Claude-test', system: [{ type: 'text', text: CONTRACT_MARK }] }, '/v1/messages', { 'x-api-key': proxy.localKey });
+    await send({ systemInstruction: { parts: [{ text: CONTRACT_MARK }] } }, '/v1beta/models/Gemini-test:generateContent');
+    assert.deepStrictEqual(tiers.coolingModels(), ['child', 'claude-test', 'gemini-test']);
+  } finally {
+    tiers.clearFailures();
+    proxy.stop();
+    upstream.close();
+  }
+});
+
 test('Gemini enforces the uncompressed account limit before forwarding and warns near it', async () => {
   const limit = 4096;
   const notices = [];

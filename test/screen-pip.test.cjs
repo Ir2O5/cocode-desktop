@@ -150,7 +150,7 @@ test('the card has a fixed square size and a finite pointer animation', () => {
 
 test('every new label is translated', () => {
   const en = read('src/renderer/i18n-en.js');
-  for (const s of ['更多选项', '隐藏', '仅隐藏本对话', '隐藏所有进行中的对话', '总是隐藏', '移到左上角', '移到右上角', '移到左下角', '移到右下角', '显示画中画', '已关闭画中画，可在 设置 › 安全 中重新打开']) {
+  for (const s of ['更多选项', '隐藏', '仅隐藏本对话', '隐藏所有进行中的对话', '总是隐藏', '移到左上角', '移到右上角', '移到左下角', '移到右下角', '显示画中画', '已关闭画中画，可在 设置 › 通用 › 屏幕操作 中重新打开']) {
     assert.ok(en.includes(`"${s}":`), s);
   }
 });

@@ -1,1 +1,1 @@
-Choose the shortest reliable path to the requested output. Reuse verified facts from this session and retrieve only missing information. Batch independent reads, avoid repeated environment discovery, and check the user-visible result before closing. Scale the explanation to the task.
+For routine workflows, reuse verified state and retrieve only missing inputs. Batch independent reads, then make the smallest complete change. Inspect the result where the user will see it. Expand the investigation only if that check fails or leaves a material gap.

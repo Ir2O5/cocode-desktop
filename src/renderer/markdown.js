@@ -21,6 +21,18 @@
     return /^(https?:|mailto:)/i.test(u) ? u : null;
   }
 
+  // Models often write a bare local path instead of a file URL. Only a path
+  // that names a picture is promoted; any other local path stays plain text.
+  const LOCAL_IMAGE_EXT = /\.(?:png|jpe?g|gif|webp|avif)$/i;
+  function localImageFileUrl(u) {
+    if (!LOCAL_IMAGE_EXT.test(u) || /[\r\n"'<>]/.test(u)) return null;
+    let p = null;
+    if (/^\/(?!\/)/.test(u)) p = u;
+    else if (/^[a-z]:[\\/]/i.test(u)) p = '/' + u.replace(/\\/g, '/');
+    if (!p) return null;
+    return ('file://' + encodeURI(p)).replace(/#/g, '%23').replace(/\?/g, '%3F');
+  }
+
   /**
    * Image sources may be data: URLs — image models return
    * `![image](data:image/jpeg;base64,…)` in the message content — or plain http(s).
@@ -34,7 +46,7 @@
     // are complete (a 4K data URL is 15–30 MB of base64 to carry through IPC).
     if (/^file:\/\/[^\s()]+\.(?:png|jpe?g|gif|webp|avif)(?:[?#]\S*)?$/i.test(u)) return u;
     if (/^https?:\/\//i.test(u)) return u;
-    return null;
+    return localImageFileUrl(u);
   }
 
   // A picture large enough to exceed this is not a real inline image; the
@@ -202,7 +214,12 @@
     return l.split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, '|'));
   }
 
-  function renderBlocks(lines, checkpoint) {
+  // Only the live frame holds reusable table rows or completed list items.
+  // Oversized blocks still render normally, without a second cached copy.
+  const STREAM_MAX_ROWS = 4000;
+  const STREAM_MAX_HTML = 512 * 1024;
+
+  function renderBlocks(lines, checkpoint, tableState, baseOffset) {
     const out = [];
     let i = 0;
     while (i < lines.length) {
@@ -272,16 +289,78 @@
       }
 
       if (line.includes('|') && i + 1 < lines.length && TABLE_SEP.test(lines[i + 1])) {
-        const head = splitRow(line);
-        const aligns = splitRow(lines[i + 1]).map((c) => (c.startsWith(':') && c.endsWith(':') ? 'center' : c.endsWith(':') ? 'right' : ''));
+        const sepLine = lines[i + 1];
+        const canCache = Boolean(tableState) && typeof baseOffset === 'number';
+        const tableStart = canCache ? baseOffset + (i ? lines.slice(0, i).join('\n').length + 1 : 0) : -1;
+        let tc = canCache && tableState.cache && tableState.cache.start === tableStart &&
+          tableState.cache.headLine === line && tableState.cache.sepLine === sepLine
+          ? tableState.cache : null;
+        const makeCell = (aligns) => (tag, c, idx) => `<${tag}${aligns[idx] ? ` style="text-align:${aligns[idx]}"` : ''}>${renderInline(c || '')}</${tag}>`;
+        if (!tc) {
+          const head = splitRow(line);
+          const aligns = splitRow(sepLine).map((c) => (c.startsWith(':') && c.endsWith(':') ? 'center' : c.endsWith(':') ? 'right' : ''));
+          const cell = makeCell(aligns);
+          const headCells = head.map((c, idx) => cell('th', c, idx));
+          if (canCache) {
+            tc = { start: tableStart, headLine: line, sepLine, head, cell, headCells, rows: [] };
+            tableState.cache = tc;
+          } else {
+            tc = { head, cell, headCells, rows: [] };
+          }
+        }
+        const head = tc.head;
+        const cell = tc.cell;
+        const cachedRows = tc.rows;
         i += 2;
-        const rows = [];
+        const rowHtml = [];
+        const kept = [];
+        let rowIndex = 0;
+        let reuseRows = canCache;
+        let stableCount = 0;
+        let keptChars = 0;
         while (i < lines.length && lines[i].includes('|') && lines[i].trim()) {
-          rows.push(splitRow(lines[i]));
+          const rowLine = lines[i];
+          const terminated = i < lines.length - 1;
+          const cached = reuseRows ? cachedRows[rowIndex] : null;
+          let html;
+          if (cached && cached.line === rowLine) {
+            html = cached.html;
+            stableCount = rowIndex + 1;
+          } else {
+            reuseRows = false;
+            const r = splitRow(rowLine);
+            html = `<tr>${head.map((_, idx) => cell('td', r[idx], idx)).join('')}</tr>`;
+          }
+          rowHtml.push(html);
+          if (terminated) {
+            kept.push({ line: rowLine, html });
+            keptChars += html.length;
+          }
+          rowIndex++;
           i++;
         }
-        const cell = (tag, c, idx) => `<${tag}${aligns[idx] ? ` style="text-align:${aligns[idx]}"` : ''}>${renderInline(c || '')}</${tag}>`;
-        out.push(`<div class="md-table-wrap"><table><thead><tr>${head.map((c, idx) => cell('th', c, idx)).join('')}</tr></thead><tbody>${rows.map((r) => `<tr>${head.map((_, idx) => cell('td', r[idx], idx)).join('')}</tr>`).join('')}</tbody></table></div>`);
+        if (canCache) {
+          if (kept.length > STREAM_MAX_ROWS || keptChars > STREAM_MAX_HTML) tableState.cache = null;
+          else tc.rows = kept;
+        }
+        const headHtml = tc.headCells.join('');
+        const rowsHtml = rowHtml.join('');
+        const block = {
+          type: 'table',
+          html: `<div class="md-table-wrap"><table><thead><tr>${headHtml}</tr></thead><tbody>${rowsHtml}</tbody></table></div>`,
+          headHtml
+        };
+        if (canCache && stableCount > 0) {
+          // Stable rows already exist in the live DOM. The light variant lets
+          // morph reuse their <tr> nodes instead of parsing the whole table
+          // into a throwaway element on every streaming frame.
+          block.light = {
+            count: stableCount,
+            stableHtml: rowHtml.slice(0, stableCount).join(''),
+            tailHtml: rowHtml.slice(stableCount).join('')
+          };
+        }
+        out.push(block);
         continue;
       }
 
@@ -297,6 +376,13 @@
 
       const list = line.match(LIST);
       if (list) {
+        // Only resume a list at the start of the unsealed, append-only tail.
+        // A new sibling seals the previous item, including its nested blocks.
+        // The last item can still acquire indented continuations or blank lines.
+        const leading = i === 0 && !!checkpoint;
+        const prior = leading && checkpoint.reuseList;
+        if (prior) i = prior.line;
+        let lastLine = i;
         const baseIndent = list[1].length;
         const ordered = /\d/.test(list[2]);
         const start = ordered ? parseInt(list[2], 10) : 1;
@@ -305,6 +391,7 @@
           const l = lines[i];
           const m = l.match(LIST);
           if (m && m[1].length === baseIndent) {
+            lastLine = i;
             items.push([m[3]]);
             i++;
           } else if (l.trim() && (l.match(/^\s*/)[0].length > baseIndent)) {
@@ -318,7 +405,7 @@
         }
         const tag = ordered ? 'ol' : 'ul';
         const startAttr = ordered && start !== 1 ? ` start="${start}"` : '';
-        out.push(`<${tag}${startAttr}>${items.map((it) => {
+        const rows = items.map((it) => {
           let first = it[0];
           let check = '';
           const task = first.match(/^\[([ xX])\]\s+(.*)$/);
@@ -329,7 +416,20 @@
           const rest = it.slice(1);
           const nested = rest.length ? toHtml(renderBlocks(rest)) : '';
           return `<li${task ? ' class="task"' : ''}>${check}${renderListItem(first)}${nested}</li>`;
-        }).join('')}</${tag}>`);
+        });
+        const head = `<${tag}${startAttr}>`;
+        const end = `</${tag}>`;
+        if (leading && lastLine && (i === lines.length || (i === lines.length - 1 && !lines[i].trim()))) {
+          const last = rows.pop();
+          const added = rows.join('');
+          const count = (prior?.count || 0) + rows.length;
+          const html = (prior?.html || '') + added;
+          out.push(head + html + last + end);
+          if (count <= STREAM_MAX_ROWS && html.length <= STREAM_MAX_HTML) {
+            checkpoint.list = prior?.count === count ? prior : { line: lastLine, count, html };
+            if (prior) checkpoint.listTail = head + added + last + end;
+          }
+        } else out.push(head + (prior?.html || '') + rows.join('') + end);
         continue;
       }
 
@@ -431,8 +531,29 @@
   function toHtml(blocks) {
     return blocks.map((b) => {
       if (typeof b === 'string') return b;
+      if (b.type === 'table') return b.html;
       return b.lang === 'svg' ? diagramHtml(b.code) : codeBlockHtml(b.lang, b.code);
     }).join('');
+  }
+
+  function toHtmlLight(blocks) {
+    let html = '';
+    const metas = [];
+    for (const b of blocks) {
+      if (typeof b === 'string') { html += b; continue; }
+      if (b.type === 'table') {
+        if (b.light) {
+          const index = metas.length;
+          metas.push(b.light);
+          html += `<div class="md-table-wrap"><table><thead><tr>${b.headHtml}</tr></thead><tbody data-md-light-table="${index}">${b.light.tailHtml}</tbody></table></div>`;
+        } else {
+          html += b.html;
+        }
+        continue;
+      }
+      html += b.lang === 'svg' ? diagramHtml(b.code) : codeBlockHtml(b.lang, b.code);
+    }
+    return { html, metas };
   }
 
   function render(markdown, progress) {
@@ -440,9 +561,14 @@
     if (!progress) return toHtml(renderBlocks(source.split('\n')));
     const base = progress.reuse;
     const offset = base?.offset || 0;
+    const incoming = progress.table && progress.table.start >= offset ? progress.table : null;
+    const tableState = { cache: incoming };
     const lines = source.slice(offset).split('\n');
-    const checkpoint = {};
-    const blocks = renderBlocks(lines, checkpoint);
+    const checkpoint = { reuseList: progress.reuseList };
+    const blocks = renderBlocks(lines, checkpoint, tableState, offset);
+    progress.list = checkpoint.list;
+    progress.listTail = checkpoint.listTail;
+    progress.table = tableState.cache && tableState.cache.start >= offset ? tableState.cache : null;
     progress.prefix = base;
     if (checkpoint.line) {
       progress.prefix = {
@@ -451,6 +577,9 @@
         html: (base?.html || '') + toHtml(blocks.slice(0, checkpoint.blocks))
       };
     }
+    const light = blocks.some(block => block.light) ? toHtmlLight(blocks) : null;
+    progress.light = light?.html || null;
+    progress.lightMetas = light?.metas || null;
     return (progress.prefix?.html || '') + toHtml(checkpoint.blocks ? blocks.slice(checkpoint.blocks) : blocks);
   }
 
@@ -471,18 +600,24 @@
       const last = frame;
       if (!streaming && last?.itemId === itemId) frame = null;
       if (streaming && last?.src === src) {
-        if (progress) progress.prefix = progress.reuse = last.prefix;
+        if (progress) {
+          progress.prefix = progress.reuse = last.prefix;
+          progress.table = last.table;
+          if (last.itemId === itemId) progress.list = last.list;
+        }
         return last.html;
       }
       if (oversized?.src === src) return oversized.html;
       const hit = history.get(src);
       if (hit !== undefined) return hit;
-      if (progress && last?.prefix && last.itemId === itemId && src.startsWith(last.src)) {
-        progress.reuse = last.prefix;
+      if (progress && last?.itemId === itemId && src.startsWith(last.src)) {
+        if (last.prefix) progress.reuse = last.prefix;
+        if (last.table) progress.table = last.table;
+        if (last.list) progress.reuseList = last.list;
       }
       const html = last?.src === src ? last.html : parse(src, progress);
       const size = src.length + html.length;
-      if (streaming) frame = { src, html, itemId, prefix: progress?.prefix };
+      if (streaming) frame = { src, html, itemId, prefix: progress?.prefix, table: progress?.table, list: progress?.list };
       else {
         // Keep one oversized finished reply so unchanged inline images do not
         // reparse each frame. Like the live frame, it is scoped to this thread.

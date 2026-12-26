@@ -122,8 +122,11 @@ process.stdout.write('\nnetwork: prompt wiring\n');
 test('every non-OpenAI family is told to use websearch', () => {
   for (const name of ['deepseek', 'gemini', 'qwen', 'kimi', 'glm', 'default']) {
     const text = fs.readFileSync(path.join(ROOT, 'src/main/prompts/models', `${name}.md`), 'utf-8');
-    assert.ok(/websearch/.test(text), `${name} must mention the websearch command`);
-    assert.ok(/hosted tool/.test(text), `${name} must warn that web_search has no backend`);
+    assert.match(text, /\bwebsearch\s+"/, `${name} must show how to use the websearch command`);
+    const warning = text.split(/[.\n]/).some((sentence) =>
+      /\bhosted\b/i.test(sentence) && /\bweb_search\b/.test(sentence) &&
+      /\b(?:unavailable|no (?:hosted `web_search` )?backend)\b/i.test(sentence));
+    assert.ok(warning, `${name} must warn that hosted web_search is unavailable`);
     assert.ok(!/There is no working search tool/.test(text), `${name} still claims search is impossible`);
   }
 });

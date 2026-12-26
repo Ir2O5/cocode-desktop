@@ -154,5 +154,19 @@ test('auto conversation titles default on and can be switched off', () => {
   assert.strictEqual(settings.updateSettings({ autoTitle: 'false' }).autoTitle, true, 'only an explicit false turns it off');
 });
 
+test('conversation font size defaults to 14 px, clamps to 12–20 and persists', () => {
+  const settings = require(path.join(ROOT, 'src/main/settings.cjs'));
+  assert.ok(allowList().has('fontSize'));
+  assert.strictEqual(settings.loadSettings().fontSize, 14);
+  assert.strictEqual(settings.publicSettings().fontSize, 14);
+  assert.strictEqual(settings.updateSettings({ fontSize: 18 }).fontSize, 18);
+  assert.strictEqual(settings.loadSettings().fontSize, 18, 'the value is written to disk');
+  assert.strictEqual(settings.updateSettings({ fontSize: 99 }).fontSize, 20, 'clamps above the range');
+  assert.strictEqual(settings.updateSettings({ fontSize: 4 }).fontSize, 12, 'clamps below the range');
+  assert.strictEqual(settings.updateSettings({ fontSize: 15.6 }).fontSize, 16, 'stores whole pixels');
+  assert.strictEqual(settings.updateSettings({ fontSize: '17' }).fontSize, 17, 'accepts a numeric string');
+  assert.strictEqual(settings.updateSettings({ fontSize: 'large' }).fontSize, 14, 'invalid values fall back to the default');
+  assert.strictEqual(settings.updateSettings({ fontSize: null }).fontSize, 14);
+});
 process.stdout.write(`\n${passed} passed, ${failures.length} failed\n\n`);
 if (failures.length) process.exit(1);

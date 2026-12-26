@@ -21,6 +21,7 @@ const { spawnSync } = require('child_process');
 const { nativeLevelsFor, catalogFor, nativeDefaultFor } = require('../src/main/model-profiles.cjs');
 const { renderCodexConfig } = require('../src/main/codex-config.cjs');
 const { appSource, fnBody } = require('./renderer-source.cjs');
+const { isReleaseCheckout } = require('./artifact-policy.cjs');
 
 const ROOT = path.join(__dirname, '..');
 let pass = 0;
@@ -33,7 +34,7 @@ console.log('Goal mode + persistent');
 
 check('GPT-6.3 Astra 提供 persistent 档位，默认仍是 low', () => {
   const levels = nativeLevelsFor('GPT-6.3-Astra');
-  assert.deepStrictEqual(levels.map((l) => l.effort), ['low', 'medium', 'high', 'xhigh', 'max', 'persistent']);
+  assert.deepStrictEqual(levels.map((l) => l.effort), ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
   assert.strictEqual(levels.at(-1).label, '∞');
   assert.strictEqual(nativeDefaultFor('GPT-6.3-Astra'), 'low');
   assert.ok(catalogFor('GPT-6.3-Astra').supported_reasoning_levels.some((l) => l.effort === 'persistent'));
@@ -46,34 +47,7 @@ check('其他 Astra 模型不开放 persistent', () => {
   }
 });
 
-check('生成的 catalog 为 6.3 Astra 带上内置 persistent 指令与 24h 预算', () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cocode-goal-test-'));
-  fs.mkdirSync(path.join(home, 'codex_home'), { recursive: true });
-  const script = `
-    const mc = require(${JSON.stringify(path.join(ROOT, 'src/main/model-catalog.cjs'))});
-    const ids = ['gpt-6.3-astra', 'gpt-6.2-astra', 'GPT-6.3-Astra', 'codex/GPT-6.3-Astra-2026-12-11', 'GPT-6.2-Sol'];
-    const p = mc.writeCatalog(${JSON.stringify(path.join(ROOT, 'bin/mac-arm64/codex'))}, ids, { contextWindow: 500000, multiAgent: false });
-    if (!p) process.exit(2);
-    const c = JSON.parse(require('fs').readFileSync(p, 'utf8'));
-    const a = c.models.find((m) => m.slug === 'gpt-6.3-astra');
-    const b = c.models.find((m) => m.slug === 'gpt-6.2-astra');
-    console.log(JSON.stringify({
-      levels: a.supported_reasoning_levels.map((l) => l.effort),
-      budgetSeconds: a.model_messages.persistent_turn_budget && a.model_messages.persistent_turn_budget.budget_seconds,
-      refresh: a.model_messages.persistent_turn_budget && a.model_messages.persistent_turn_budget.refresh_interval_seconds,
-      hasInstructions: Boolean(a.model_messages.persistent_instructions),
-      otherBudget: Boolean(b.model_messages.persistent_turn_budget),
-      aliasesMatch: c.models.slice(2, 4).every(m =>
-        m.model_messages.instructions_template === a.model_messages.instructions_template &&
-        m.model_messages.persistent_instructions === a.model_messages.persistent_instructions &&
-        m.model_messages.persistent_turn_budget?.budget_seconds === 86400),
-      isolated: c.models.every(m => !m.model_messages.instructions_template.includes('CoCode long-task continuity')) &&
-        a.model_messages.persistent_instructions.includes('CoCode long-task continuity') &&
-        a.model_messages.persistent_instructions.includes('persistent mode') &&
-        !b.model_messages.persistent_instructions && !c.models[4].model_messages.persistent_instructions,
-      distinctTemplates: new Set(c.models.map(m => m.model_messages.instructions_template)).size
-    }));
-  `;
+function buildWith(script, home) {
   let out;
   try {
     const res = spawnSync(process.execPath, ['-e', script], { env: { ...process.env, CODEX_AGENT_HOME: home }, encoding: 'utf8' });
@@ -82,7 +56,15 @@ check('生成的 catalog 为 6.3 Astra 带上内置 persistent 指令与 24h 预
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
-  assert.deepStrictEqual(out.levels, ['low', 'medium', 'high', 'xhigh', 'max', 'persistent']);
+  return out;
+}
+
+function verifyCatalog(out) {
+  assert.deepStrictEqual(out.levels, ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
+  assert.strictEqual(out.agentEffort, 'xhigh');
+  assert.strictEqual(out.agentVersion, 'v2');
+  assert.strictEqual(out.agentAliasMatch, true);
+  assert.strictEqual(out.noAgentEffort, null);
   assert.strictEqual(out.budgetSeconds, 86400);
   assert.strictEqual(out.refresh, 43200);
   assert.strictEqual(out.hasInstructions, true);
@@ -90,7 +72,124 @@ check('生成的 catalog 为 6.3 Astra 带上内置 persistent 指令与 24h 预
   assert.strictEqual(out.aliasesMatch, true);
   assert.strictEqual(out.isolated, true);
   assert.strictEqual(out.distinctTemplates, 3);
+}
+
+check('固定样例生成 6.3 Astra persistent 目录（公开快照可运行）', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cocode-goal-fixture-'));
+  fs.mkdirSync(path.join(home, 'codex_home'), { recursive: true });
+  const ids = ['gpt-6.3-astra', 'gpt-6.2-astra', 'GPT-6.3-Astra', 'codex/GPT-6.3-Astra-2026-12-11', 'GPT-6.2-Sol'];
+  const base = {
+    'gpt-5.5': {
+      slug: 'gpt-5.5', comp_hash: 'fixture', max_context_window: 400000,
+      input_modalities: ['text', 'image'], model_messages: {}
+    },
+    'gpt-6.3-astra': {
+      slug: 'gpt-6.3-astra', comp_hash: 'fixture', max_context_window: 872000,
+      input_modalities: ['text', 'image', 'audio'], multi_agent_version: 'v2',
+      experimental_supported_tools: ['multi_agent_v2_in_code_mode', 'request_user_input_async'],
+      model_messages: {
+        instructions_template: 'OpenAI GPT-6.3 Astra official template',
+        persistent_instructions: 'You are working in persistent mode.',
+        persistent_turn_budget: { budget_seconds: 86400, refresh_interval_seconds: 43200 }
+      }
+    },
+    'gpt-6.2-astra': {
+      slug: 'gpt-6.2-astra', comp_hash: 'fixture', max_context_window: 500000,
+      input_modalities: ['text', 'image'],
+      model_messages: { instructions_template: 'OpenAI GPT-6.2 Astra official template' }
+    },
+    'gpt-6.2-sol': {
+      slug: 'gpt-6.2-sol', comp_hash: 'fixture', max_context_window: 500000,
+      input_modalities: ['text', 'image'],
+      model_messages: { instructions_template: 'OpenAI GPT-6.2 Sol official template' }
+    }
+  };
+  const fixture = {
+    entry: base['gpt-5.5'],
+    entries: base,
+    persistent: {
+      'gpt-6.3-astra': {
+        persistent_instructions: 'You are working in persistent mode.',
+        persistent_turn_budget: { budget_seconds: 86400, refresh_interval_seconds: 43200 }
+      }
+    },
+    multiAgent: { 'gpt-6.3-astra': 'xhigh' }
+  };
+  const script = `
+    const mc = require(${JSON.stringify(path.join(ROOT, 'src/main/model-catalog.cjs'))});
+    const fixture = ${JSON.stringify(fixture)};
+    const ids = ${JSON.stringify(ids)};
+    const all = mc.buildCatalog(fixture, ids, { contextWindow: 500000, multiAgent: false }).models;
+    const agentModels = mc.buildCatalog(fixture, ids.slice(0, 1).concat(ids[3]), { contextWindow: 500000, multiAgent: true }).models;
+    const a = all.find((m) => m.slug === 'gpt-6.3-astra');
+    const b = all.find((m) => m.slug === 'gpt-6.2-astra');
+    const agent = agentModels.find((m) => m.slug === 'gpt-6.3-astra');
+    console.log(JSON.stringify({
+      levels: a.supported_reasoning_levels.map((l) => l.effort),
+      budgetSeconds: a.model_messages.persistent_turn_budget && a.model_messages.persistent_turn_budget.budget_seconds,
+      refresh: a.model_messages.persistent_turn_budget && a.model_messages.persistent_turn_budget.refresh_interval_seconds,
+      hasInstructions: Boolean(a.model_messages.persistent_instructions),
+      otherBudget: Boolean(b.model_messages.persistent_turn_budget),
+      aliasesMatch: all.slice(2, 4).every(m =>
+        m.model_messages.instructions_template === a.model_messages.instructions_template &&
+        m.model_messages.persistent_instructions === a.model_messages.persistent_instructions &&
+        m.model_messages.persistent_turn_budget?.budget_seconds === 86400),
+      isolated: all.every(m => !m.model_messages.instructions_template.includes('CoCode long-task continuity')) &&
+        a.model_messages.persistent_instructions.includes('CoCode long-task continuity') &&
+        a.model_messages.persistent_instructions.includes('persistent mode') &&
+        !b.model_messages.persistent_instructions && !all[4].model_messages.persistent_instructions,
+      distinctTemplates: new Set(all.map(m => m.model_messages.instructions_template)).size,
+      agentEffort: agent.multi_agent_reasoning_effort,
+      agentVersion: agent.multi_agent_version,
+      agentAliasMatch: agentModels.length === 2 && agentModels.every((m) => m.multi_agent_reasoning_effort === 'xhigh'),
+      noAgentEffort: a.multi_agent_reasoning_effort
+    }));
+  `;
+  verifyCatalog(buildWith(script, home));
 });
+
+if (!isReleaseCheckout()) {
+  console.log('  skip 真实 Codex 二进制目录校验（公开快照不包含预编译引擎，由发行验证执行）');
+} else {
+  check('真实 Codex 二进制生成 6.3 Astra persistent 目录', () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cocode-goal-test-'));
+    fs.mkdirSync(path.join(home, 'codex_home'), { recursive: true });
+    const script = `
+      const mc = require(${JSON.stringify(path.join(ROOT, 'src/main/model-catalog.cjs'))});
+      const ids = ['gpt-6.3-astra', 'gpt-6.2-astra', 'GPT-6.3-Astra', 'codex/GPT-6.3-Astra-2026-12-11', 'GPT-6.2-Sol'];
+      const agentPath = mc.writeCatalog(${JSON.stringify(path.join(ROOT, 'bin/mac-arm64/codex'))}, ['gpt-6.3-astra', 'codex/GPT-6.3-Astra-2026-12-11'], { contextWindow: 500000, multiAgent: true });
+      if (!agentPath) process.exit(2);
+      const agentModels = JSON.parse(require('fs').readFileSync(agentPath, 'utf8')).models;
+      const agent = agentModels.find((m) => m.slug === 'gpt-6.3-astra');
+      const p = mc.writeCatalog(${JSON.stringify(path.join(ROOT, 'bin/mac-arm64/codex'))}, ids, { contextWindow: 500000, multiAgent: false });
+      if (!p) process.exit(2);
+      const c = JSON.parse(require('fs').readFileSync(p, 'utf8'));
+      const a = c.models.find((m) => m.slug === 'gpt-6.3-astra');
+      const b = c.models.find((m) => m.slug === 'gpt-6.2-astra');
+      console.log(JSON.stringify({
+        levels: a.supported_reasoning_levels.map((l) => l.effort),
+        budgetSeconds: a.model_messages.persistent_turn_budget && a.model_messages.persistent_turn_budget.budget_seconds,
+        refresh: a.model_messages.persistent_turn_budget && a.model_messages.persistent_turn_budget.refresh_interval_seconds,
+        hasInstructions: Boolean(a.model_messages.persistent_instructions),
+        otherBudget: Boolean(b.model_messages.persistent_turn_budget),
+        aliasesMatch: c.models.slice(2, 4).every(m =>
+          m.model_messages.instructions_template === a.model_messages.instructions_template &&
+          m.model_messages.persistent_instructions === a.model_messages.persistent_instructions &&
+          m.model_messages.persistent_turn_budget?.budget_seconds === 86400),
+        isolated: c.models.every(m => !m.model_messages.instructions_template.includes('CoCode long-task continuity')) &&
+          a.model_messages.persistent_instructions.includes('CoCode long-task continuity') &&
+          a.model_messages.persistent_instructions.includes('persistent mode') &&
+          !b.model_messages.persistent_instructions && !c.models[4].model_messages.persistent_instructions,
+        distinctTemplates: new Set(c.models.map(m => m.model_messages.instructions_template)).size,
+        agentEffort: agent.multi_agent_reasoning_effort,
+        agentVersion: agent.multi_agent_version,
+        agentAliasMatch: agentModels.length === 2 && agentModels.every((m) => m.multi_agent_reasoning_effort === 'xhigh'),
+        noAgentEffort: a.multi_agent_reasoning_effort
+      }));
+    `;
+    verifyCatalog(buildWith(script, home));
+  });
+}
 
 check('Codex 配置打开 goals 特性，multi_agent v1 仍关闭', () => {
   const toml = renderCodexConfig({ authMode: 'apiKey', api: { baseUrl: 'http://x' }, model: 'gpt-6.3-astra', multiAgent: true, retry: {} }, {});

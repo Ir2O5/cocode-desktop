@@ -61,7 +61,7 @@ test('24 consecutive reads emit one notice and one steer', () => {
   assert.strictEqual(notices.length, 1, 'the 24th read must nudge the model');
   assert.strictEqual(requests.length, 1, 'the nudge is delivered as a session/prompt steer');
   assert.strictEqual(requests[0].params.prompt[0].type, 'text');
-  assert.ok(requests[0].params.prompt[0].text.includes('停止继续搜索'));
+  assert.ok(/Stop searching now|停止继续搜索/.test(requests[0].params.prompt[0].text));
   assert.strictEqual(finished.length, 0, 'the nudge must not end the turn');
 });
 

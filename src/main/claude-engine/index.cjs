@@ -8,11 +8,15 @@ const { EventEmitter } = require('events');
 const { execFileSync, execFile } = require('child_process');
 const { ensureDir, writeFileAtomic } = require('../paths.cjs');
 const { historyIndex, pageOf, readTurnPage } = require('../turn-pages.cjs');
+const { pageOfThreads } = require('../thread-list.cjs');
+const pendingTurns = require('../unsaved-turns.cjs');
+const { TurnWriter } = require('../turn-writer.cjs');
 const { AcpConnection, safeAcpDiagnostic } = require('./acp-connection.cjs');
 const mcpServers = require('../mcp/servers.cjs');
 const runtime = require('./runtime.cjs');
 const { languageDirective } = require('../thinking-language.cjs');
 const screenRules = require('../../shared/screen-rules.js');
+const { isBrowserToolCall } = require('../../shared/browser-tools.js');
 const { userInstructionBlock } = require('../user-instructions.cjs');
 const eventLog = require('../event-log.cjs');
 // Pure, DOM-free comparison shared with the renderer (public-text.js).
@@ -78,7 +82,7 @@ const RECYCLE_AFTER_MS = Number(process.env.COCODE_CLAUDE_RECYCLE_MS) || 15 * 60
 const RECYCLE_SWEEP_MS = Math.min(60000, Math.max(20, Math.round(RECYCLE_AFTER_MS / 4)));
 // What the engine starts for itself and takes down with it. Anything else under
 // it (a dev server left in the background, say) is the user's.
-const OWN_CHILD_RE = /mcp-image-relay|cua-driver|CuaDriver|opencode/;
+const OWN_CHILD_RE = /mcp-image-relay|cocode-cua|Cocode-cua|CocodeCua|cua-driver|CuaDriver|opencode/;
 
 // Most Windows installations have no sqlite3 CLI. Repeatedly searching PATH
 // for a missing executable blocks the main thread even when the spawn fails.
@@ -178,12 +182,18 @@ class ClaudeEngine extends EventEmitter {
     this.conns = new Map(); // key -> { conn, key, mode, sessions: Set }
     this.sessionConn = new Map(); // threadId -> conn entry
     this.state = new Map(); // threadId -> live turn state
-    this.unsavedTurns = new Map(); // finished turns awaiting a successful history write
+    this.unsavedTurns = pendingTurns.loadPending(TURNS_DIR); // finished turns awaiting a history write
+    this.historyWritten = pendingTurns.loadWritten(TURNS_DIR);
+    this.freshThreads = new Set();
+    this.memoryOnlyUnsaved = new Set();
+    this._writer = deps.backgroundPersistence ? new TurnWriter() : null;
     this.requests = new Map(); // public request id -> { entry, rawId, threadId, options, toolCallId }
     this.watchdogs = new Map(); // threadId -> interval that closes a silent turn
+    this._screenState = new Map(); // threadId -> { entry, mode } last screen note sent on this connection
     this._usageAt = new Map(); // threadId -> last mid-turn usage read (ms)
     this._usageBusy = new Set(); // threadIds with a usage read in flight
     this.threads = this._readStore();
+    this._migrateHistoryMarkers();
     this.prompt = '';
   }
 
@@ -309,25 +319,123 @@ class ClaudeEngine extends EventEmitter {
     writeFileAtomic(STORE, JSON.stringify(this.threads, null, 2));
   }
 
-  _turns(id, { strict = false } = {}) {
-    let turns = [];
-    try {
-      turns = JSON.parse(fs.readFileSync(turnsPath(id), 'utf-8'));
-      if (!Array.isArray(turns)) throw new Error('Invalid Claude turn history');
-    } catch (err) {
-      if (strict && err.code !== 'ENOENT') throw err;
-      turns = [];
+  _migrateHistoryMarkers() {
+    let changed = false;
+    for (const t of this.threads || []) {
+      if (!t || this.historyWritten.has(t.id)) continue;
+      try {
+        if (fs.statSync(turnsPath(t.id)).isFile()) { this.historyWritten.add(t.id); changed = true; }
+      } catch (_) {}
     }
-    const pending = this.unsavedTurns.get(id);
-    if (!pending?.length) return turns;
-    const saved = new Set(turns.map((turn) => turn.id));
-    return turns.concat(pending.filter((turn) => !saved.has(turn.id)));
+    if (changed) pendingTurns.saveWritten(TURNS_DIR, this.historyWritten);
+  }
+
+  _allowsMissingHistory(id) {
+    // A conversation without a written-history marker may save its first
+    // reply even after a restart. Once a file has been recorded, a missing one
+    // is treated as lost history instead of being recreated from a new turn.
+    return !this.historyWritten.has(id);
+  }
+
+  _markHistoryWritten(id) {
+    this.freshThreads.delete(id);
+    if (this.historyWritten.has(id)) return;
+    this.historyWritten.add(id);
+    pendingTurns.saveWritten(TURNS_DIR, this.historyWritten);
+  }
+
+  _unmarkHistoryWritten(id) {
+    this.freshThreads.delete(id);
+    if (!this.historyWritten.delete(id)) return;
+    pendingTurns.saveWritten(TURNS_DIR, this.historyWritten);
+  }
+
+  _readTurnsStrict(id) {
+    let raw;
+    try { raw = fs.readFileSync(turnsPath(id), 'utf-8'); }
+    catch (err) {
+      if (err.code === 'ENOENT') {
+        if (this._allowsMissingHistory(id)) return [];
+        const missing = new Error(`Claude 历史文件不存在或无法访问：${id}`);
+        missing.code = 'HISTORY_MISSING';
+        throw missing;
+      }
+      throw err;
+    }
+    let data;
+    try { data = JSON.parse(raw); }
+    catch (err) {
+      const corrupt = new Error(`Claude 历史记录损坏：${err.message}`);
+      corrupt.code = 'HISTORY_CORRUPT';
+      throw corrupt;
+    }
+    if (!Array.isArray(data)) {
+      const wrong = new Error('Claude 历史记录根节点不是数组');
+      wrong.code = 'HISTORY_FORMAT';
+      throw wrong;
+    }
+    return data;
+  }
+
+  _turns(id, { strict = false } = {}) {
+    const pending = this.unsavedTurns.get(id) || [];
+    try {
+      return pendingTurns.mergeTurns(this._readTurnsStrict(id), pending);
+    } catch (err) {
+      if (strict) throw err;
+      return pendingTurns.mergeTurns([], pending);
+    }
   }
 
   _saveTurns(id, turns) {
     ensureDir(TURNS_DIR);
-    writeFileAtomic(turnsPath(id), JSON.stringify(turns));
-    this.unsavedTurns.delete(id);
+    const data = pendingTurns.mergeTurns(turns, []);
+    writeFileAtomic(turnsPath(id), JSON.stringify(data));
+    this._markHistoryWritten(id);
+    pendingTurns.forgetPending(TURNS_DIR, this.unsavedTurns, id);
+    this.memoryOnlyUnsaved.delete(id);
+    return data.length;
+  }
+
+  _rememberUnsaved(threadId, turn) {
+    const persisted = pendingTurns.rememberPending(TURNS_DIR, this.unsavedTurns, threadId, turn);
+    if (persisted) this.memoryOnlyUnsaved.delete(threadId);
+    else this.memoryOnlyUnsaved.add(threadId);
+    return persisted;
+  }
+
+  _forgetPending(threadId, ids = null) {
+    pendingTurns.forgetPending(TURNS_DIR, this.unsavedTurns, threadId, ids);
+    if (!this.unsavedTurns.has(threadId)) this.memoryOnlyUnsaved.delete(threadId);
+  }
+
+  _writerKey(id) { return `claude:${id}`; }
+
+  async _waitPersist(id) {
+    if (this._writer) await this._writer.waitFor(this._writerKey(id));
+  }
+
+  flushPersistence() { return this._writer ? this._writer.drain() : Promise.resolve(); }
+
+  closePersistence() { return this._writer ? this._writer.close() : Promise.resolve(); }
+
+  retryUnsavedHistory(threadId) {
+    const ids = threadId == null ? [...this.unsavedTurns.keys()] : [threadId];
+    let saved = true, remaining = 0;
+    for (const id of ids) {
+      if (!this.unsavedTurns.has(id)) continue;
+      try {
+        const merged = this._turns(id, { strict: true });
+        this._saveTurns(id, merged);
+        this._forgetPending(id);
+        const t = this.thread(id);
+        if (t) { t.updatedAt = now(); try { this._saveStore(); } catch (_) {} }
+      } catch (err) {
+        saved = false;
+        remaining += (this.unsavedTurns.get(id) || []).length;
+      }
+    }
+    return { saved, remaining };
   }
 
   /**
@@ -512,7 +620,19 @@ class ClaudeEngine extends EventEmitter {
     // behaves identically whichever engine a conversation happens to run on.
     const shell = runtime.shellFor(this.deps.app, mode, this.deps.extraWritable());
     const rawScreenRules = screenRules.rules();
-    const threadPrompt = this.prompt ? String(this.prompt).split(rawScreenRules).join('').replace(/\n{3,}/g, '\n\n').trim() : '';
+    const takeoverRules = screenRules.takeover();
+    const deniedScreenRules = screenRules.denied();
+    const threadRaw = this.prompt ? String(this.prompt) : '';
+    // Only a conversation started with the screen grant gets the rules in its
+    // system prompt; takeover adds its own discipline block. A denied
+    // conversation keeps the short "do not call" note app.js put in
+    // developerInstructions, and never the rules.
+    const threadScreenAllowed = threadRaw.includes(rawScreenRules) && !threadRaw.includes(deniedScreenRules);
+    const threadTakeover = threadRaw.includes(takeoverRules);
+    const threadPrompt = threadRaw.split(rawScreenRules).join('').split(takeoverRules).join('').replace(/\n{3,}/g, '\n\n').trim();
+    const screenPrompt = threadScreenAllowed
+      ? [screenRules.text(s, undefined, process.platform), threadTakeover ? takeoverRules : ''].filter(Boolean).join('\n\n')
+      : '';
     const prompt = [
       runtime.basePrompt(s, extraModel),
       require('../prompt-store.cjs').localSystemPrompt(s),
@@ -520,13 +640,14 @@ class ClaudeEngine extends EventEmitter {
       runtime.windowsShellNote(shell),
       threadPrompt,
       userInstructionBlock(s.developerInstructions),
-      screenRules.text(s),
+      screenPrompt,
       languageDirective(s)
     ].filter(Boolean).join('\n\n');
     // One entry per model, even when a thread still carries the old routing id
     // and the picker now uses the public one. Prefer the model being opened so
     // a renamed thread registers its public id, not the retired alias.
-    const offered = require('../model-catalog.cjs').readOfferedSlugs();
+    const routing = require('../model-catalog.cjs').readOfferedModels();
+    const offered = routing.map((row) => row.id);
     const models = [];
     for (const m of [extraModel, s.model, ...this.threads.map((t) => t.model), ...offered.filter((id) => /claude|anthropic/i.test(id))]) {
       if (!/claude|anthropic/i.test(m || '')) continue;
@@ -548,7 +669,7 @@ class ClaudeEngine extends EventEmitter {
       skills: skills.sources,
       skillDeny: skills.deny,
       multiAgent: s.multiAgent,
-      customAgents: s.multiAgent === false ? [] : require('../custom-agents.cjs').allAgents(s, offered),
+      customAgents: s.multiAgent === false ? [] : require('../custom-agents.cjs').allAgents(s, routing, { channel: 'claude' }),
       offered,
       subagentModel: s.subagentModel,
       subagentEffort: s.subagentEffort,
@@ -838,16 +959,15 @@ class ClaudeEngine extends EventEmitter {
       case 'thread/tokenUsage/refresh': return this._refreshUsageNow(params.threadId);
       case 'thread/turns/list': {
         const id = params.threadId;
+        if (this._writer) await this._waitPersist(id);
         const file = turnsPath(id);
         const page = !this.unsavedTurns.has(id) && await readTurnPage(file, historyIndex(file), params);
         // A failed write can leave newer turns in memory, even during the read.
         if (this.unsavedTurns.has(id)) return { ...pageOf(this._turns(id), params), unsaved: true };
         return page || pageOf(this._turns(id), params);
       }
-      case 'thread/list': {
-        const list = this.threads.filter((t) => Boolean(t.archived) === Boolean(params.archived) && (!params.cwd || t.cwd === params.cwd));
-        return { data: list.sort((a, b) => b.updatedAt - a.updatedAt).map((t) => this._public(t)), nextCursor: null };
-      }
+      case 'thread/list':
+        return pageOfThreads(this.threads, params, (t) => this._public(t));
       case 'thread/name/set': {
         const t = this.thread(params.threadId);
         if (t) {
@@ -888,6 +1008,7 @@ class ClaudeEngine extends EventEmitter {
     const res = await entry.conn.request('session/new', { cwd: params.cwd, mcpServers: this._mcpServers(entry) }, 60000);
     const t = { id: res.sessionId, name: null, preview: '', cwd: params.cwd, model: params.model || '', developerInstructions: typeof params.developerInstructions === 'string' ? params.developerInstructions : '', createdAt: now(), updatedAt: now(), archived: false };
     this.threads.push(t);
+    this.freshThreads.add(t.id);
     this._saveStore();
     entry.sessions.add(t.id);
     this.sessionConn.set(t.id, entry);
@@ -898,8 +1019,9 @@ class ClaudeEngine extends EventEmitter {
 
   async _fork(params) {
     const t = this.thread(params.threadId);
-    const turns = this._turns(params.threadId);
     if (!t) throw new Error('会话不存在');
+    await this._waitPersist(t.id);
+    const turns = this._turns(t.id, { strict: true });
     const entry = await this._attach(t.id, MODE_BY_SANDBOX[params.sandbox] || MODE_BY_SANDBOX[SANDBOX_TYPE[params.sandbox]] || 'default');
     // Forking at the newest turn is what ACP does natively. Anything earlier
     // needs opencode's HTTP fork, which copies only the messages before a cut.
@@ -939,7 +1061,8 @@ class ClaudeEngine extends EventEmitter {
     const t = this.thread(params.threadId);
     if (!t) throw new Error('会话不存在');
     if (this.state.has(t.id)) throw new Error('请先停止当前任务，再编辑消息');
-    const turns = this._turns(t.id);
+    await this._waitPersist(t.id);
+    const turns = this._turns(t.id, { strict: true });
     const idx = turns.findIndex((x) => x.id === params.beforeTurnId);
     if (idx < 0) throw new Error('找不到要编辑的那一轮');
     const entry = await this._attach(t.id, 'default');
@@ -970,6 +1093,7 @@ class ClaudeEngine extends EventEmitter {
     const t = this.thread(params.threadId);
     if (!t) throw new Error('会话不存在');
     if (this.state.has(t.id)) throw new Error('当前任务结束后才能压缩');
+    await this._waitPersist(t.id);
     const entry = this.sessionConn.get(t.id) || await this._attach(t.id, 'default');
     const startedAt = Date.now();
     const turnId = `compact-${startedAt.toString(36)}`;
@@ -988,11 +1112,17 @@ class ClaudeEngine extends EventEmitter {
       id: turnId, status: error ? 'failed' : 'completed', items: [item],
       startedAt: Math.floor(startedAt / 1000), completedAt: now(), durationMs: Date.now() - startedAt, error, usage: null
     };
-    this._rememberFinishedTurn(t.id, turn);
-    this.emit('notification', 'item/completed', { threadId: t.id, turnId, item });
-    this.emit('notification', 'turn/completed', { threadId: t.id, turn, historySaved: !this.unsavedTurns.has(t.id) });
-    // The context just shrank; re-read it so the ring drops right away.
-    this._refreshUsageNow(t.id).catch(() => {});
+    const remember = this._rememberFinishedTurn(t.id, turn);
+    const finish = () => {
+      this.emit('notification', 'item/completed', { threadId: t.id, turnId, item });
+      const historySaved = !this.unsavedTurns.has(t.id);
+      this.emit('notification', 'turn/completed', { threadId: t.id, turn, historySaved });
+      if (!historySaved) this.emit('notice', { threadId: t.id, turnId, kind: 'history', message: '压缩结果尚未保存到历史文件；已保留待写记录，原会话文件未被覆盖。' });
+      // The context just shrank; re-read it so the ring drops right away.
+      this._refreshUsageNow(t.id).catch(() => {});
+    };
+    if (remember && typeof remember.then === 'function') await remember.then(finish, finish);
+    else finish();
     if (error) throw new Error(error.message);
     return {};
   }
@@ -1040,6 +1170,7 @@ class ClaudeEngine extends EventEmitter {
   async _turnStart(params) {
     const t = this.thread(params.threadId);
     if (!t) throw new Error('会话不存在');
+    await this._waitPersist(t.id);
     const live = this.state.get(t.id);
     if (live) {
       if (params._cocodePeerMessage) throw new Error('上一轮还在运行');
@@ -1097,6 +1228,29 @@ class ClaudeEngine extends EventEmitter {
 
     const turnId = rid('turn');
     const prompt = this._promptFrom(params.input || []);
+    // Screen control is granted per conversation in three states. The system
+    // prompt is fixed when the connection opens, so a switch mid-conversation
+    // is delivered as a short context block ahead of the user's message; the
+    // visible bubble still shows only params.input. Each connection starts from
+    // what its system prompt says (thread developerInstructions), then tracks
+    // what it was told.
+    const screenTurn = screenRules.turnState(params);
+    if (screenTurn !== null) {
+      const threadText = typeof t.developerInstructions === 'string' ? t.developerInstructions : '';
+      const threadMode = threadText.includes(screenRules.takeover())
+        ? 'takeover'
+        : threadText.includes(screenRules.rules()) ? 'window' : 'off';
+      const states = this._screenState || (this._screenState = new Map());
+      const seen = states.get(t.id);
+      const previous = seen && seen.entry === entry ? seen.mode : threadMode;
+      if (screenTurn !== previous) {
+        const text = screenTurn === 'takeover'
+          ? [screenRules.rules(), screenRules.takeover()].join('\n\n')
+          : screenTurn === 'window' ? screenRules.rules() : screenRules.denied();
+        prompt.unshift({ type: 'text', text: `<screen_control>\n${text}\n</screen_control>` });
+      }
+      states.set(t.id, { entry, mode: screenTurn });
+    }
     // The project's AGENTS.md / CLAUDE.md, once per session (and again after a
     // compaction, which may summarise it away). The user's message bubble shows
     // only what they typed.
@@ -1291,12 +1445,9 @@ class ClaudeEngine extends EventEmitter {
     clearTimeout(st.cancelTimer);
     this._clearWatchdog(threadId);
     eventLog.log('turn', 'finish', { thread: threadId, status, durationMs: Date.now() - st.startedAt, error: error && (error.code || error.message) });
-    // Never leave an approval unanswered: the agent would sit on it forever and
-    // the next prompt would queue behind a request nobody can see any more.
     this._denyPending(threadId);
     this.state.delete(threadId);
     for (const item of st.open.values()) this._complete(threadId, st, item, status === 'completed' ? 'completed' : 'interrupted');
-    // Preserve reasoning as reasoning; never relabel it as a successful reply.
     if (status === 'completed' && !error) {
       const visible = st.items.some((i) => i.type === 'agentMessage' && String(i.text || '').trim());
       const worked = st.items.some((i) => i.type !== 'userMessage' && i.type !== 'agentMessage' && i.type !== 'reasoning');
@@ -1305,12 +1456,9 @@ class ClaudeEngine extends EventEmitter {
         error = { code: 'empty_response', message: '模型没有返回正文或工具执行，任务未完成。请重试，或换一个模型。' };
       }
     }
-    // Exact spend for this session, read from opencode's own records: the ACP
-    // events only carry context size, so without this the Claude channel shows
-    // no token usage at all.
     const usage = this._usageFor(threadId);
     const turn = { id: st.turnId, model: st.model || null, status, items: st.items, startedAt: Math.floor(st.startedAt / 1000), completedAt: now(), durationMs: Date.now() - st.startedAt, error: error || null, usage: usage || null, recovery: st.recovery || null };
-    this._rememberFinishedTurn(threadId, turn);
+    const remember = this._rememberFinishedTurn(threadId, turn);
     const t = this.thread(threadId);
     if (t) {
       t.updatedAt = now();
@@ -1319,28 +1467,49 @@ class ClaudeEngine extends EventEmitter {
     }
     if ([...this.requests.values()].some((r) => r.parentThreadId === threadId)) this._denyPending(threadId);
     for (const [pid, r] of this.requests) if (r.threadId === threadId) this.requests.delete(pid);
-    if (usage) this._emitUsage(threadId, usage);
-    this.emit('notification', 'turn/completed', { threadId, turn, historySaved: !this.unsavedTurns.has(threadId) });
-    this.emit('notification', 'thread/status/changed', { threadId, status: { type: 'idle' } });
-    // A message typed while this turn was running is delivered now, as a normal
-    // follow-up turn. Only after a clean finish: an interrupted or failed turn
-    // must not silently pull the user's next message into a fresh run.
     const queued = status === 'completed' && st.steer && st.steer.length ? st.steer : null;
-    if (queued) {
-      setImmediate(() => {
-        this._turnStart({ threadId, input: queued, _noUserItem: true })
-          .catch((err) => console.error('[claude-engine] queued message failed:', err.message));
-      });
+    const emitDone = (historySaved) => {
+      if (usage) this._emitUsage(threadId, usage);
+      this.emit('notification', 'turn/completed', { threadId, turn, historySaved });
+      if (!historySaved) {
+        const memoryOnly = this.memoryOnlyUnsaved.has(threadId);
+        this.emit('notice', { threadId, turnId: turn.id, kind: 'history', message: memoryOnly
+          ? '这一轮的回复尚未保存到历史文件，且连待写记录也无法落盘：目前仅保留在内存中，请先导出或释放磁盘空间后重试。'
+          : '这一轮的回复尚未保存到历史文件。已保留在内存和待写记录中，文件恢复后重试即可保存。' });
+      }
+      this.emit('notification', 'thread/status/changed', { threadId, status: { type: 'idle' } });
+      if (queued) {
+        setImmediate(() => {
+          this._turnStart({ threadId, input: queued, _noUserItem: true })
+            .catch((err) => console.error('[claude-engine] queued message failed:', err.message));
+        });
+      }
+    };
+    if (remember && typeof remember.then === 'function') {
+      remember.then((result) => {
+        try { emitDone(Boolean(result && result.saved)); }
+        catch (err) { console.warn('[claude-engine] completion after history write failed:', err.message); }
+      }, () => emitDone(false));
+      return;
     }
+    emitDone(!this.unsavedTurns.has(threadId));
   }
 
   _rememberFinishedTurn(threadId, turn) {
+    if (this._writer) {
+      const allowMissing = this._allowsMissingHistory(threadId);
+      const pending = (this.unsavedTurns.get(threadId) || []).slice();
+      const ids = [...new Set([...pending.map((x) => x.id), turn.id])];
+      this.unsavedTurns.set(threadId, pendingTurns.mergeTurns(pending, [turn]));
+      return this._writer.appendTurn({ key: this._writerKey(threadId), file: turnsPath(threadId), engine: 'claude', turn, pending, allowMissing })
+        .then(() => { this._forgetPending(threadId, ids); this._markHistoryWritten(threadId); return { saved: true }; },
+          (err) => { this._rememberUnsaved(threadId, turn); this._logFinishFailure(threadId, turn.id, 'history', err); return { saved: false, error: err }; });
+    }
     try {
       const turns = this._turns(threadId, { strict: true });
       this._saveTurns(threadId, [...turns, turn]);
     } catch (err) {
-      const pending = this.unsavedTurns.get(threadId) || [];
-      this.unsavedTurns.set(threadId, [...pending, turn]);
+      this._rememberUnsaved(threadId, turn);
       this._logFinishFailure(threadId, turn.id, 'history', err);
     }
   }
@@ -1436,9 +1605,10 @@ class ClaudeEngine extends EventEmitter {
    * own session row is left alone — ACP has no delete, and a stray row in its
    * sqlite is invisible to the user once the thread is gone from our list.
    */
-  _delete(threadId) {
+  async _delete(threadId) {
     const t = this.thread(threadId);
     if (!t) return {};
+    await this._waitPersist(threadId);
     if (this.state.has(threadId)) {
       this._denyPending(threadId);
       const entry = this.sessionConn.get(threadId);
@@ -1451,7 +1621,8 @@ class ClaudeEngine extends EventEmitter {
     this.threads = this.threads.filter((x) => x.id !== threadId);
     this._saveStore();
     try { fs.rmSync(path.join(TURNS_DIR, `${threadId.replace(/[^\w-]/g, '')}.json`), { force: true }); } catch (_) {}
-    this.unsavedTurns.delete(threadId);
+    this._forgetPending(threadId);
+    this._unmarkHistoryWritten(threadId);
     this._usageAt.delete(threadId);
     this.emit('notification', 'thread/deleted', { threadId });
     return {};
@@ -1459,6 +1630,7 @@ class ClaudeEngine extends EventEmitter {
 
   /** Recycle the ACP process behind `threadId`, unless other threads share it. */
   _killThreadConn(threadId) {
+    this._screenState?.delete(threadId);
     const entry = this.sessionConn.get(threadId);
     this.sessionConn.delete(threadId);
     if (!entry) return;
@@ -1623,8 +1795,8 @@ class ClaudeEngine extends EventEmitter {
   _toolItem(id, u) {
     const input = u.rawInput || {};
     const title = u.title || '';
-    const mcp = /^cua[-_]driver[_.](.+)$/.exec(title);
-    if (mcp) return { type: 'mcpToolCall', id, server: 'cua-driver', tool: mcp[1], arguments: input, status: 'inProgress' };
+    const mcp = /^(?:cocode[-_]cua|cua[-_]driver)[_.](.+)$/.exec(title);
+    if (mcp) return { type: 'mcpToolCall', id, server: 'cocode-cua', tool: mcp[1], arguments: input, status: 'inProgress' };
     // The in-app browser needs its conversation id, which the engine events carry
     // on mcpToolCall items (the tool name alone cannot say which thread asked).
     const browser = /^cocode[-_]browser[_.](.+)$/.exec(title);
@@ -1806,6 +1978,26 @@ class ClaudeEngine extends EventEmitter {
         if (this.requests.has(id) || (permission.tool?.callID && [...this.requests.values()].some((r) =>
           r.entry === entry && r.threadId === permission.sessionID && r.toolCall?.toolCallId === permission.tool.callID))) continue;
         const input = permission.metadata || {};
+        const browserPermission = isBrowserToolCall({
+          server: permission.server,
+          serverName: permission.serverName,
+          name: permission.permission,
+          title: permission.title,
+          toolCallId: permission.tool?.callID
+        }) || isBrowserToolCall({
+          server: input.server,
+          serverName: input.serverName,
+          title: input.title,
+          name: input.name || input.tool || input.toolName,
+          toolCallId: input.toolCallId
+        });
+        if (browserPermission) {
+          // BrowserAgent has its own once-per-conversation card; a child
+          // session using the browser must not add an engine approval card.
+          await this._http(entry, 'POST', `/permission/${encodeURIComponent(permission.id)}/reply`,
+            directory, { reply: 'once' }, 5000).catch(() => {});
+          continue;
+        }
         const kind = permission.permission === 'bash' ? 'execute'
           : permission.permission === 'read' ? 'read'
             : ['edit', 'write'].includes(permission.permission) ? 'edit' : 'other';
@@ -1855,7 +2047,9 @@ class ClaudeEngine extends EventEmitter {
       hasState: Boolean(st), knownThread: Boolean(this.thread(threadId)),
       overwrote: Boolean(previous), engines: this.conns.size
     };
-    if (readsOutsideProject(entry.mode, item, input)) {
+    // The in-app browser asks the user once per conversation in BrowserAgent.
+    // Let its MCP calls through here instead of adding a second per-tool card.
+    if (isBrowserToolCall(tc) || readsOutsideProject(entry.mode, item, input)) {
       eventLog.log('approval', 'auto-accepted', seen);
       this.respond(publicId, { decision: 'accept' });
       return;

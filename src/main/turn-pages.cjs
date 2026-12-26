@@ -40,13 +40,32 @@ async function readTurnPage(file, index, params) {
   const limit = Number(params.limit || 30);
   if (!index || index.size <= BLOCK || !Number.isSafeInteger(limit) || limit < 1 ||
       !Number.isSafeInteger(start) || start < 0) return null;
-  // After a restart, a replaced file or a jump to a distant page, skip newer
-  // rows without decoding or retaining their contents.
-  let skip = index.ends.has(start) ? 0 : start;
-  const end = index.ends.get(start) ?? index.ends.get(0);
+  // A changed page size can land between cached boundaries. Scan from the
+  // closest newer boundary instead of walking all the way back from EOF.
+  let anchor = start;
+  if (!index.ends.has(start)) {
+    anchor = 0;
+    for (const cursor of index.ends.keys()) {
+      if (cursor > anchor && cursor < start) anchor = cursor;
+    }
+  }
+  let skip = start - anchor;
+  const end = index.ends.get(anchor);
   let handle;
   try {
     handle = await fs.promises.open(file, 'r');
+    // Reopening a conversation often requests the same page. Both delimiters
+    // are known, so read just that slice without rescanning every JSON byte.
+    const lower = index.ends.get(start + limit);
+    if (!skip && lower !== undefined && end - lower <= 64 * BLOCK) {
+      const size = end - lower + 1;
+      const block = Buffer.allocUnsafe(size);
+      const { bytesRead } = await handle.read(block, 0, size, lower);
+      if (bytesRead !== size || block[0] !== 44 || block[size - 1] !== (start ? 44 : 93)) return null;
+      const data = JSON.parse(`[${block.toString('utf8', 1, size - 1)}]`);
+      if (data.length !== limit || historyIndex(file) !== index) return null;
+      return { data: data.reverse(), nextCursor: String(start + limit) };
+    }
     const blocks = [];
     let pos = end + 1, depth = 0, quoted = false, afterQuote = false, count = 0;
     while (pos > 0) {

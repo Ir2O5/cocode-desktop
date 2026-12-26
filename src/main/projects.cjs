@@ -44,6 +44,11 @@ function listProjects(options) {
   return readProjects(options).map((p) => ({ ...p, exists: fs.existsSync(p.path) }));
 }
 
+// Scope checks need the registered paths, without probing every mounted volume.
+function projectRoots() {
+  return readProjects().flatMap((p) => [p.path, ...p.folders]);
+}
+
 function addProject(dir, folders = []) {
   const list = readProjects({ strict: true });
   const resolved = path.resolve(dir);
@@ -108,4 +113,4 @@ function firstRunFolder(base, name, fsMod = fs) {
   throw new Error(`no free folder name for ${name}`);
 }
 
-module.exports = { listProjects, addProject, setFolders, removeProject, renameProject, getProject, firstRunFolder };
+module.exports = { listProjects, projectRoots, addProject, setFolders, removeProject, renameProject, getProject, firstRunFolder };

@@ -89,8 +89,7 @@ function pidAlive(pid) {
   try { process.kill(pid, 0); return true; } catch (err) { return Boolean(err && err.code === 'EPERM'); }
 }
 
-function findJob(id) {
-  const job = readJobs().find((j) => String(j.id) === String(id));
+function withStatus(job) {
   if (!job) return null;
   if ((job.exitCode === null || job.exitCode === undefined) && job.pid && !pidAlive(job.pid) && !pidAlive(job.supervisor)) {
     // Neither the command nor its supervisor is alive and nobody wrote an exit code.
@@ -99,8 +98,35 @@ function findJob(id) {
   return job;
 }
 
-const newId = () => {
-  const taken = new Set(readJobs().map((j) => String(j.id)));
+function findJob(id) {
+  return withStatus(readJobs().find((j) => String(j.id) === String(id)));
+}
+
+// A foreground run checks every 100 ms. The registry is replaced atomically
+// and can contain years of history. Keep just this waiter's record, and
+// always check the processes even when the registry hasn't changed.
+function jobPoller(id) {
+  const file = stateFile();
+  let stamp, row;
+  return () => {
+    let current;
+    try {
+      const s = fs.statSync(file, { bigint: true });
+      current = `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`;
+    } catch (_) {}
+    if (!row || !current || current !== stamp) {
+      row = readJobs().find(j => String(j.id) === String(id));
+      stamp = current;
+    }
+    const job = withStatus(row);
+    // The supervisor may have committed its exit code between stat and
+    // the liveness probes. Confirm a missing process before guessing failure.
+    return job && job !== row ? findJob(id) : job;
+  };
+}
+
+const newId = (jobs) => {
+  const taken = new Set(jobs.map((j) => String(j.id)));
   for (;;) {
     const id = `bg-${Math.random().toString(36).slice(2, 7)}`;
     if (!taken.has(id)) return id;
@@ -209,9 +235,10 @@ const stopFile = (id, supervisor) => path.join(bgDir(), `${id}.${supervisor}.sto
  */
 async function start(options) {
   if (!fs.statSync(options.cwd).isDirectory()) throw new Error('Working directory is not a directory');
-  const running = readJobs().filter((j) => (j.exitCode === null || j.exitCode === undefined) && pidAlive(j.pid)).length;
+  const jobs = readJobs();
+  const running = jobs.filter((j) => (j.exitCode === null || j.exitCode === undefined) && pidAlive(j.pid)).length;
   if (running >= MAX_RUNNING) throw new Error(`Too many background jobs are running (${running}). Stop finished ones with bg kill first.`);
-  const id = newId();
+  const id = newId(jobs);
   const log = options.log || path.join(bgDir(), `${id}.log`);
   fs.mkdirSync(path.dirname(log), { recursive: true, mode: 0o700 });
   fs.mkdirSync(bgDir(), { recursive: true });
@@ -448,8 +475,10 @@ function describe(job) {
 }
 
 async function output(options) {
-  let job = findJob(options.id);
-  if (!job) throw new Error(`No background job "${options.id}" (see bg list)`);
+  const poll = jobPoller(options.id);
+  let job = poll();
+  const missing = () => new Error(`No background job "${options.id}" (see bg list)`);
+  if (!job) throw missing();
   const re = options.waitFor ? new RegExp(options.waitFor, 'm') : null;
   const waiting = Boolean(re || options.untilExit);
   const began = Date.now();
@@ -457,13 +486,13 @@ async function output(options) {
   if (waiting) {
     reason = 'timed out';
     while (Date.now() - began < options.timeout * 1000) {
-      job = findJob(options.id);
       if (re && tailMatches(job, re)) { reason = 'pattern matched'; break; }
       if (done(job)) { reason = 'job ended'; break; }
       await new Promise((r) => setTimeout(r, 500));
+      job = poll();
+      if (!job) throw missing();
     }
   }
-  job = findJob(options.id);
   const text = readNew(job);
   const head = `[${job.id}] ${describe(job)}${waiting ? ` — ${reason} after ${secs(Date.now() - began)}` : ''}`;
   return `${head}\n${text || '(no new output)'}`;
@@ -481,8 +510,9 @@ async function kill(id) {
     try {
       fs.writeFileSync(request, '', { flag: 'wx', mode: 0o600 });
     } catch (err) { if (err.code !== 'EEXIST') throw err; }
+    const poll = jobPoller(id);
     for (let i = 0; i < 30; i++) {
-      const rec = findJob(id);
+      const rec = poll();
       if (rec && done(rec)) {
         try { fs.unlinkSync(request); } catch (_) {}
         return `[${id}] stopped (${job.description || job.command})`;
@@ -506,10 +536,9 @@ function list() {
   const thread = currentThread();
   const jobs = readJobs()
     .filter((j) => j.foreground !== true && (!thread || j.sessionID === thread))
-    .map((j) => findJob(j.id))
-    .filter(Boolean)
     .sort((a, b) => (b.started || 0) - (a.started || 0))
-    .slice(0, 20);
+    .slice(0, 20)
+    .map(withStatus);
   if (!jobs.length) return 'No background jobs.';
   return jobs.map((j) => `${j.id}  ${describe(j)}  ${(j.description || j.command || '').slice(0, 80)}`).join('\n');
 }
@@ -579,6 +608,7 @@ async function run(options, out = process.stdout) {
     return runDirect(options);
   }
   const { id, log } = started;
+  const poll = jobPoller(id);
   let offset = 0;
   const pump = () => {
     let size = 0;
@@ -601,7 +631,7 @@ async function run(options, out = process.stdout) {
   const deadline = Date.now() + options.after * 1000;
   for (;;) {
     pump();
-    const job = findJob(id);
+    const job = poll();
     if (job && done(job)) {
       pump();
       // A foreground command leaves nothing behind.

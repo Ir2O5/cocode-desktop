@@ -44,7 +44,7 @@
   const TEMPLATES = [
     {
       category: 'office',
-      icon: 'briefcase',
+      icon: 'paperPlane',
       name: 'feishu',
       title: tr('飞书'),
       desc: tr('云文档、多维表格、群消息、日历、审批（官方 MCP）'),
@@ -66,7 +66,7 @@
     },
     {
       category: 'office',
-      icon: 'briefcase',
+      icon: 'wecom',
       name: 'wecom',
       title: tr('企业微信'),
       desc: tr('扫码一键连接：日程、会议、文档、表格、待办、微盘、消息（官方开放能力）'),
@@ -75,7 +75,7 @@
     },
     {
       category: 'office',
-      icon: 'briefcase',
+      icon: 'bolt',
       name: 'dingtalk',
       title: tr('钉钉'),
       desc: tr('文档、AI 表格、日历、待办、群聊（官方 MCP 广场，个人账号可用）'),
@@ -161,7 +161,7 @@
     },
     {
       category: 'docs',
-      icon: 'book',
+      icon: 'feather',
       name: 'yuque',
       title: tr('语雀'),
       desc: tr('搜索、阅读和编写知识库文档、小记（官方 MCP）'),
@@ -183,7 +183,7 @@
     },
     {
       category: 'docs',
-      icon: 'book',
+      icon: 'key',
       name: 'notion',
       title: tr('Notion（旧版 Token）'),
       desc: tr('读写页面、查询数据库、整理知识库'),
@@ -205,7 +205,7 @@
     },
     {
       category: 'office',
-      icon: 'megaphone',
+      icon: 'hash',
       name: 'slack',
       title: 'Slack',
       desc: tr('通过 Slack 官方 MCP 搜索和读取工作区内容，按授权范围使用其他工具'),
@@ -233,18 +233,18 @@
       transport: 'stdio',
       command: 'npx',
       args: ['-y', '@playwright/mcp@latest'],
-      intro: tr('浏览器操作会单独打开一个 Chrome 窗口，不碰你正在用的浏览器和登录状态。需要电脑上装有 Chrome；要操作你已登录的网页，请改用「安全 › 屏幕操控」。'),
+      intro: tr('浏览器操作会单独打开一个 Chrome 窗口，不碰你正在用的浏览器和登录状态。需要电脑上装有 Chrome；要操作你已登录的网页，请改用「通用 › 屏幕操作」。'),
       guide: {
         steps: [
           tr('智能体需要上网办事时（查资料、填网页表单、批量截图、测试网站），会单独打开一个 Chrome 窗口自己操作。'),
           tr('这个浏览器和你平时用的是分开的：没有你的书签、密码和登录状态，也不会改动你正在看的网页。'),
-          tr('需要电脑上装有 Google Chrome。要操作你已经登录的网站（比如学校教务系统），请改用「设置 › 安全 › 屏幕操控」。')
+          tr('需要电脑上装有 Google Chrome。要操作你已经登录的网站（比如学校教务系统），请改用「设置 › 通用 › 屏幕操作」。')
         ]
       }
     },
     {
       category: 'dev',
-      icon: 'book',
+      icon: 'code',
       name: 'context7',
       title: tr('编程文档查询'),
       desc: tr('查询各类开源库的最新文档（Context7）'),
@@ -278,7 +278,7 @@
     },
     {
       category: 'dev',
-      icon: 'list',
+      icon: 'database',
       name: 'sqlite',
       title: 'SQLite',
       desc: tr('查询和修改本地 .db 数据库文件（CoCode 内置，无需安装）'),
@@ -321,6 +321,7 @@
     }
   ];
   const catalog = [...TEMPLATES, ...window.ConnectorPresets(tr)];
+  const byName = new Map(catalog.map((tp) => [tp.name, tp]));
 
   const STATUS = {
     connected: ['ok', tr('已连接')],
@@ -372,7 +373,7 @@
     s.appendChild(h('div.row.skill-toolbar', null,
       h('button.btn.primary', { type: 'button', html: tr("{0}<span>自定义连接器</span>", [icon('plus')]), onclick: () => edit({ name: '', title: '', zone: selectedZone, transport: 'stdio', command: '', args: [], env: {}, url: '', bearerToken: '', enabled: true }, rerender) }),
       h('button.btn', { type: 'button', html: tr("{0}<span>从 JSON 导入</span>", [icon('download')]), onclick: () => importConfig(rerender) }),
-      h('button.btn', { type: 'button', html: tr("{0}<span>重新加载 MCP</span>", [icon('refresh')]), onclick: async (e) => {
+      h('button.btn', { type: 'button', html: tr("{0}<span>重新加载 MCP</span>", [icon('reload')]), onclick: async (e) => {
         const btn = e.currentTarget;
         btn.disabled = true;
         try {
@@ -651,7 +652,7 @@
   }
 
   function edit(server, rerender, guide, isNew = false) {
-    const tp = guide || (catalog.find((x) => x.name === server.name) || {}).guide || null;
+    const tp = guide || byName.get(server.name)?.guide || null;
     editing = { ...JSON.parse(JSON.stringify(server)), originalName: isNew ? null : server.name || null, guide: tp };
     rerender();
   }
@@ -718,7 +719,7 @@
   function serverRow(sv, servers, rerender) {
     const wrap = h('div.connector-item');
     const row = h('div.skill-row', { class: sv.enabled ? '' : 'off' });
-    row.appendChild(h('div.skill-icon', { html: icon('plug') }));
+    row.appendChild(h('div.skill-icon', { html: icon(byName.get(sv.builtin || sv.name)?.icon || 'plug') }));
     const label = h('div.setting-label', { text: sv.title || sv.name });
     const badge = h('span.badge', { text: sv.enabled ? tr('检查中…') : tr('已关闭') });
     label.appendChild(document.createTextNode(' '));
@@ -742,7 +743,7 @@
       }
     }));
     if (sv.builtin === 'wecom') {
-      actions.appendChild(h('button.mini-btn', { type: 'button', title: tr('重新扫码'), html: icon('refresh'), onclick: () => connectWecom(rerender) }));
+      actions.appendChild(h('button.mini-btn', { type: 'button', title: tr('重新扫码'), html: icon('scan'), onclick: () => connectWecom(rerender) }));
     } else {
       actions.appendChild(h('button.mini-btn', { type: 'button', title: tr('编辑'), html: icon('pencil'), onclick: () => edit(sv, rerender) }));
     }

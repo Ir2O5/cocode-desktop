@@ -106,6 +106,20 @@ test('the developer role is demoted to system for Kimi and friends', () => {
   assert.strictEqual(out.input[1].role, 'user');
 });
 
+test('the OpenAI family keeps the developer role', () => {
+  const raw = encode({
+    model: 'codex/gpt-6-astra',
+    input: [
+      { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'be terse' }] },
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hi' }] }
+    ]
+  });
+  const { buffer } = shrinkRequest(raw, 'application/json', { keepContent: true, keepDeveloper: true });
+  const out = JSON.parse(buffer.toString('utf8'));
+  assert.strictEqual(out.input[0].role, 'developer');
+  assert.strictEqual(out.input[1].role, 'user');
+});
+
 test('agent hand-offs keep author/recipient verbatim', () => {
   const raw = encode({
     model: 'codex/gpt-6-astra',

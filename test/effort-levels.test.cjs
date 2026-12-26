@@ -104,9 +104,22 @@ check('GLM-5.3 / Kimi K3 三档 low/high/max，默认 max', () => {
   assert.strictEqual(catalogFor('oc/kimi-k2.7-code').default_reasoning_level, 'high');
 });
 
-check('未知 GPT 模型不再声明后端不接受的 none/minimal', () => {
+check('未知 GPT 模型不再声明后端不接受的 none/minimal，也不猜测 ultra', () => {
   const levels = nativeLevelsFor('custom-GPT-future').map((l) => l.effort);
   assert.deepStrictEqual(levels, ['low', 'medium', 'high', 'xhigh', 'max']);
+});
+
+check('GPT-6.3 Astra 七档：六常规等级加 persistent；6.2 系列六档', () => {
+  assert.deepStrictEqual(
+    nativeLevelsFor('GPT-6.3-Astra').map((l) => l.effort),
+    ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']
+  );
+  for (const id of ['GPT-6.2-Astra', 'GPT-6.2-Sol', 'GPT-6.1-Sol', 'GPT-6-Astra']) {
+    assert.deepStrictEqual(
+      nativeLevelsFor(id).map((l) => l.effort),
+      ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], id
+    );
+  }
 });
 
 check('图像模型只声明 none，默认 none', () => {
@@ -117,10 +130,16 @@ check('图像模型只声明 none，默认 none', () => {
 });
 
 check('未上线 GPT 模型按官方文档声明 none，且不声明 minimal', () => {
-  for (const id of ['gpt-6-luna', 'gpt-5.6-luna', 'gpt-6', 'gpt-6-sol', 'gpt-6.1-terra']) {
+  for (const id of ['gpt-6-luna', 'gpt-5.6-luna', 'gpt-6']) {
     assert.deepStrictEqual(
       nativeLevelsFor(id).map((l) => l.effort),
       ['none', 'low', 'medium', 'high', 'xhigh', 'max'], id
+    );
+  }
+  for (const id of ['gpt-6-sol', 'gpt-6.1-terra', 'gpt-5.6', 'gpt-5.6-sol', 'gpt-5.6-terra']) {
+    assert.deepStrictEqual(
+      nativeLevelsFor(id).map((l) => l.effort),
+      ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'], id
     );
   }
   for (const id of ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.3-astra']) {

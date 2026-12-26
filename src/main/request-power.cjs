@@ -6,7 +6,7 @@ function hasActiveWork({ engine, claude, gemini, automations, backgroundShells }
   if (engine?.activeTurns?.size || claude?.state?.size || gemini?.state?.size) return true;
   if (automations?.tasks?.some((task) => task.lastStatus === 'running')) return true;
   if (automations?.bots?.active?.size || automations?.bots?.backgroundWork?.size) return true;
-  return Boolean(backgroundShells?.list().some((job) => job.status === 'running'));
+  return Boolean(backgroundShells?.hasRunning());
 }
 
 function createSleepBlocker({ blocker, type, active, onError }) {

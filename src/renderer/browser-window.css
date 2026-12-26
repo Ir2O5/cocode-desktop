@@ -1,0 +1,27 @@
+/* Standalone browser window: same page surface as the side panel, at the full
+   1280×800 viewport. The bar is a fixed 45px so the outer window can reserve
+   exactly the page's own height (see main/browser-windows.cjs). */
+body.browser-window {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  overflow: hidden;
+  background: var(--bg);
+}
+body.browser-window .browser-bar {
+  height: 45px;
+  box-sizing: border-box;
+  flex-shrink: 0;
+}
+body.browser-window .browser-window-holder {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+body.browser-window .browser-window-holder .browser-view {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: var(--bg);
+}

@@ -83,3 +83,18 @@ test('idle cleanup releases the index, and shutdown settles in-flight requests',
   s.stop();
   await assert.rejects(next, /stopped/);
 });
+
+test('warm loads the index ahead of the first query and reuses the same worker', async () => {
+  const s = fixture();
+  s.warm();
+  assert.equal(s.children.length, 1);
+  assert.deepEqual(s.children[0].sent[0], { id: 'warm', warm: true });
+  s.warm();
+  assert.equal(s.children.length, 1, 'a second warm keeps the running worker');
+  const pending = s.search('topic');
+  assert.equal(s.children[0].sent.length, 2);
+  s.children[0].emit('message', { id: 'warm', hits: [] });
+  s.children[0].emit('message', { id: s.children[0].sent[1].id, hits: [{ threadId: 't' }] });
+  assert.deepEqual(await pending, [{ threadId: 't' }]);
+  s.stop();
+});

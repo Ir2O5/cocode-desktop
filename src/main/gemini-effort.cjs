@@ -6,7 +6,7 @@ const routes = new Map();
 function setRoutes(models) {
   routes.clear();
   for (const m of models) {
-    if (m.geminiEffortRouting !== true || !/^(?:official-)?gemini-\d[a-z0-9.-]*$/i.test(m.id)) continue;
+    if (m.geminiEffortRouting !== true || !/^(?:official-)?gemini-(?:[0-9][a-z0-9.-]*|helium)$/i.test(m.id)) continue;
     const efforts = EFFORTS.filter((e) => Array.isArray(m.reasoningEfforts) && m.reasoningEfforts.includes(e));
     if (!efforts.length) continue;
     const fallback = ['medium', 'high', 'low', 'xhigh'].find((e) => efforts.includes(e));

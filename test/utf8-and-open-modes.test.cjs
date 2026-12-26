@@ -66,7 +66,7 @@ test('gateway stream transforms keep split characters whole', async () => {
 });
 
 test('the screen-control relay decodes stdout as one stream', () => {
-  assert.ok(/child\.stdout\.setEncoding\('utf8'\)/.test(read('src/main/mcp-image-relay.cjs')));
+  assert.ok(/child\.stdout\.setEncoding\('utf8'\)/.test(read('src/main/mcp/driver-link.cjs')));
 });
 
 test('a keepalive is never written in the middle of an event', () => {

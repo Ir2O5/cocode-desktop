@@ -200,6 +200,11 @@ class HttpAccountProvider extends AccountProvider {
     return data;
   }
 
+  async search(token, payload) {
+    const { data } = await this._call('POST', '/v1/search', { token, body: payload });
+    return data;
+  }
+
   async sendFeedback(accessToken, payload) {
     const { data } = await this._call('POST', '/v1/feedback', { token: accessToken || undefined, body: payload });
     return data || {};

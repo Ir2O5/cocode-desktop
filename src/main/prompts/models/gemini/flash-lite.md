@@ -1,1 +1,1 @@
-Keep each step bounded. Check the tool schema, act, then inspect the result before the next dependent step. Prefer one deterministic transformation over manually recreating repeated data. Preserve the requested output structure and identify missing values explicitly.
+For structured output, use the requested schema for field names, types and missing values. Treat examples as examples, never as source data. Validate the full output for parseability and required fields when possible. Omit preambles and code fences for raw data.

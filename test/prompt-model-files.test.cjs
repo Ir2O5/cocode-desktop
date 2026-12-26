@@ -95,8 +95,9 @@ test('settings: split row opens a directory, preserves mount and leaves other ed
   }
   assert.deepEqual(opened, ['openai', 'claude', 'gemini']);
   for (const name of ['deepseek', 'grok', 'kimi', 'qwen']) {
-    assert.deepEqual(rows.get(familyOf(name).label).children.map((a) => a.html ?? a.mounted),
-      ['pencil', 'refresh', 'folderOpen', true]);
+    const actions = rows.get(familyOf(name).label).children;
+    assert.deepEqual(actions.map((a) => a.html ?? a.mounted), ['pencil', 'cornerUpLeft', 'folderOpen', true]);
+    assert.equal(actions[1]['aria-label'], '恢复默认');
   }
 });
 
@@ -121,6 +122,44 @@ test('native Claude follows the thread over the picker; Gemini notes never impor
   assert.equal(gemini.modelNotes('official/gemini-4-hydrogen--cocode-effort-xhigh', {}), 'EDITED OFFICIAL');
   assert.notEqual(gemini.modelNotes('gemini-4-hydrogen', {}), 'EDITED OFFICIAL');
   assert.equal(gemini.modelNotes('Gemini-4-carbon', { promptMounts: { models: { gemini: false } } }), '');
+});
+
+test('Claude 5.6 loads its own notes and keeps 5.5 and per-model edits separate', () => {
+  const claude = require('../src/main/claude-engine/runtime.cjs');
+  const dir = store.materialize('claude', FAMILIES);
+  const opus56 = claude.basePrompt({}, 'Claude-Opus-5.6');
+  const opus55 = claude.basePrompt({}, 'Claude-Opus-5.5');
+  assert.match(opus56, /Investigations, checking and updates/);
+  assert.match(opus56, /work the calculation out step by step/);
+  assert.doesNotMatch(opus56, /Investigations and unattended work/);
+  assert.doesNotMatch(opus55, /work the calculation out step by step/);
+  const sonnet56 = claude.basePrompt({}, 'anthropic/claude-sonnet-5-6');
+  assert.match(sonnet56, /Scope, progress and reports/);
+  assert.match(sonnet56, /State as fact only what your tool results show/);
+  assert.match(claude.basePrompt({}, 'claude-sonnet-4-6'), /use it to check specifics that may have changed since your training/);
+  assert.match(claude.basePrompt({}, 'claude-haiku-5-5'), /search rather than relying on memory/);
+  assert.doesNotMatch(claude.basePrompt({}, 'Claude-Haiku-5.5'), /Scope, progress and reports/);
+  fs.writeFileSync(path.join(dir, 'Claude-Opus-5.6.md'), 'EDITED OPUS 5.6');
+  assert.match(claude.basePrompt({}, 'Claude-Opus-5.6'), /EDITED OPUS 5.6/);
+  assert.match(claude.basePrompt({}, 'claude-opus-5-6-20261201'), /EDITED OPUS 5.6/);
+  assert.doesNotMatch(claude.basePrompt({}, 'Claude-Opus-5.5'), /EDITED OPUS 5.6/);
+  assert.match(claude.basePrompt({}, 'Claude-Opus-5.5'), /Investigations and unattended work/);
+  fs.unlinkSync(path.join(dir, 'Claude-Opus-5.6.md'));
+  assert.match(claude.basePrompt({}, 'Claude-Opus-5.6'), /work the calculation out step by step/);
+});
+
+test('Claude channel prompt drops duplicates, fixes subagent wording and requires a real check', () => {
+  const text = fs.readFileSync(path.join(__dirname, '../src/main/claude-engine/compat/prompt.md'), 'utf8');
+  assert.match(text, /run a real check that exercises the change/);
+  assert.match(text, /syntax-only check/);
+  assert.match(text, /It inherits permissions but never more than yours/);
+  assert.doesNotMatch(text, /full tool access/);
+  assert.doesNotMatch(text, /The user's other CoCode conversations can be reached/);
+  const assembled = require('../src/main/claude-engine/runtime.cjs').basePrompt({}, 'Claude-Opus-5.5');
+  assert.equal(assembled.split("The user's other CoCode conversations can be reached").length - 1, 1);
+  const claude = FAMILIES.find((f) => f.id === 'claude');
+  assert.equal(claude.prompt, undefined);
+  assert.ok(!fs.existsSync(path.join(__dirname, '../src/main/prompts/models/claude.md')));
 });
 
 test('DeepSeek Flash shares one editable 1214 prompt across current and saved routes', () => {

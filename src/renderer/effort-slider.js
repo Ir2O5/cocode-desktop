@@ -26,6 +26,125 @@
     });
   }
 
+  const motionReduced = () => {
+    try {
+      if (root.UI && typeof root.UI.motionReduced === 'function') return root.UI.motionReduced();
+    } catch (_) {}
+    return document.documentElement.dataset.motion === 'reduced';
+  };
+
+  /**
+   * Vertical text roller for one label. `host` owns the clipping box and gets
+   * the roll class; `textEl` stays the single visible level outside the short
+   * animation window. The incoming level is a clone, so colour classes and
+   * data attributes follow it exactly.
+   *
+   * `retarget` is for pointer dragging: while the roll is already moving in the
+   * same direction, update the incoming text instead of restarting the motion,
+   * so fast drags keep rolling instead of snapping at every intermediate level.
+   */
+  function createTextRoller(host, textEl) {
+    let roll = null;
+    let timer = 0;
+
+    function finish() {
+      if (!roll) return;
+      const { ghost, text } = roll;
+      roll = null;
+      clearTimeout(timer);
+      textEl.textContent = text;
+      textEl.style.fontSize = '';
+      if (ghost && ghost.parentNode) ghost.remove();
+      host.classList.remove('roll-up', 'roll-down');
+    }
+
+    function cancel() {
+      if (!roll) return;
+      clearTimeout(timer);
+      if (roll.ghost && roll.ghost.parentNode) roll.ghost.remove();
+      textEl.style.fontSize = '';
+      roll = null;
+      host.classList.remove('roll-up', 'roll-down');
+    }
+
+    function set(next, direction, { retarget = false } = {}) {
+      const text = next == null ? '' : String(next);
+      if (retarget && roll && Math.sign(direction) === roll.direction && text !== roll.text) {
+        roll.text = text;
+        roll.ghost.textContent = text;
+        // The ghost is crossing several levels during a drag; keep its colour
+        // attrs and size in step with the newest target.
+        for (const attr of ['data-top', 'data-persistent', 'data-unset']) {
+          roll.ghost.toggleAttribute(attr, textEl.hasAttribute(attr));
+        }
+        for (const prop of ['--effort-p', '--effort-r']) {
+          const value = textEl.style.getPropertyValue(prop);
+          if (value) roll.ghost.style.setProperty(prop, value);
+        }
+        roll.ghost.style.fontSize = '';
+        return;
+      }
+      if (roll && roll.text === text) return;
+      if (text === textEl.textContent && !roll) return;
+      if (!text) {
+        finish();
+        textEl.textContent = '';
+        return;
+      }
+      finish();
+      if (!direction || motionReduced()) {
+        textEl.textContent = text;
+        return;
+      }
+      const ghost = textEl.cloneNode(false);
+      ghost.removeAttribute('id');
+      ghost.style.fontSize = '';
+      ghost.classList.remove('shine');
+      ghost.classList.add('effort-roll');
+      ghost.textContent = text;
+      ghost.setAttribute('aria-hidden', 'true');
+      host.appendChild(ghost);
+      void host.offsetWidth;
+      host.classList.add(direction > 0 ? 'roll-up' : 'roll-down');
+      roll = { ghost, text, direction: Math.sign(direction) };
+      const done = () => { if (roll && roll.ghost === ghost) finish(); };
+      ghost.addEventListener('animationend', done, { once: true });
+      timer = setTimeout(done, 380);
+    }
+
+    return { set, finish, cancel, active: () => Boolean(roll) };
+  }
+
+  /**
+   * Reserve the widest label in `labels` as a stable box, so changing levels
+   * cannot move the model pill's neighbours. The visible label stays aligned
+   * inside that box (right for the menu header, centred for the composer pill).
+   */
+  function fitTextRoller(host, textEl, labels) {
+    if (!host || !textEl) return;
+    const list = (Array.isArray(labels) ? labels : [labels]).map((label) => String(label == null ? '' : label));
+    if (!list.length) {
+      host.style.width = '';
+      return;
+    }
+    const probe = textEl.cloneNode(false);
+    probe.removeAttribute('id');
+    probe.style.fontSize = '';
+    probe.classList.remove('shine');
+    probe.style.cssText = 'position:absolute;visibility:hidden;left:0;top:0;white-space:nowrap;pointer-events:none;';
+    host.appendChild(probe);
+    let widest = 0;
+    for (const text of list) {
+      probe.textContent = text;
+      widest = Math.max(widest, probe.getBoundingClientRect().width);
+    }
+    probe.remove();
+    const style = getComputedStyle(host);
+    const padding = parseFloat(style.paddingLeft || 0) + parseFloat(style.paddingRight || 0);
+    const width = widest + (style.boxSizing === 'border-box' ? padding : 0);
+    host.style.width = widest > 0 ? `${Math.ceil(width)}px` : '';
+  }
+
   /**
    * `update(options, active)` with options `[{ id, label, title?, spoken? }]`.
    * `commit(id)` resolves true once the level is saved; anything else puts the
@@ -42,9 +161,14 @@
     let wanted = null;
     let draining = false;
     let fast = false;
+    let optionsChanged = false;
+    let stripItems = [];
+    let stripKey = '';
+    const STRIP_ITEM_H = 16;
 
-    const valueText = h('span.effort-ink');
-    const valueEl = h('span.effort-value', { 'aria-hidden': 'true' }, valueText);
+    const valueSizer = h('span.effort-sizer', { 'aria-hidden': 'true' });
+    const valueStrip = h('div.effort-strip');
+    const valueEl = h('span.effort-value', { 'aria-hidden': 'true' }, valueSizer, valueStrip);
     const rungs = h('div.effort-rungs');
     const input = h('input.effort-input', { type: 'range', min: '0', max: '0', step: '1', value: '0', 'aria-label': label });
     const face = h('span.effort-thumb-face');
@@ -60,16 +184,14 @@
         rungs,
         input,
         h('div.effort-thumb-lane', null, thumb)));
-    // The level label lives in the menu header, outside `el`, so both carry the state.
-    const hosts = [el, valueText];
+    // The level label lives in the menu header, outside `el`.
+    const hosts = [el];
 
     // A flow starts when the menu opens or a flowing level is reached; give it the current pace.
     el.addEventListener('animationstart', (e) => {
       if (e.animationName.startsWith('effort-blob-')) pace();
     });
     clearOnEnd(face, { 'effort-thumb-pop': 'pop' });
-    clearOnEnd(valueEl, { 'effort-value-in': 'swap' });
-    clearOnEnd(valueText, { 'effort-value-shine': 'shine' });
 
     const topIndex = () => {
       for (let i = options.length - 1; i >= 0; i--) if (options[i].id !== 'persistent') return i;
@@ -87,6 +209,56 @@
     // The top real level and ∞ are drawn in several colours; the rest in one each.
     const colourful = (i) => Boolean(options[i]) && (options[i].id === 'persistent' || (i === topIndex() && i > 0));
 
+    // The header label is a vertical strip of every level. Moving it with one
+    // transform lets the browser retarget mid-transition: rapid back-and-forth
+    // drags reverse from the current position instead of restarting or jumping.
+    function paintStripItem(item, i) {
+      const opt = options[i] || null;
+      const persistent = Boolean(opt && opt.id === 'persistent');
+      item.textContent = opt ? (opt.label || '') : '';
+      item.toggleAttribute('data-top', !persistent && colourful(i));
+      item.toggleAttribute('data-persistent', persistent);
+      item.toggleAttribute('data-unset', !opt);
+      item.style.setProperty('--effort-r', String(Number(rank(i).toFixed(4))));
+    }
+
+    function setStripPosition() {
+      const index = Math.max(shown, 0);
+      valueEl.dataset.value = options[shown] ? (options[shown].label || '') : '';
+      valueStrip.style.transform = `translateY(${-index * STRIP_ITEM_H}px)`;
+      for (let i = 0; i < stripItems.length; i++) stripItems[i].toggleAttribute('data-current', i === shown);
+    }
+
+    function rebuildStrip() {
+      const key = options.map((opt) => `${opt.id}\u0000${opt.label || ''}`).join('\n');
+      if (key === stripKey) return;
+      stripKey = key;
+      stripItems = options.map((opt, i) => {
+        const item = h('span.effort-ink.effort-strip-item', { 'data-index': String(i) });
+        item.addEventListener('animationend', (event) => {
+          if (event.target === item && event.animationName === 'effort-value-shine') item.classList.remove('shine');
+        });
+        paintStripItem(item, i);
+        return item;
+      });
+      // Keep a hidden grid copy in normal flow: it sizes the box to the widest
+      // level without measuring JavaScript layout. That also works when the
+      // menu is still detached while update() runs (the old probe measured 0).
+      valueSizer.replaceChildren(...stripItems.map((item) => {
+        const copy = item.cloneNode(true);
+        copy.removeAttribute('data-current');
+        copy.classList.remove('shine');
+        copy.setAttribute('aria-hidden', 'true');
+        return copy;
+      }));
+      valueStrip.replaceChildren(...stripItems);
+      valueEl.style.width = '';
+      valueStrip.style.transition = 'none';
+      setStripPosition();
+      void valueStrip.offsetHeight;
+      valueStrip.style.transition = '';
+    }
+
     function draw() {
       const opt = options[shown] || null;
       const persistent = Boolean(opt && opt.id === 'persistent');
@@ -98,24 +270,22 @@
         node.toggleAttribute('data-persistent', persistent);
       }
       rungs.querySelectorAll('.effort-rung').forEach((rung, i) => rung.classList.toggle('on', i <= shown));
-      const text = opt ? opt.label : '';
       input.value = String(Math.max(shown, 0));
       input.setAttribute('aria-valuetext', opt ? (opt.spoken || opt.label) : '');
       input.title = (opt && opt.title) || '';
-      const dir = shown - lastDrawn;
-      if (valueText.textContent !== text) {
-        valueText.textContent = text;
-        if (drawn) restart(valueEl, 'swap');
-      }
+      const dir = optionsChanged ? 0 : shown - lastDrawn;
+      setStripPosition();
       if (drawn && dir !== 0 && opt) restart(face, 'pop');
       lastDrawn = shown;
       drawn = true;
+      optionsChanged = false;
       pace();
     }
 
     function update(next, active) {
       const ids = next.map((o) => o.id).join('\n');
-      if (ids !== options.map((o) => o.id).join('\n')) {
+      optionsChanged = ids !== options.map((o) => o.id).join('\n');
+      if (optionsChanged) {
         rungs.replaceChildren(...next.map(() => h('span.effort-rung')));
         input.max = String(Math.max(next.length - 1, 0));
         input.disabled = next.length < 2;
@@ -124,6 +294,7 @@
       committed = options.findIndex((o) => o.id === active);
       // Never yank the thumb out from under a drag in progress.
       if (!pointer) shown = committed;
+      rebuildStrip();
       draw();
     }
 
@@ -147,7 +318,10 @@
         if (!ok) continue;
         committed = options.findIndex((o) => o.id === opt.id);
         // As in Codex, choosing the top level sweeps a highlight across its name once.
-        if (committed === shown && committed === topIndex() && colourful(committed)) restart(valueText, 'shine');
+        if (committed === shown && committed === topIndex() && colourful(committed)) {
+          const item = stripItems[committed];
+          if (item) restart(item, 'shine');
+        }
       }
       draining = false;
       if (!pointer && shown !== committed) {
@@ -244,5 +418,5 @@
     else node.style.removeProperty('--effort-r');
   }
 
-  root.EffortSlider = { create, paintInk };
+  root.EffortSlider = { create, paintInk, createTextRoller, fitTextRoller };
 })(window);

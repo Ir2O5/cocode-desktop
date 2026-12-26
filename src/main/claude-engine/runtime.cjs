@@ -514,8 +514,8 @@ function basePrompt(settings, model) {
     // carries the modified OpenCode runtime's tool dialect. Either
     // layer can be unmounted, so a null channel still leaves the system rules.
     const limits = s.multiAgent !== false ? require('../subagent-limits.cjs').limitPrompt(s) : '';
-    if (channel === null) return [system, limits].filter(Boolean).join('\n\n');
-    return [system, channel, limits].filter(Boolean).join('\n\n---\n\n');
+    const tiers = require('../subagent-tiers.cjs').tierPrompt(s, require('../model-catalog.cjs').readOfferedModels(), 'claude');
+    return [system, channel, limits, tiers].filter(Boolean).join(channel === null ? '\n\n' : '\n\n---\n\n');
   } catch (_) {
     try {
       return fs.readFileSync(PROMPT_FILE, 'utf-8');

@@ -25,15 +25,33 @@
 
   // Whisper can fall into a loop on noise ("我看你,我看你,..."). Drop output that is
   // mostly one repeated phrase; short natural repeats such as "哈哈哈哈" are kept.
+  // Spoken fillers that add nothing to a typed instruction. Kept only when the
+  // word is part of a longer phrase ("那个文件" is not removed).
+  const FILLER = /(^|[，。！？、\s])(?:嗯+|呃+|额+|啊+|那个|就是说|然后呢)(?=[，。！？、\s]|$)/gu;
+  // A recognizer asked to transcribe silence or steady noise answers with a
+  // filler ("嗯", "啊") or bare punctuation. Nothing was said, so nothing should
+  // reach the prompt; real one-word commands ("停", "回车") are untouched.
+  const FILLER_ONLY = /^(?:嗯+|呃+|额+|啊+|哦+|唉+|哎+|那个|就是说|然后呢)+$/u;
+
   function cleanTranscript(text) {
     const raw = String(text || '').trim();
+    if (!raw) return '';
     const value = simplify ? simplify.toSimplified(raw) : raw;
     const compact = value.replace(/[\s\p{P}]+/gu, '');
+    if (!compact || FILLER_ONLY.test(compact)) return '';
     if (compact.length < 12) return value;
     for (const match of compact.matchAll(HALLUCINATION_LOOP)) {
       if (new Set(match[1]).size > 1 && match[0].length >= compact.length * .6) return '';
     }
-    return value;
+    // Dictation reads better without filler and stutters; the recognizer's own
+    // punctuation and ITN are preserved.
+    const cleaned = value
+      .replace(FILLER, '$1')
+      .replace(/([我你他她它这那就])\1{2,}/gu, '$1$1')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+    // Everything was filler: report "nothing heard" instead of the raw text.
+    return cleaned && cleaned.replace(/[\s\p{P}]+/gu, '') ? cleaned : '';
   }
 
   class VoiceSegments {
@@ -48,6 +66,7 @@
       this.length = 0;
       this.voiced = 0;
       this.quiet = 0;
+      this.continuing = false;
     }
 
     push(samples, rms) {
@@ -58,7 +77,7 @@
       if (rms >= ACTIVITY) {
         this.voiced += samples.length;
         this.quiet = 0;
-      } else if (!this.voiced) {
+      } else if (!this.voiced && !this.continuing) {
         // Keep the onset of the next word, not minutes of preceding silence.
         while (this.frames.length > 1 && this.length - this.frames[0].length >= PRE_ROLL * this.rate) {
           this.length -= this.frames.shift().length;
@@ -67,8 +86,16 @@
       } else {
         this.quiet += samples.length;
       }
-      if (this.voiced && (this.quiet >= BREAK * this.rate || this.length >= MAX_LENGTH * this.rate)) {
-        return this.flush();
+      if ((this.voiced || this.continuing) && (this.quiet >= BREAK * this.rate || this.length >= MAX_LENGTH * this.rate)) {
+        // Preserve a pause that straddles the recognizer's input limit.
+        const quiet = this.quiet;
+        const chunk = this.flush();
+        if (chunk?.audio && quiet < BREAK * this.rate) {
+          this.quiet = quiet;
+          this.continuing = true;
+          chunk.continues = true;
+        }
+        return chunk;
       }
       return null;
     }
@@ -86,7 +113,9 @@
     }
 
     flush() {
-      let output = null;
+      // The last word can land exactly at the limit. Close the sentence
+      // without sending another (silent) buffer to the recognizer.
+      let output = this.continuing ? { boundary: true } : null;
       if (this.hasSpeech() && this.hasDynamics()) {
         const audio = new Float32Array(this.length);
         let offset = 0;

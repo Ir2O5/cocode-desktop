@@ -388,7 +388,7 @@
     settings.pipHidden = true;
     refresh({ immediate: true });
     save({ pipHidden: true }).then(() => {
-      if (window.UI && window.UI.toast) window.UI.toast(tr('已关闭画中画，可在 设置 › 安全 中重新打开'));
+      if (window.UI && window.UI.toast) window.UI.toast(tr('已关闭画中画，可在 设置 › 通用 › 屏幕操作 中重新打开'));
     });
   }
 
@@ -458,7 +458,7 @@
   api.on.notification((msg) => {
     if (!enabled || !msg || !msg.params) return;
     const it = msg.params.item;
-    if (!it || it.type !== 'mcpToolCall' || !/^cua[-_]driver$/.test(String(it.server || ''))) return;
+    if (!it || it.type !== 'mcpToolCall' || !/^(?:cocode[-_]cua|cua[-_]driver)$/.test(String(it.server || ''))) return;
     if (msg.method === 'item/started') running.set(it.id, { tool: it.tool, thread: msg.params.threadId || null });
     else if (msg.method === 'item/completed') running.delete(it.id);
     else return;

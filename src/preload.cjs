@@ -111,6 +111,11 @@ async function call(channel, ...args) {
   if (res && res.ok) return res.value;
   const err = new Error((res && res.error && res.error.message) || `${channel} failed`);
   err.code = res && res.error && res.error.code;
+  // contextBridge copies Error.message but drops custom fields. Keep the RPC
+  // code so the page can distinguish a preflight refusal from a lost reply.
+  if (channel === 'codex:rpc' && typeof err.code === 'number') {
+    throw { message: err.message, code: err.code };
+  }
   throw err;
 }
 
@@ -129,6 +134,7 @@ contextBridge.exposeInMainWorld('agent', {
   appInfo: () => call('app:info'),
   getSettings: () => call('settings:get'),
   updateSettings: (patch) => call('settings:update', patch),
+  setSearchConfig: (patch) => call('settings:set-search', patch),
   prompts: {
     list: () => call('prompts:list'),
     read: (id) => call('prompts:read', id),
@@ -202,6 +208,7 @@ contextBridge.exposeInMainWorld('agent', {
 
   listModels: (opts) => call('models:list', opts || {}),
   searchThreads: (query) => call('threads:search', query),
+  warmThreadSearch: () => call('threads:search-warm'),
   suggestThreadTitle: (input) => call('threads:suggest-title', input),
   worktree: {
     info: (dir) => call('worktree:info', dir),
@@ -214,6 +221,11 @@ contextBridge.exposeInMainWorld('agent', {
   },
 
   rpc: (method, params) => call('codex:rpc', method, params),
+  sideChat: {
+    ask: (input) => call('side-chat:ask', input),
+    interrupt: (id) => call('side-chat:interrupt', id),
+    dispose: (id) => call('side-chat:dispose', id)
+  },
   respond: (id, result) => call('codex:respond', id, result),
   respondError: (id, message) => call('codex:respond-error', id, message),
 
@@ -249,6 +261,7 @@ contextBridge.exposeInMainWorld('agent', {
     scan: (cwd, sinceMs, opts) => call('outputs:scan', cwd, sinceMs, opts),
     load: (threadId) => call('outputs:load', threadId),
     save: (threadId, list) => call('outputs:save', threadId, list),
+    existing: (paths) => call('outputs:existing', paths),
     preview: (file) => call('outputs:preview', file),
     browserPreview: (file) => call('outputs:browser-preview', file)
   },
@@ -328,15 +341,46 @@ contextBridge.exposeInMainWorld('agent', {
     launch: (id, cwd, model) => call('tools:launch', id, cwd, model)
   },
 
+  permissions: {
+    state: () => call('permissions:state'),
+    authorize: (key) => call('permissions:authorize', key),
+    openSettings: (key) => call('permissions:open-settings', key),
+    confirm: (key) => call('permissions:confirm', key),
+    skip: (key) => call('permissions:skip', key),
+    dismiss: () => call('permissions:dismiss'),
+    restart: () => call('permissions:restart')
+  },
+
   screen: {
     status: () => call('screen:status'),
     install: () => call('screen:install'),
-    requestPermissions: () => call('screen:request-permissions'),
+    requestPermissions: (mode) => call('screen:request-permissions', mode),
     relaunch: () => call('screen:relaunch'),
     indicatorInfo: () => call('screen:indicator-info'),
-    set: (patch) => call('screen:set', patch)
+    set: (patch) => call('screen:set', patch),
+    setMode: (mode, threadId) => call('screen:set-mode', mode, threadId),
+    setPaused: (paused) => call('screen:set-paused', paused),
+    session: () => call('screen:session'),
+    stop: () => call('screen:stop'),
+    resume: () => call('screen:resume'),
+    ensureDaemon: () => call('screen:ensure-daemon'),
+    quickCommand: (payload) => call('screen:quick-command', payload),
+    voiceHud: (payload) => call('screen:voice-hud', payload),
+    replyHud: (payload) => call('screen:reply-hud', payload),
+    takeoverHud: (payload) => call('screen:takeover-hud', payload),
+    takeoverWindow: (action) => call('screen:takeover-window', action),
+    takeoverShortcut: () => call('screen:takeover-shortcut'),
+    daemonStatus: () => call('screen:daemon-status'),
+    apps: {
+      list: () => call('screen:apps:list'),
+      set: (name, decision) => call('screen:apps:set', name, decision)
+    }
   },
   inspectBrowser: (guestId) => call('browser:inspect', guestId),
+  // Standalone full-size browser window (same action as the file preview's 独立窗口).
+  browserWindow: {
+    open: (payload) => call('browser:open-window', payload)
+  },
   // The agent's in-app browser: the panel registers its <webview> guest and
   // reports page changes, so the main process can drive that same tab.
   browserAgent: {
@@ -438,10 +482,24 @@ contextBridge.exposeInMainWorld('agent', {
   pickImages: () => call('dialog:pick-images'),
   openFullDiskSettings: () => call('security:full-disk-settings'),
   requestMicrophone: () => call('voice:microphone'),
+  showMicrophoneHelp: () => call('voice:microphone-help'),
   windowsVoice: {
     available: (language) => call('voice:windows-available', language),
     transcribe: (language, samples) => call('voice:windows-transcribe', language, samples),
     cancel: () => call('voice:windows-cancel')
+  },
+  voice: {
+    status: () => call('voice:status'),
+    region: () => call('voice:region'),
+    modelStatus: () => call('voice:model-status'),
+    downloadModel: () => call('voice:model-download'),
+    cancelDownload: () => call('voice:model-cancel'),
+    onModelProgress: subscribe('voice:model-progress'),
+    startStream: (opts) => call('voice:stream-start', opts),
+    stopStream: () => call('voice:stream-stop'),
+    cancelStream: () => call('voice:stream-cancel'),
+    pushStream: (samples, rate) => ipcRenderer.send('voice:stream-push', samples, rate),
+    onStreamEvent: subscribe('voice:stream-event')
   },
   pickFolder: () => call('dialog:pick-folder'),
   pickDatabase: () => call('dialog:pick-database'),
@@ -464,10 +522,12 @@ contextBridge.exposeInMainWorld('agent', {
 
   on: {
     notification: subscribe('codex:notification'),
+    sideChatEvent: subscribe('side-chat:event'),
     serverRequest: subscribe('codex:server-request'),
     engineState: subscribe('engine:state'),
     windowHidden: subscribe('window:hidden'),
     updateState: subscribe('updates:state'),
+    permissionGuide: subscribe('permissions:guide'),
     authChanged: subscribe('auth:changed'),
     deviceLoginFailed: subscribe('auth:device-login-failed'),
     menu: subscribe('menu:command'),
@@ -485,6 +545,9 @@ contextBridge.exposeInMainWorld('agent', {
     screenInstallProgress: subscribe('screen:install-progress'),
     wecomProgress: subscribe('wecom:progress'),
     screenIndicator: subscribe('screen:indicator'),
+    screenForceStop: subscribe('screen:force-stop'),
+    takeoverToggle: subscribe('screen:takeover-toggle'),
+    takeoverAction: subscribe('screen:takeover-action'),
     screenFrame: subscribe('screen:frame'),
     screenSource: subscribe('screen:source'),
     linkOpen: subscribe('link:open'),
@@ -494,6 +557,9 @@ contextBridge.exposeInMainWorld('agent', {
     browserAgentBusy: subscribe('browser:agent-busy'),
     browserAgentRefocus: subscribe('browser:agent-refocus'),
     browserAgentClose: subscribe('browser:agent-close'),
+    browserAgentActivity: subscribe('browser:agent-activity'),
+    browserAgentUserInput: subscribe('browser:agent-user-input'),
+    browserAgentCapture: subscribe('browser:agent-capture'),
     previewQuote: subscribe('preview:quote'),
     openThread: subscribe('automation:open-thread'),
     notificationNew: subscribe('notification:new'),

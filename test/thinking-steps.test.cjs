@@ -12,9 +12,8 @@
  *    kept streaming jumped 55px -> 151px when it ended.
  *  - Folding a row had no animation at all, and only thoughts could animate open.
  *
- * The task-by-task thought list is behaviour requested by users: the task in
- * progress shows each of its sentences, and folds to its title when the next
- * one starts.
+ * The live tail folds back into the header. Real layout checks, including the
+ * latest visible character and fast commands, live in the Electron test.
  *
  * Run: node test/thinking-steps.test.cjs
  */
@@ -40,10 +39,10 @@ function between(from, to) {
   return THREAD.slice(a, b);
 }
 
-const { thinkSections, thinkLead } = new Function(`
-  ${between('  const STEP_HEAD_RE', '  /** Sections of an item')}
-  ${between('  /** What a finished thought says in one line', '  /**\n   * The folding list')}
-  return { thinkSections, thinkLead };
+const { thinkSections, thinkLead, thoughtTail } = new Function(`
+  ${between('  function thoughtTail(', '  /**\n   * One flowing paragraph')}
+  ${between('  const STEP_HEAD_RE', '  /**\n   * Share of the remaining distance')}
+  return { thinkSections, thinkLead, thoughtTail };
 `)();
 
 process.stdout.write('\nthinking steps: splitting a thought into tasks\n');
@@ -90,51 +89,131 @@ test('empty and whitespace-only text yields no tasks', () => {
   assert.deepStrictEqual(thinkSections('  \n \n'), []);
 });
 
-test('a finished thought is summarised by its first title and the number of further tasks', () => {
-  assert.strictEqual(thinkLead([{ title: '检查需求' }]), '检查需求');
-  assert.strictEqual(thinkLead([{ title: '检查需求' }, { title: 'b' }, { title: 'c' }]), '检查需求 +2');
-  assert.strictEqual(thinkLead([{ title: '' }]), '');
+test('finished thoughts use the latest section or last sentence, including equal-length corrections', () => {
+  const item = {};
+  assert.strictEqual(thinkLead(item, '**检查需求**'), '检查需求');
+  assert.strictEqual(thinkLead(item, '**调整方案**'), '调整方案');
+  assert.strictEqual(thinkLead(item, '**检查需求**\n内容\n**复核结果**'), '复核结果 +1');
+  assert.strictEqual(thinkLead(item, '先看。完成。'), '完成。');
 });
 
-process.stdout.write('\nthinking steps: how a thought is drawn\n');
-
-test('a running thought lists its tasks; a finished one folds to a single line', () => {
-  const block = between("case 'reasoning': {", "case 'commandExecution':");
-  assert.ok(/if \(spinning && secs\.length\) below = thinkSteps\(item, secs, true\)/.test(block), 'running: the step list');
-  assert.ok(/const lead = spinning \? '' : thinkLead\(secs\)/.test(block), 'finished: its first title in the header');
-  assert.ok(!/thinkWindow\(/.test(block), 'the old five-line tail is no longer drawn under a thought');
+test('long reasoning is bounded and newest content survives one unbroken paragraph', () => {
+  const text = '上一句。'.repeat(8000) + '最后一句。';
+  assert.deepStrictEqual(thoughtTail(text), ['上一句。', '上一句。', '最后一句。']);
+  const long = thoughtTail('x'.repeat(8000) + '末尾').join(' ');
+  assert.ok(long.length <= 512 && long.endsWith('末尾'));
 });
+
+test('live text keeps its wrapping origin past 512 characters and releases old blocks', () => {
+  const text = '核对每天的记录。'.repeat(95);
+  const prefix = thoughtTail(text, true).join(' ');
+  assert.ok(prefix.length > 512);
+  assert.ok(thoughtTail(text + '继续对比。', true).join(' ').startsWith(prefix));
+  const long = thoughtTail('字'.repeat(1023) + '📊' + '段'.repeat(1023) + '结束', true).join(' ');
+  assert.ok(long.startsWith('📊') && long.endsWith('结束') && long.length <= 2048);
+});
+
+test('the live thought folds to a single summary with the command tail easing', () => {
+  assert.match(THREAD, /header\.querySelector\('\.think-label'\)\.after\(liveThought\)/);
+  assert.match(CSS, /\.activity-head\.think-head \{[^}]*transition: height 300ms cubic-bezier\(0\.4, 0, 0\.2, 1\)/);
+  assert.match(CSS, /\.think-window \{[^}]*max-height: var\(--think-line\)/);
+  assert.match(CSS, /\.think-lead \{[^}]*transition: opacity/);
+});
+
+const makeFollower = new Function('frames', 'performance', `
+  ${between('  function easeShare(', '  // A live thought')}
+  ${between('  function followThought(', '  function bodySignature(')}
+  return followThought;
+`);
+
+for (const hz of [60, 90, 120]) {
+  test(`a three-line thought slides one line smoothly at ${hz} Hz`, () => {
+    let now = 0, pending = null;
+    const follow = makeFollower({
+      requestAnimationFrame(fn) { pending = fn; return 1; },
+      cancelAnimationFrame() { pending = null; }
+    }, { now: () => now });
+    const style = {};
+    const win = { isConnected: true, clientHeight: 60, scrollHeight: 60, scrollTop: 0, _thinkBox: { style } };
+    follow(win, false);
+    win.scrollHeight += 20;
+    follow(win, false);
+    const positions = [0];
+    for (let frame = 1; pending && frame <= hz; frame++) {
+      now = frame * 1000 / hz;
+      const step = pending;
+      pending = null;
+      step(now);
+      const shift = style.translate ? parseFloat(style.translate.split(' ')[1]) : 0;
+      positions.push(win.scrollTop - shift);
+    }
+    assert.ok(positions.every((value, i) => !i || (value > positions[i - 1] && value - positions[i - 1] < 2)));
+    assert.strictEqual(positions.at(-1), 20);
+    assert.strictEqual(now, 300);
+    assert.strictEqual(style.translate, '');
+    assert.strictEqual(pending, null);
+    win.scrollHeight += 20;
+    follow(win, false);
+    now += 70;
+    pending(now);
+    follow(win, true);
+    assert.strictEqual(win.scrollTop, 40);
+    assert.strictEqual(style.translate, '');
+    assert.strictEqual(pending, null);
+  });
+
+  test(`integer thought scrolling settles in both directions at ${hz} Hz`, () => {
+    let now = 0, top = 0, pending = null;
+    const follow = makeFollower({
+      requestAnimationFrame(fn) { assert.strictEqual(pending, null); pending = fn; return 1; },
+      cancelAnimationFrame(id) { assert.strictEqual(id, 1); pending = null; },
+    }, { now: () => now });
+    const tick = () => {
+      const fn = pending;
+      pending = null;
+      now += 1000 / hz;
+      fn(now);
+    };
+    const win = {
+      isConnected: true, clientHeight: 20, scrollHeight: 40,
+      get scrollTop() { return top; },
+      set scrollTop(value) { top = Math.round(value); },
+    };
+    follow(win, false);
+    assert.strictEqual(top, 20);
+    for (const target of [40, 20]) {
+      win.scrollHeight = target + win.clientHeight;
+      follow(win, false);
+      tick();
+      assert.ok(top > 20 && top < 40);
+      for (let i = 0; pending && i < hz; i++) tick();
+      assert.strictEqual(top, target);
+      assert.strictEqual(pending, null);
+      assert.strictEqual(win._thinkRaf, 0);
+    }
+    win.scrollHeight = 60;
+    follow(win, false);
+    tick();
+    follow(win, true);
+    assert.strictEqual(top, 40);
+    assert.strictEqual(pending, null);
+    win.scrollHeight = 80;
+    follow(win, false);
+    win.isConnected = false;
+    tick();
+    assert.strictEqual(top, 40);
+    assert.strictEqual(pending, null);
+    assert.strictEqual(win._thinkRaf, 0);
+  });
+}
 
 test('collapsed work keeps the thought and the current activity as separate rows', () => {
   const block = between('const buildTrail =', 'const paint =');
-  assert.ok(/const thought = \[\]/.test(block));
+  assert.match(block, /thinkWindow\(thought, live\)/);
   assert.ok(/const activity = \[\]/.test(block));
   assert.ok(/work-trail-row/.test(block), 'activity is its own row, not the thought paragraph');
   assert.ok(/for \(const line of uniq\(activity\)\.slice\(-2\)\)/.test(block));
   assert.ok(/\.work-trail-row \{/.test(CSS));
-});
-
-test('the task in progress is open, earlier ones fold, and the fold is a CSS transition', () => {
-  const fn = between('  function thinkSteps(', '  /**\n   * Share of the remaining distance');
-  assert.ok(/const live = spinning && i === secs\.length - 1/.test(fn), 'only the last task is live');
-  assert.ok(/const open = live \|\| Boolean\(item\._stepOpen\[i\]\)/.test(fn), 'a finished task stays open only if the reader opened it');
-  assert.ok(/\.step-lines \{[^}]*grid-template-rows: 0fr[^}]*transition: grid-template-rows/.test(CSS), 'folded = a zero grid track, animated');
-  assert.ok(/\.think-step\.open \.step-lines \{ grid-template-rows: 1fr/.test(CSS));
-});
-
-test('the step click resolves its node from the event, not from the render that built it', () => {
-  const fn = between('  function thinkSteps(', '  /**\n   * Share of the remaining distance');
-  assert.ok(/e\.currentTarget\.closest\('\.think-step'\)/.test(fn), 'morph keeps the old node and copies __onclick onto it');
-});
-
-test('the live task follows its newest sentence, and the top fade is preset', () => {
-  assert.ok(/querySelectorAll\('\.think-window, \.step-inner\.follow'\)/.test(THREAD));
-  assert.ok(/follow\$\{shown\.length > 8 \? ' scrolls' : ''\}/.test(THREAD), 'morph would strip a class set only afterwards');
-});
-
-test('history that is bulk-rendered does not replay the sentence fade', () => {
-  assert.ok(/class: bulkRender \? 'static' : ''/.test(THREAD));
-  assert.ok(/\.think-line\.static \{ animation: none; \}/.test(CSS));
 });
 
 process.stdout.write('\nexpand / fold motion\n');
@@ -168,21 +247,33 @@ test('rows fold with an animation, and a re-render cannot cut it short', () => {
   assert.ok(/const folded = !item\._open && !item\._closing;/.test(THREAD), 'the preview waits until the fold ends');
 });
 
-test('a running command\'s output preview is a preview: opening removes it, folding restores it', () => {
-  // Seen in the app: the 3-line tail stayed on screen above the opened body,
-  // because only thought previews were cleared and a quiet command never re-renders.
-  assert.ok(/const PREVIEW_SEL = [^;]*:scope > \.cmd-tail/.test(THREAD));
-  const fn = between('  function closeActivity(', '  // ---- Screen control');
-  assert.ok(/cmdTailEl\(item\)/.test(fn) && /!row\.querySelector\(':scope > \.cmd-tail'\)/.test(fn));
+test('a short command cancels the reveal and a visible one reuses its text during the fold', () => {
+  const fn = between('  function cmdTailEl(', '  const REVEAL_MS');
+  assert.match(fn, /clearTimeout\(state\.timer\)/);
+  assert.match(fn, /if \(state\.timer\) return null/);
+  assert.match(fn, /TAIL_HOLD_MS - \(now - state\.shownAt\)/);
+  assert.match(fn, /text: state\.lines/);
+  assert.match(CSS, /\.cmd-tail \{[^}]*transition: height 300ms cubic-bezier\(0\.4, 0, 0\.2, 1\), opacity 200ms ease/);
+  assert.match(CSS, /\.cmd-tail \{[^}]*margin 300ms cubic-bezier\(0\.4, 0, 0\.2, 1\), padding 300ms cubic-bezier\(0\.4, 0, 0\.2, 1\)/);
+  assert.match(CSS, /\.cmd-tail\.closing \{\s*height: 0; opacity: 0/);
 });
 
-test('a running command\'s output preview goes when its body opens, and returns when it folds', () => {
-  // Seen: the 3-line tail stayed on screen above the opened body (both at once),
-  // because only thought previews were cleared on open and a quiet command never
-  // triggers the re-render that would have wiped it.
-  assert.ok(/const PREVIEW_SEL = [^;]*:scope > \.cmd-tail/.test(THREAD), 'opening removes the tail');
+test('work groups stay open while the turn runs and fold once when it ends', () => {
+  const block = between('function workGroup(', '  // ---- Turn');
+  assert.ok(/const keepOpen = live \|\| expandedProcess \|\| turn\.status === 'inProgress';/.test(block), 'earlier groups in a running turn stay open');
+  assert.ok(/const open = keepOpen \? stored !== false : stored === true;/.test(block));
+  const rerender = between('  function rerenderTurn(', '  // Stop auto-follow');
+  assert.ok(/old\.querySelectorAll\('\.work-group > \.work-body'\)/.test(rerender), 'all open bodies fold together on completion');
+  assert.ok(/for \(const body of bodies\) \{/.test(rerender), 'each open body joins the completion fold');
+});
+
+test('a running command preview gives way to the body and returns when folded', () => {
+  const open = between('  function openActivity(', '  /** Fold a row');
   const close = between('  function closeActivity(', '  // ---- Screen control');
-  assert.ok(/cmdTailEl\(item\)/.test(close), 'folding puts it back');
+  assert.match(THREAD, /const PREVIEW_SEL = ':scope > \.cmd-tail'/);
+  assert.match(open, /if \(preview\) preview\.remove\(\)/);
+  assert.match(close, /cmdTailEl\(item, ctx\)/);
+  assert.match(close, /!row\.querySelector\(':scope > \.cmd-tail'\)/);
 });
 
 test('a placeholder that a re-render replaced is repainted, never left empty', () => {
@@ -207,7 +298,7 @@ test('a stopped pacer never cuts a thought', () => {
 test('an opened thought can never be an empty box', () => {
   const block = between("case 'reasoning': {", "case 'commandExecution':");
   assert.ok(/window\.Markdown\.render\(text\) \|\| esc\(text\)/.test(block), 'fall back to the raw text');
-  assert.ok(/item\.type === 'reasoning' \? reasoningShown\(item\)\.length : 0/.test(THREAD), 'the body cache follows the shown text, not only the pacer counter');
+  assert.match(THREAD, /item\.type === 'reasoning' \? reasoningShown\(item\) : ''/, 'the body cache follows equal-length corrections');
 });
 
 console.log(`\n${passed} passed, ${failures.length} failed`);

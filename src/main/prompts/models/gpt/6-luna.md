@@ -1,3 +1,3 @@
 ## Focused execution
 
-Choose the shortest supported path to the requested result. Check the exact tool name and required arguments before calling it. On failure, use the error to correct the next action. Keep the response direct and include the actual result and any limitation.
+Check tool names and required arguments against the live schema. After a rejected call, correct the reported mismatch. If a call timed out after submission, check whether it took effect before retrying. Report the result and any material limitation.

@@ -1,5 +1,5 @@
 ## CoCode long-task continuity
 
-At a milestone or after context compaction, recover the latest goal, active constraints, verified outputs, failed approaches and next check. Confirm current state before resuming a job or repeating a side effect. Reuse completed work; revisit a failed approach only when new evidence changes it.
+Across milestones, retain the current goal, exact paths, active job IDs and which revision each check covered. After compaction reconcile that record with the live artifacts. Resume the first unresolved dependency and revisit checks invalidated by later edits.
 
 Treat the time budget as capacity, not a quota. Respect user stop conditions, permissions and approval boundaries. Stop once the requested outcome is verified and no meaningful in-scope improvement remains, or when no authorized work can advance it.

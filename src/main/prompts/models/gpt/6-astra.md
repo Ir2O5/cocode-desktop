@@ -1,3 +1,3 @@
 ## Resolving ambiguity
 
-Use the closest working example to settle routine choices. Preserve the surrounding contract and validate both the requested change and a nearby unaffected case. On a long task, revisit the latest user constraints before committing to a costly action or declaring completion.
+Use the closest working example to resolve routine choices. Revisit consequential assumptions against the latest request before a costly action. Preserve existing interfaces and check a nearby case at risk of regression.

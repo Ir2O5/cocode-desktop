@@ -190,10 +190,10 @@ function sizeOf(value) {
  *
  * @param {Buffer} buffer  raw body
  * @param {string} contentType
- * @param {{keepContent?: boolean}} [opts]
+ * @param {{keepContent?: boolean, keepDeveloper?: boolean}} [opts]
  * @returns {{buffer: Buffer, stats: object|null}} stats is null when untouched
  */
-function shrinkRequest(buffer, contentType, { keepContent = true } = {}) {
+function shrinkRequest(buffer, contentType, { keepContent = true, keepDeveloper = false } = {}) {
   if (!buffer || !buffer.length) return { buffer, stats: null };
   if (contentType && !/json/i.test(contentType)) return { buffer, stats: null };
 
@@ -212,15 +212,18 @@ function shrinkRequest(buffer, contentType, { keepContent = true } = {}) {
   // subscription backend rejects both on ordinary messages with an empty 400,
   // so a conversation switched from Gemini to GPT failed every turn. Strip them
   // even when keepContent is on: this is protocol compatibility, not silent
-  // compaction. Agent hand-offs are the exception: `agent_message` (and any
+  // compaction. codex 0.177.4 itself sends `phase` (commentary / final_answer)
+  // for assistant messages, verified with a two-turn replay on 2026-12-20, so
+  // stripping `channel` does not lose that distinction; `phase` passes through. Agent hand-offs are the exception: `agent_message` (and any
   // item addressed to an agent path) needs author/recipient verbatim, or the
   // turn dies with "Missing required parameter: 'input[N].recipient'".
   for (const item of Array.isArray(body.input) ? body.input : []) {
     if (!item || typeof item !== 'object') continue;
     // Kimi's official API rejects the newer `developer` role (Codex uses it for
-    // loop-guard directives). `system` carries the same instruction there and on
-    // every other provider.
-    if (item.type === 'message' && item.role === 'developer') {
+    // loop-guard directives). `system` carries the same instruction there.
+    // OpenAI accepts `developer` and ranks it above `system`, so the caller
+    // keeps it for the OpenAI family instead of flattening the prompt.
+    if (item.type === 'message' && item.role === 'developer' && !keepDeveloper) {
       item.role = 'system';
       stats.roles = (stats.roles || 0) + 1;
     }

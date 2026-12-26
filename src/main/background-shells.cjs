@@ -73,6 +73,7 @@ class BackgroundShells extends EventEmitter {
     this.timer = null;
     this.stamp = null;
     this.livePids = [];
+    this.activity = null;
     this.lastKey = '';
   }
 
@@ -103,12 +104,25 @@ class BackgroundShells extends EventEmitter {
   }
 
   /**
-   * Jobs of one conversation; without a thread id, every job (the update
-   * check needs that). A job that does not know its conversation belongs to
+   * Jobs of one conversation; without a thread id, every job.
+   * A job that does not know its conversation belongs to
    * none: listing it everywhere put every finished script above every chat.
    */
   list(threadId) {
     return this._read(threadId).sort((a, b) => (b.started || 0) - (a.started || 0));
+  }
+
+  hasRunning() {
+    const stamp = stateStamp();
+    if (stamp !== null && this.activity?.stamp === stamp) return this.activity.pids.some(pidAlive);
+    // A query can precede the watcher. Do not advance its stamp or consume
+    // a change notification. Unknown activity must block unattended restarts.
+    const rows = readState();
+    if (!rows) { this.activity = null; return true; }
+    const jobs = this._read(null, rows.filter((job) => job.exitCode == null));
+    const pids = jobs.filter((job) => job.status === 'running').map((job) => job.pid);
+    this.activity = { stamp, pids };
+    return pids.length > 0;
   }
 
   /** Stop running jobs that have been silent for IDLE_LIMIT_MS. Returns the ids it stopped. */
@@ -168,10 +182,11 @@ class BackgroundShells extends EventEmitter {
     const rows = readState();
     // A locked or partially replaced registry is not an empty registry. Retry
     // on the next safety poll even if its timestamps haven't changed.
-    if (!rows) { this.stamp = null; return; }
+    if (!rows) { this.stamp = null; this.activity = null; return; }
     const jobs = this._read(null, rows);
     this.stamp = stamp;
     this.livePids = jobs.filter((job) => job.status === 'running').map((job) => job.pid);
+    this.activity = { stamp, pids: this.livePids };
     const key = this._key(jobs);
     if (key === this.lastKey) return;
     this.lastKey = key;

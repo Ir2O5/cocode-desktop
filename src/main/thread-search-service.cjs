@@ -4,12 +4,17 @@ const path = require('node:path');
 
 function createThreadSearch({
   fork = () => require('electron').utilityProcess.fork(path.join(__dirname, 'thread-search.cjs'), [], { serviceName: 'CoCode Conversation Search' }),
-  idleMs = 60_000
+  idleMs = 5 * 60_000
 } = {}) {
   let child = null;
   let idleTimer;
   let nextId = 0;
   const pending = new Map();
+
+  function armIdle() {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(stop, idleMs).unref();
+  }
 
   function release(error) {
     clearTimeout(idleTimer);
@@ -39,9 +44,27 @@ function createThreadSearch({
       pending.delete(id);
       if (error) request.reject(new Error(error));
       else request.resolve(hits);
-      if (!pending.size) idleTimer = setTimeout(stop, idleMs).unref();
+      if (!pending.size) armIdle();
     });
     return current;
+  }
+
+  /**
+   * Start loading the index before the first query arrives (the search box
+   * calls this when it opens). The worker stays alive for a few idle minutes so
+   * follow-up searches reuse the loaded index.
+   */
+  function warm() {
+    clearTimeout(idleTimer);
+    if (child) { armIdle(); return; }
+    const current = start();
+    try {
+      current.postMessage({ id: 'warm', warm: true });
+    } catch (err) {
+      release(err);
+      try { current.kill(); } catch (_) {}
+    }
+    armIdle();
   }
 
   async function search(query) {
@@ -64,7 +87,7 @@ function createThreadSearch({
     return request.promise;
   }
 
-  return { search, stop };
+  return { search, warm, stop };
 }
 
 module.exports = { createThreadSearch };

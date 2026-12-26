@@ -69,10 +69,10 @@
     },
     {
       "id": "cua-driver",
-      "name": "屏幕操控组件（Cua Driver）",
-      "vendor": "Cua AI",
+      "name": "屏幕操作组件（Cocode-cua）",
+      "vendor": "CoCode",
       "component": true,
-      "description": "CoCode「屏幕操控」使用的组件：在后台读取窗口、点击和输入，不抢鼠标和焦点。macOS 上以嵌入模式运行，系统权限归 CoCode。",
+      "description": "CoCode「屏幕操作」使用的组件（Cocode-cua，基于开源项目改造，MIT）：在后台读取窗口、点击和输入，不抢鼠标和焦点。macOS 上以嵌入模式运行，系统权限归 CoCode。",
       "license": "MIT",
       "homepage": "https://github.com/trycua/cua",
       "repo": "trycua/cua",

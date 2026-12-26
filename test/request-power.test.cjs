@@ -3,6 +3,15 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { createRequestPower, createRemotePower, hasActiveWork } = require('../src/main/request-power.cjs');
+const { isUpdateIdle } = require('../src/main/update-activity.cjs');
+
+test('power and unattended updates check shell activity without listing jobs', () => {
+  for (const running of [false, true]) {
+    const backgroundShells = { hasRunning: () => running };
+    assert.equal(hasActiveWork({ backgroundShells }), running);
+    assert.equal(isUpdateIdle({ backgroundShells }), !running);
+  }
+});
 
 function createBlocker() {
   const current = new Map();
@@ -126,7 +135,7 @@ test('turn completion and switching off remote keep-awake only release their own
 
 test('provider, automation, CoBot and running shell activity are recognised', () => {
   assert.equal(hasActiveWork({ engine: { activeTurns: new Map(), starting: true },
-    backgroundShells: { list: () => [{ status: 'completed' }] } }), false);
+    backgroundShells: { hasRunning: () => false } }), false);
   const pending = new Map([['request', {}]]);
   const activeSources = [
     { engine: { activeTurns: pending } },
@@ -135,7 +144,7 @@ test('provider, automation, CoBot and running shell activity are recognised', ()
     { automations: { tasks: [{ lastStatus: 'running' }] } },
     { automations: { bots: { active: pending } } },
     { automations: { bots: { backgroundWork: pending } } },
-    { backgroundShells: { list: () => [{ status: 'running' }] } }
+    { backgroundShells: { hasRunning: () => true } }
   ];
   for (const source of activeSources) assert.equal(hasActiveWork(source), true);
 });

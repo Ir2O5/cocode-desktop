@@ -1,0 +1,204 @@
+/* ==========================================================================
+   Built-in colour themes: everything that is not a plain colour token.
+   The tokens themselves come from shared/color-themes.js, which also sets
+   data-palette on :root (absent for 素墨, the stock colours).
+   ========================================================================== */
+
+/* —— Colours written as literals in the other style sheets ——————————————— */
+:root[data-palette="terracotta"] { --effort-blue: light-dark(#e08e70, #d97757); }
+:root[data-palette="azure"] { --effort-blue: light-dark(#396bd6, #7aaaff); }
+:root[data-palette="violet"] { --effort-blue: light-dark(#6f6fae, #c0c0de); }
+:root[data-palette="starlight"] { --effort-blue: #4285f4; }
+
+/* The accent is too light for small text on the light background. */
+:root[data-palette="terracotta"] :is(.annotation-draft-label, .priority-divider .badge-active, .connector-more) { color: var(--link); }
+
+/* Small solid marks look heavy on the light background: a pale tint instead. */
+:root[data-palette="terracotta"] :is(.nav-tip, .avatar, .outputs-count) {
+  color: light-dark(#a44b2d, var(--accent-text)); background: light-dark(#f9e6dd, var(--accent));
+}
+
+:root[data-palette] .thread-dot.done { background: color-mix(in srgb, var(--link) 72%, var(--bg-sidebar)); }
+:root[data-palette] .notif-icon.system { color: var(--link); background: color-mix(in srgb, var(--link) 12%, var(--bg-elev)); }
+:root[data-palette] .notif-category { color: var(--link); }
+:root[data-palette] :is(.fp-tip-box, .fp-annot-box, .fp-handle) { border-color: var(--accent); }
+:root[data-palette] :is(.fp-tip-box, .fp-annot-box:not(.folded)) { background: color-mix(in srgb, var(--accent) 11%, transparent); }
+
+/* CoBot: the neutral face, bubble and selection follow the theme. A bot with its
+   own colour sets --cobot-color inline and keeps it. */
+:root[data-palette] #btn-automations { --cobot-entrance-fill: var(--accent); --cobot-entrance-eye: var(--accent-text); }
+:root[data-palette] .cobot { --cobot-color: color-mix(in srgb, var(--accent) 55%, #717680); }
+:root[data-palette] .cobot-chat-log:not(.cobot-group-log) .cobot-chat-row.cobot-neutral[data-role="assistant"] .cobot-chat-message { background: color-mix(in srgb, var(--accent) 24%, #3b3e46); }
+:root[data-palette] .cobot-chat-row.cobot-neutral[data-role="assistant"] .cobot-bubble-text code:not(pre code) { background: rgba(0, 0, 0, 0.32); }
+
+/* —— First message: the welcome page lifts away ————————————————————————— */
+/* `hidden` is already set (the page's state is final); this only keeps the
+   element painted for the length of the exit. */
+.welcome.leaving[hidden] {
+  display: flex !important;
+  position: absolute; inset: 0 0 150px; z-index: 1;
+  pointer-events: none;
+  animation: welcome-leave 260ms cubic-bezier(0.4, 0, 1, 1) both;
+}
+.welcome.leaving[hidden] * { animation: none; pointer-events: none; }
+@keyframes welcome-leave { to { opacity: 0; transform: translate3d(0, -14px, 0); } }
+
+/* —— 星芒: the blue–violet–rose gradient ————————————————————————————————— */
+:root[data-palette="starlight"] {
+  --star: linear-gradient(120deg, #4285f4, #9b72cb 55%, #d96570);
+  --star-soft: linear-gradient(110deg, light-dark(#d9e6ff, #1f3a6b), light-dark(#eadffb, #3f2c62) 52%, light-dark(#fcdde6, #5a2a3c));
+}
+:root[data-palette="starlight"] :is(
+  .user-bubble, .thread-row.active, .settings-tab.active,
+  .cobot-bot-row[aria-pressed="true"], #btn-automations[aria-pressed="true"],
+  #cobot-nav .nav-item[aria-current="page"], .cobot-chat-row[data-role="user"] .cobot-chat-message
+) { background: var(--star-soft); }
+:root[data-palette="starlight"] .send-btn { background: var(--star); color: #fff; }
+:root[data-palette="starlight"] .welcome h1 {
+  background: var(--star); -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+/* The outline is a masked ring, so the composer itself can be see-through. */
+:root[data-palette="starlight"] .composer { border-color: transparent; }
+:root[data-palette="starlight"] .composer::after {
+  content: ''; position: absolute; inset: -1px; padding: 1px; border-radius: inherit;
+  background: var(--star); pointer-events: none;
+  mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+}
+
+/* —— 星芒: glass —————————————————————————————————————————————————————————— */
+/* Moving colour rises from the bottom edge behind the whole window, up to about
+   40% of its height, and every surface is a tinted pane over it. The colour is already soft, so panes that only cover it
+   need no blur; backdrop-filter is kept for the ones that float over text.
+   features/palette-glow.js sets data-glow (on = welcome page, busy = a reply is
+   running, rest = reading); it decides how much .main lets through.
+   Without glass (system setting 降低透明度) the surfaces stay solid. */
+.palette-glow { display: none; }
+@media (prefers-reduced-transparency: no-preference) {
+  :root[data-palette="starlight"] {
+    --pane: color-mix(in srgb, var(--bg-sidebar) 52%, transparent);
+    --pane-float: color-mix(in srgb, var(--bg-elev) 74%, transparent);
+    --pane-edge: inset 0 1px 0 light-dark(rgba(255, 255, 255, 0.75), rgba(255, 255, 255, 0.09));
+    --star-soft: linear-gradient(110deg,
+      light-dark(rgba(196, 217, 255, 0.62), rgba(46, 88, 168, 0.5)),
+      light-dark(rgba(224, 207, 250, 0.62), rgba(98, 66, 158, 0.5)) 52%,
+      light-dark(rgba(251, 205, 219, 0.62), rgba(146, 62, 92, 0.5)));
+  }
+
+  /* Each layer travels one 130vw tile. Only the viewport plus that travel
+     needs a backing layer. Keep the original 55vh gradient coordinates,
+     cropping the transparent top (104% minus the largest vertical radius).
+     Crop in multiples of four CSS pixels to keep raster edges aligned
+     at quarter-step display scales. Leave a guard pixel at the loop seam. */
+  :root[data-palette="starlight"] .palette-glow {
+    display: block; position: fixed; inset: auto 0 0; height: 55%; z-index: -1;
+    overflow: hidden; pointer-events: none; opacity: 0.4;
+  }
+  :root[data-palette="starlight"][data-theme="dark"] .palette-glow { opacity: 0.46; }
+  @media (prefers-color-scheme: dark) { :root[data-palette="starlight"][data-theme="system"] .palette-glow { opacity: 0.46; } }
+  .palette-glow i, :root[data-palette="starlight"] .screen:not(.whats-new-screen)::before {
+    --trim-x: round(down, 30vw - 1px, 8px);
+    --trim-y: round(down, 16.5vh, 4px);
+    position: absolute; bottom: 0; left: 0; width: calc(260% - var(--trim-x));
+    height: calc(55vh - var(--trim-y));
+    background-size: calc(50% + var(--trim-x) / 2) calc(100% + var(--trim-y));
+    background-position: left bottom;
+    background-image:
+      radial-gradient(34% 74% at 10% 104%, #4285f4, transparent),
+      radial-gradient(34% 74% at 110% 104%, #4285f4, transparent),
+      radial-gradient(30% 52% at 36% 104%, #9b72cb, transparent),
+      radial-gradient(32% 68% at 62% 104%, #d96570, transparent),
+      radial-gradient(28% 46% at -14% 104%, #9b72cb, transparent),
+      radial-gradient(28% 46% at 86% 104%, #9b72cb, transparent);
+    will-change: transform;
+    animation: palette-flow 15s linear infinite;
+  }
+  .palette-glow i + i {
+    --trim-y: round(down, 18.7vh, 4px);
+    opacity: 0.55;
+    background-image:
+      radial-gradient(30% 56% at 14% 104%, #d96570, transparent),
+      radial-gradient(30% 56% at 114% 104%, #d96570, transparent),
+      radial-gradient(34% 70% at 46% 104%, #4285f4, transparent),
+      radial-gradient(28% 50% at -22% 104%, #9b72cb, transparent),
+      radial-gradient(28% 50% at 78% 104%, #9b72cb, transparent);
+    animation-duration: 23s;
+  }
+  :root[data-chat-covered] .palette-glow i,
+  .palette-glow[data-glow="rest"][data-idle] i { animation-play-state: paused; }
+
+  :root[data-palette="starlight"] .main {
+    background: color-mix(in srgb, var(--bg) 76%, transparent);
+    transition: background-color 900ms ease;
+  }
+  :root[data-palette="starlight"] .palette-glow[data-glow="on"] ~ .main:not(.cobot) { background: color-mix(in srgb, var(--bg) 0%, transparent); }
+  :root[data-palette="starlight"] .palette-glow[data-glow="busy"] ~ .main:not(.cobot) { background: color-mix(in srgb, var(--bg) 45%, transparent); }
+
+  :root[data-palette="starlight"] :is(.sidebar, .settings-nav) { background: var(--pane); }
+  :root[data-palette="starlight"] :is(.sidebar-titlebar, .topbar, .whats-new-footer) { background: none; }
+  :root[data-palette="starlight"] .composer {
+    background: color-mix(in srgb, var(--bg-elev) 58%, transparent);
+    box-shadow: var(--pane-edge), 0 6px 24px rgba(70, 40, 110, 0.1);
+  }
+  :root[data-palette="starlight"] :is(.user-bubble, .thread-row.active, .settings-tab.active) { box-shadow: var(--pane-edge); }
+  :root[data-palette="starlight"] :is(.queue-item, .goal-bar, .plugin-card, .suggestion) { background: color-mix(in srgb, var(--bg-elev) 50%, transparent); }
+
+  /* Panes over text: blurred as well as tinted. */
+  :root[data-palette="starlight"] :is(
+    .popover, .ctx-menu, .mention-popup, .slash-popup, .dialog, .whats-new-panel,
+    .find-bar, .scroll-bottom, .app.sidebar-overlay .sidebar
+  ) {
+    background: var(--pane-float);
+    backdrop-filter: blur(24px) saturate(1.7);
+    box-shadow: var(--pane-edge), var(--shadow);
+  }
+
+  /* Sticky headers were solid to hide the rows sliding under them. Here they are
+     clear in place and get a pane of their own only while they are stuck. */
+  :root[data-palette="starlight"] :is(.project-row, .work-group.open > .work-head) { container-type: scroll-state; background: none; }
+  :root[data-palette="starlight"] .project-row:hover { background: var(--bg-hover); }
+  :root[data-palette="starlight"] .work-group.open > .work-head::after { content: none; }
+  @container scroll-state(stuck: top) {
+    :root[data-palette="starlight"] :is(.project-row:not(.drop-before), .work-group.open > .work-head)::before {
+      content: ''; position: absolute; inset: 0; z-index: -1; border-radius: inherit;
+      background: color-mix(in srgb, var(--bg-elev) 62%, transparent);
+      backdrop-filter: blur(14px);
+    }
+    /* The transcript's mask cuts its content off from backdrop-filter. */
+    :root[data-palette="starlight"] .work-group.open > .work-head::before {
+      background: color-mix(in srgb, var(--bg) 97%, transparent); backdrop-filter: none;
+    }
+  }
+  /* .transcript-fade is painted in the solid background colour and would cut a
+     band out of the glow, so the transcript fades itself instead. */
+  :root[data-palette="starlight"] .transcript {
+    mask-image: linear-gradient(#000 calc(100% - 40px), transparent calc(100% - 8px));
+  }
+  :root[data-palette="starlight"] .transcript-fade { visibility: hidden; }
+
+  /* Settings, sign-in and setup cover the window, so they carry their own flow. */
+  :root[data-palette="starlight"] .screen:not(.whats-new-screen) { overflow: clip; }
+  :root[data-palette="starlight"] .screen:not(.whats-new-screen)::before { content: ''; z-index: -1; opacity: 0.2; }
+}
+@keyframes palette-flow { from { transform: translate3d(calc(-50% - var(--trim-x) / 2), 0, 0); } to { transform: none; } }
+
+/* —— 设置 › 外观: theme cards ——————————————————————————————————————————— */
+/* Fixed column counts: inside a stacked row, auto-fit sizes the row for one column. */
+.palette-grid { display: grid; flex: 0 0 auto; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; }
+@media (width < 700px) { .palette-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+.palette-card { display: flex; flex-direction: column; gap: 8px; text-align: left; border-radius: 10px; }
+.palette-art {
+  position: relative; display: block; height: 72px; overflow: hidden; border-radius: 10px;
+  background: var(--p-bg); box-shadow: 0 0 0 1px var(--border-strong);
+}
+.palette-card:hover .palette-art { box-shadow: 0 0 0 1px var(--text-3); }
+.palette-art i { position: absolute; inset: 0 auto 0 0; width: 30%; background: var(--p-side); }
+.palette-art b { position: absolute; top: 13px; right: 11px; width: 42%; height: 16px; border-radius: 8px; background: var(--p-user); }
+.palette-art em { position: absolute; right: 11px; bottom: 11px; width: 16px; height: 16px; border-radius: 50%; background: var(--p-accent); }
+.palette-card[data-key="starlight"] .palette-art b { background: linear-gradient(110deg, light-dark(#d9e6ff, #1f3a6b), light-dark(#eadffb, #3f2c62) 52%, light-dark(#fcdde6, #5a2a3c)); }
+.palette-card[data-key="starlight"] .palette-art em { background: linear-gradient(120deg, #4285f4, #9b72cb 55%, #d96570); }
+.palette-name { display: flex; align-items: center; gap: 5px; font-size: 13px; color: var(--text-2); }
+.palette-name svg { width: 13px; height: 13px; visibility: hidden; }
+.palette-card[aria-checked="true"] .palette-art { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent); }
+.palette-card[aria-checked="true"] .palette-name { color: var(--text); font-weight: 600; }
+.palette-card[aria-checked="true"] .palette-name svg { visibility: visible; }
+.palette-card:focus-visible { outline: 2px solid var(--link); outline-offset: 5px; }

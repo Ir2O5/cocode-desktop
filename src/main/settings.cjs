@@ -21,19 +21,34 @@ const AUTH_MODES = ['account', 'apiKey'];
 const PERMISSION_MODES = ['readOnly', 'default', 'fullAccess'];
 const THEMES = ['system', 'light', 'dark'];
 
+// Control+Space is left out: macOS uses it to switch input sources.
+const TAKEOVER_SHORTCUTS = ['Alt+Shift+Space', 'Control+Shift+Space', 'Alt+Space', ''];
+
 const DEFAULT_SETTINGS = Object.freeze({
   version: SETTINGS_VERSION,
   theme: 'system',
   motionPreference: 'system',
+  // Conversation text size in px (Settings › 常规 › 字体大小). 12–20; affects
+  // message bodies, code, thinking text and the composer, not the chrome.
+  fontSize: 14,
   // One-time sidebar hint pointing at Skills. Set when the user opens that page,
   // never reset — the hint exists to be dismissed exactly once.
   skillsTipSeen: false,
+  // Last installed version whose one-time "What's New" page has been shown.
+  // Empty means the notice has not been recorded yet.
+  lastSeenReleaseVersion: '',
   // null until the user finishes onboarding.
   authMode: null,
   api: { baseUrl: '', apiKeyEnc: '' },
+  // Settings › 模型服务 › 联网搜索：默认走 CoCode 账户搜索；own 用用户自己的 Exa/DeepSeek key。
+  search: { mode: 'cocode', provider: 'exa', apiKeyEnc: '' },
   account: { serverUrl: BUILD_DEFAULTS.accountServerUrl || '' },
   model: '',
   reasoningEffort: 'medium',
+  // Takeover mode runs its own voice conversation on a small, quick model by
+  // default. The picker in 设置 › 模型服务 edits both values.
+  takeoverModel: 'Deepseek-v4.1-flash',
+  takeoverEffort: 'medium',
   permissionMode: 'default',
   developerInstructions: '',
   // Power saving: disables decorative animations and slows UI timers.
@@ -180,11 +195,11 @@ const DEFAULT_SETTINGS = Object.freeze({
   retry: { maxAttempts: 5, idleTimeoutSec: 90, totalTimeoutSec: 600, stallTimeoutSec: 600, reasoningTimeoutSec: null, reasoningRecovery: true },
   // Settings › Connectors: [{ name, enabled, transport: 'stdio'|'http', command, args, env, url, bearerToken, headers }]
   mcpServers: [],
-  // Optional screen control (Cua Driver over MCP). approval: full (default, no
-  // per-step confirmation) | auto | step;
-  // indicator: glow | pip | both | off (what shows the agent is working);
-  // cursor: show the native coloured agent cursor owned by this session.
-  screenControl: { enabled: false, approval: 'full', indicator: 'glow', glowStyle: 'rainbow', cursor: true },
+  // Screen control (Cocode-cua over MCP), on by default. approval: full
+  // (default, no per-step confirmation) | auto | step; indicator: glow | pip |
+  // both | off (what shows the agent is working); cursor: show the native
+  // coloured agent cursor owned by this session.
+  screenControl: { enabled: true, approval: 'full', indicator: 'glow', glowStyle: 'rainbow', cursor: true, actionSpeed: 'balanced', takeoverShortcut: 'Alt+Shift+Space' },
   // The agent's in-app browser (main/browser-agent.cjs). On by default: a web
   // task should open in the right panel, not in the system browser. `ask` keeps
   // the first visit to each site behind a confirmation card.
@@ -230,6 +245,12 @@ function normalize(raw) {
   // and nothing reads it any more. Drop the stale value from saved configs.
   delete s.contextCeiling;
   s.api = { ...DEFAULT_SETTINGS.api, ...(raw.api || {}) };
+  const searchRaw = raw.search && typeof raw.search === 'object' ? raw.search : {};
+  s.search = {
+    mode: searchRaw.mode === 'own' ? 'own' : 'cocode',
+    provider: searchRaw.provider === 'deepseek' ? 'deepseek' : 'exa',
+    apiKeyEnc: typeof searchRaw.apiKeyEnc === 'string' ? searchRaw.apiKeyEnc : ''
+  };
   s.account = { ...DEFAULT_SETTINGS.account, ...(raw.account || {}) };
   s.mobile = { ...DEFAULT_SETTINGS.mobile, ...(raw.mobile || {}) };
   s.mobile.lan = { ...DEFAULT_SETTINGS.mobile.lan, ...((raw.mobile || {}).lan || {}) };
@@ -237,6 +258,11 @@ function normalize(raw) {
   if (!PERMISSION_MODES.includes(s.permissionMode)) s.permissionMode = 'default';
   if (!THEMES.includes(s.theme)) s.theme = 'system';
   if (!['system', 'full', 'reduced'].includes(s.motionPreference)) s.motionPreference = 'system';
+  // Conversation font size: whole pixels between 12 and 20; anything else falls
+  // back to the default instead of writing a broken CSS length.
+  const fontValue = typeof s.fontSize === 'number' ? s.fontSize
+    : typeof s.fontSize === 'string' && s.fontSize.trim() ? Number(s.fontSize) : NaN;
+  s.fontSize = Number.isFinite(fontValue) ? Math.min(20, Math.max(12, Math.round(fontValue))) : DEFAULT_SETTINGS.fontSize;
   s.powerSaving = Boolean(s.powerSaving);
   s.limitRefreshRate = raw.limitRefreshRate === true;
   // A manual override lasts for this power-saving session, not the next one.
@@ -256,6 +282,10 @@ function normalize(raw) {
     ? raw.subagentModel.trim()
     : '';
   s.subagentEffort = typeof raw.subagentEffort === 'string' && raw.subagentEffort.trim() ? raw.subagentEffort.trim() : '';
+  // Takeover model / effort: a free-form model id (the settings picker offers
+  // only ids the provider returned) and an effort both engines accept.
+  s.takeoverModel = typeof raw.takeoverModel === 'string' && raw.takeoverModel.trim() ? raw.takeoverModel.trim() : DEFAULT_SETTINGS.takeoverModel;
+  s.takeoverEffort = ['minimal', 'low', 'medium', 'high', 'xhigh'].includes(raw.takeoverEffort) ? raw.takeoverEffort : DEFAULT_SETTINGS.takeoverEffort;
   s.subagentLimitEnabled = raw.subagentLimitEnabled === true;
   s.subagentAutoApprove = raw.subagentAutoApprove === true;
   s.subagentConcurrency = require('./subagent-limits.cjs').normalizeConcurrency(raw.subagentConcurrency);
@@ -332,6 +362,8 @@ function normalize(raw) {
   };
   s.mcpServers = normalizeMcpServers(s.mcpServers);
   s.language = s.language === 'en' ? 'en' : 'zh';
+  const seenRelease = typeof raw.lastSeenReleaseVersion === 'string' ? raw.lastSeenReleaseVersion.trim() : '';
+  s.lastSeenReleaseVersion = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(seenRelease) ? seenRelease.slice(0, 40) : '';
   // Not user-adjustable any more: the reasoning language always follows the UI.
   s.thinkingLang = 'auto';
   const nt = raw.notifications && typeof raw.notifications === 'object' ? raw.notifications : {};
@@ -362,7 +394,9 @@ function normalize(raw) {
   };
   const sc = raw.screenControl && typeof raw.screenControl === 'object' ? raw.screenControl : {};
   s.screenControl = {
-    enabled: Boolean(sc.enabled),
+    // On unless the user turned it off: a missing field means a fresh or
+    // pre-default profile, while an explicit false stays off.
+    enabled: sc.enabled !== false,
     // Default: no per-step confirmation, the agent operates by itself. Someone who
     // already chose step/auto keeps that choice.
     approval: ['step', 'auto', 'full'].includes(sc.approval) ? sc.approval : 'full',
@@ -371,7 +405,13 @@ function normalize(raw) {
     // Look of the glow: rainbow (flowing colours) or orange (a calm single hue).
     glowStyle: ['rainbow', 'orange'].includes(sc.glowStyle) ? sc.glowStyle : 'rainbow',
     // Native coloured cursor in the driver; on unless the user turns it off.
-    cursor: sc.cursor !== false
+    cursor: sc.cursor !== false,
+    // How fast the agent clicks and types (Skydive's Action speed): deliberate
+    // pauses between actions, balanced is the driver default, fast skips the
+    // post-action report window.
+    actionSpeed: ['deliberate', 'balanced', 'fast'].includes(sc.actionSpeed) ? sc.actionSpeed : 'balanced',
+    // System-wide key that starts and ends takeover; '' turns it off.
+    takeoverShortcut: TAKEOVER_SHORTCUTS.includes(sc.takeoverShortcut) ? sc.takeoverShortcut : TAKEOVER_SHORTCUTS[0]
   };
   const ba = raw.browserAgent && typeof raw.browserAgent === 'object' ? raw.browserAgent : {};
   s.browserAgent = {
@@ -554,6 +594,22 @@ function getApiKey() {
   return decryptSecret(loadSettings().api.apiKeyEnc);
 }
 
+/** Persist the Settings › 模型服务 › 联网搜索 choice; the key is encrypted locally, never returned. */
+function setSearchConfig({ mode, provider, apiKey } = {}) {
+  const cur = loadSettings().search || DEFAULT_SETTINGS.search;
+  const nextMode = mode === 'own' ? 'own' : 'cocode';
+  const nextProvider = provider === 'deepseek' ? 'deepseek' : 'exa';
+  let apiKeyEnc = cur.apiKeyEnc || '';
+  if (typeof apiKey === 'string' && apiKey.trim()) apiKeyEnc = encryptSecret(apiKey.trim());
+  if (nextMode === 'own' && !apiKeyEnc) throw new Error('请填写自己的搜索 API Key');
+  return updateSettings({ search: { mode: nextMode, provider: nextProvider, apiKeyEnc } });
+}
+
+function getSearchKey(settings) {
+  const s = settings || loadSettings();
+  return decryptSecret((s.search && s.search.apiKeyEnc) || '');
+}
+
 /**
  * Re-encrypt a legacy Keychain-stored API key with the local vault.
  *
@@ -576,7 +632,8 @@ function publicSettings() {
   const s = loadSettings();
   const { apiKeyEnc, ...api } = s.api;
   const { relay, ...mobile } = s.mobile;
-  return { ...s, mobile, api: { ...api, hasApiKey: Boolean(apiKeyEnc) } };
+  const { apiKeyEnc: searchKeyEnc, ...search } = s.search || DEFAULT_SETTINGS.search;
+  return { ...s, mobile, api: { ...api, hasApiKey: Boolean(apiKeyEnc) }, search: { ...search, hasSearchKey: Boolean(searchKeyEnc) } };
 }
 
 module.exports = {
@@ -587,6 +644,8 @@ module.exports = {
   resolveSubagentModel,
   setApiKey,
   getApiKey,
+  setSearchConfig,
+  getSearchKey,
   migrateSecretFormat,
   publicSettings,
   normalizeMcpServers

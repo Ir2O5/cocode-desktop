@@ -24,6 +24,17 @@ function hasWebSearch(tools) {
 }
 
 /**
+ * Responses Lite carries its tools in an `additional_tools` input item and
+ * requires the request to omit a top-level `tools` array. Mixing one in makes
+ * strict Codex backends reject the whole turn, so leave the native shape alone;
+ * code-mode models still reach the `websearch` CLI through `exec_command`.
+ */
+function hasAdditionalTools(body) {
+  return Array.isArray(body && body.input)
+    && body.input.some((item) => item && item.type === 'additional_tools');
+}
+
+/**
  * @param {Buffer|undefined} buffer raw /responses body
  * @param {string} model model name from the body
  * @returns {Buffer|undefined} the original buffer when nothing needs to change
@@ -36,9 +47,9 @@ function ensureWebSearch(buffer, model) {
   } catch (_) {
     return buffer;
   }
-  if (!body || typeof body !== 'object' || hasWebSearch(body.tools)) return buffer;
+  if (!body || typeof body !== 'object' || hasWebSearch(body.tools) || hasAdditionalTools(body)) return buffer;
   body.tools = [...(Array.isArray(body.tools) ? body.tools : []), { type: 'web_search' }];
   return Buffer.from(JSON.stringify(body), 'utf8');
 }
 
-module.exports = { ensureWebSearch, isGptModel, hasWebSearch };
+module.exports = { ensureWebSearch, isGptModel, hasWebSearch, hasAdditionalTools };

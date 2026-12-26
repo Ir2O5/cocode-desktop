@@ -18,7 +18,7 @@ function isUpdateIdle({ powerMonitor, engine, claude, gemini, automations, backg
       if (native?.conns && [...native.conns.values()].some((c) => c.busy > 0)) return false;
     }
     if (automations?.tasks?.some((task) => task.lastStatus === 'running')) return false;
-    if (backgroundShells?.list().some((job) => job.status === 'running')) return false;
+    if (backgroundShells?.hasRunning?.() ?? backgroundShells?.list().some((job) => job.status === 'running')) return false;
     if (pluginLlm?.inflight && [...pluginLlm.inflight.values()].some((n) => n > 0)) return false;
     if (pluginQuestions?.pending?.size || nativeTools?.installing?.size || nativeTools?.ensuring?.size) return false;
     return !renderQueue?.busy && !pluginInstaller?.busy;

@@ -1,5 +1,5 @@
 {
-  "generatedFor": "2.3.5",
+  "generatedFor": "2.3.6",
   "codex": {
     "path": "bin/mac-arm64/codex",
     "version": "codex-cli 0.177.4",
@@ -7,7 +7,7 @@
   },
   "manifest": {
     "path": "native-tools/out/manifest.json",
-    "sha256": "d8743811149a6e4b68d2633c6dc7cda7ebc4250e72c34a0f2ae3587410b5a337"
+    "sha256": "8c68be289df8ed66cffb275c9a1c54cf69d558c11c3cdf491353b35395f60b58"
   },
   "files": {
     "native-tools/out/gemini-cli/v0.65.0/gemini-cli-v0.65.0-cocode-acp-inject-12.zip": "9c97d4b03d854848c952be9e0d9f010afcaf02638a042d6d81d2004c75277ae4",
@@ -22,6 +22,9 @@
     "native-tools/out/cua-driver/cua-driver-rs-v0.73.7/cua-driver-rs-0.73.7-linux-x86_64-binary.tar.gz": "dd1fe766084961b7b13117b87321d7fc501ace870eb2d50330ef94921ba1081e",
     "native-tools/out/cua-driver/cua-driver-rs-v0.73.7/cua-driver-rs-0.73.7-windows-arm64-binary.zip": "61699be20963de8b535d60717da7c5205e416656da2d4e112dd13ccf46590190",
     "native-tools/out/cua-driver/cua-driver-rs-v0.73.7/cua-driver-rs-0.73.7-windows-x86_64-binary.zip": "6c631eabe1504c613d16567a2df245c441a7f37f11ca7818416e5085f9b2d8c3",
-    "native-tools/cua-mod/dist/cua-driver": "b9202de4ec8b098004404db97aeb64c48ae796ae258da8cf5c719b25d54f7939"
+    "native-tools/cua-mod/dist/cua-driver": "41592e22606dd55bfddb088da925528cfaddbe08226d031f532129f0bf0d3b6e",
+    "bin/mac-arm64/codex-code-mode-host": "16d0dfeb115d4fbbf1b9a8c99ed212346088289fb77441c7aead25d3ea6b9ad5",
+    "bin/mac-arm64/codex-exec-server": "5ea32ad30af59d40742e80311a45403bc9c49c0cb5bb5dc80c55dab147a64a31",
+    "bin/mac-arm64/codex-path/rg": "6ee849f90ba4bdca249522719381f1f04213842bf0dbb9265de53c75e8e64f3f"
   }
 }

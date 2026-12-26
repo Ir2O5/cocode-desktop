@@ -26,6 +26,7 @@ function setup(rpc, { origins = {}, outputs = {}, resume, resumeTimeoutMs = 2000
     handoffOriginOf: (id) => origins[id] || null,
     knownModelId: (m) => m, findThreadMeta: () => null, storedUsage: () => null, attachInherited: async () => {},
     pluginNotification() {}, scheduleTurnRender() {},
+    takeover: { owns: () => false, turnStarted() {}, turnEnded() {} },
     renderHooks: {}, $: () => ({ scrollTop: 0, scrollHeight: 100 }),
     window: { ThreadRender: { renderAll: (v) => paints.push(v.id) } },
   });
@@ -38,6 +39,89 @@ function setup(rpc, { origins = {}, outputs = {}, resume, resumeTimeoutMs = 2000
   }
   return { context, view, paints, S };
 }
+
+function navigation(rpc, options) {
+  const state = setup(rpc, options);
+  const { context, S, view } = state;
+  view.loaded = view.resumed = true;
+  view.cwd = '/project';
+  S.doneThreads = new Set();
+  const noop = () => {};
+  Object.assign(context, {
+    closeCompactSidebar: noop, saveDraft: noop, hideSlashMenu: noop, restoreDraft: noop,
+    announceActiveThread: noop, cancelUnload: noop, scheduleUnload: noop, syncModelToThread: noop,
+    pinThreadPermission: noop, highlightSidebarRow: () => true, renderHeader: noop,
+    updateComposerState: noop, renderQueue: noop, loadPeerInbox: noop, refreshPendingSwitch: noop,
+    restoreTurnErrors: noop, renderContextRing: noop,
+    refreshAllThreadLists: () => assert.fail('child navigation should not scan projects')
+  });
+  Object.assign(context.window, {
+    Settings: { close: noop }, Automations: { close: noop }, Panel: { follow: noop },
+    UI: { motionReduced: () => true }
+  });
+  for (const name of ['openThread', 'openThreadAnywhere']) vm.runInContext(`async ${fnBody(source, name)}\n}`, context);
+  return state;
+}
+
+test('child history paints before resume and a cached round trip needs no sidebar refresh or second read', async () => {
+  const started = deferred(), resume = deferred();
+  const calls = [];
+  const { context, S, paints } = navigation(async (method, params) => {
+    calls.push([method, params.threadId]);
+    return { data: [makeTurn('result')] };
+  }, { resume: () => { started.resolve(); return resume.promise; } });
+  const open = () => context.openThreadAnywhere('child', { parentThreadId: 'study' });
+  const opening = open();
+  assert.equal(S.activeThreadId, 'child');
+  await started.promise;
+  const child = S.views.get('child');
+  assert.equal(child.meta.parentThreadId, 'study');
+  assert.equal(child.cwd, '/project');
+  assert.deepEqual(ids(child), ['result']);
+  assert.deepEqual(paints, ['child']);
+  resume.resolve({ thread: { id: 'child', parentThreadId: 'study', cwd: '/worktree', model: 'small' } });
+  await opening;
+  assert.equal(child.cwd, '/worktree');
+  assert.equal(child.meta.model, 'small');
+  assert.deepEqual(paints, ['child'], 'resume must not replace the rows under the reader');
+  await context.openThreadAnywhere('study');
+  await open();
+  assert.deepEqual(paints, ['child', 'study', 'child']);
+  assert.deepEqual(calls, [['thread/turns/list', 'child']]);
+});
+
+test('returning to the parent before child history arrives prevents a late preview', async () => {
+  const page = deferred();
+  const { context, paints, S } = navigation(() => page.promise);
+  const opening = context.openThreadAnywhere('child', { parentThreadId: 'study' });
+  await context.openThreadAnywhere('study');
+  page.resolve({ data: [makeTurn('result')] });
+  await opening;
+  assert.equal(S.activeThreadId, 'study');
+  assert.deepEqual(paints, ['study']);
+});
+
+test('a paging click in a child preview survives a pending resume', async () => {
+  const started = deferred(), resume = deferred();
+  const { context, S } = navigation(async (_, { cursor }) => cursor
+    ? { data: [makeTurn('older')] }
+    : { data: [makeTurn('latest')], nextCursor: 'previous' },
+  { resume: () => { started.resolve(); return resume.promise; } });
+  const opening = context.openThreadAnywhere('child', { parentThreadId: 'study' });
+  await started.promise;
+  const paging = context.loadOlderTurns();
+  resume.resolve({ thread: { id: 'child', parentThreadId: 'study' } });
+  await Promise.all([opening, paging]);
+  assert.deepEqual(ids(S.views.get('child')), ['older', 'latest']);
+});
+
+test('unlisted notification targets still refresh project lists', async () => {
+  const { context } = navigation(async () => ({ data: [makeTurn('result')] }));
+  let refreshed = 0;
+  context.refreshAllThreadLists = async () => { refreshed++; };
+  await context.openThreadAnywhere('elsewhere');
+  assert.equal(refreshed, 1);
+});
 
 test('resuming a 65-turn study thread keeps the latest lesson at the bottom', async () => {
   const recent = range(36, 65);
@@ -165,4 +249,53 @@ test('a superseded resume cannot overwrite or unregister the replacement view', 
   await assert.rejects(old, { name: 'AbortError' });
   assert.equal(S.views.get(view.id), replacement);
   assert.deepEqual(ids(replacement), ['replacement']);
+});
+
+function reconnectSetup(options) {
+  const state = setup(() => { throw new Error('cached history must not be fetched again'); }, options);
+  const { S, view, context } = state;
+  Object.assign(S, { booted: true, readyWaiters: [], engineGeneration: 1 });
+  Object.assign(view, { loaded: true, resumed: true, turns: [makeTurn('saved')] });
+  Object.assign(context, {
+    refreshAuth: async () => {}, refreshAllThreadLists: async () => {}, loadSkillSuggestions() {},
+    updateComposerState() {}, openThread: () => assert.fail('a reconnect cannot navigate'),
+    toast: (text) => assert.fail(text)
+  });
+  vm.runInContext(`async ${fnBody(source, 'onEngineReady')}\n}`, context);
+  return state;
+}
+
+test('a reconnect and a send share a quiet resume without replacing the visible transcript', async () => {
+  const started = deferred(), pending = deferred();
+  let count = 0;
+  const { S, context, view, paints } = reconnectSetup({
+    resume: () => { count++; started.resolve(); return pending.promise; }
+  });
+  const rows = view.turns;
+  const reconnect = context.onEngineReady();
+  await started.promise;
+  const send = context.loadThread(view.id);
+  pending.resolve({ thread: { id: view.id } });
+  await Promise.all([reconnect, send]);
+  assert.equal(count, 1);
+  assert.equal(S.activeThreadId, view.id);
+  assert.equal(view.turns, rows);
+  assert.equal(view.resumed, true);
+  assert.deepEqual(paints, []);
+});
+
+test('a delayed reconnect leaves the new selection, native engines and pending first messages alone', async () => {
+  for (const mode of ['switch', 'claude', 'gemini', 'pending']) {
+    let count = 0;
+    const { S, context, view, paints } = reconnectSetup({ resume: async () => { count++; } });
+    S.runningThreads.add(view.id);
+    if (mode === 'switch') context.refreshAuth = async () => { S.activeThreadId = 'other'; };
+    else if (mode === 'pending') view.turns.push({ id: 'first', status: 'inProgress', _placeholder: true });
+    else view.meta.engine = mode;
+    await context.onEngineReady();
+    assert.equal(count, 0);
+    assert.deepEqual(paints, []);
+    assert.equal(S.activeThreadId, mode === 'switch' ? 'other' : view.id);
+    if (mode !== 'switch') assert.ok(S.runningThreads.has(view.id));
+  }
 });

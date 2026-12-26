@@ -1,6 +1,7 @@
 'use strict';
 
-window.fileWindow.load().then(({ file, data, language, theme }) => {
+window.fileWindow.load().then(({ file, data, language, theme, palette }) => {
+  window.ColorThemes.apply(document, palette);
   if (['light', 'dark', 'system'].includes(theme)) document.documentElement.dataset.theme = theme;
   if (language === 'en') {
     window.__COCODE_LANG__ = 'en';
