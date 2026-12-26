@@ -70,7 +70,9 @@ test('the Windows self-update path refuses anything that is not an installer', (
   assert.strictEqual(updater._selfInstallable(), false);
   updater.latest = { platforms: { [PLATFORM_KEY]: '/update.exe' } };
   assert.strictEqual(updater._selfInstallable(), true);
-  assert.ok(src.includes("--updated") && src.includes("'/S --updated /D='"), 'silent install that relaunches the app into the same folder');
+  assert.ok(src.includes("--updated") && src.includes("'/S --updated --no-start' + $permissionArg + ' /D='"), 'silent install that relaunches the app into the same folder');
+  const nsis = require('fs').readFileSync(require('path').join(__dirname, '../build/installer.nsh'), 'utf-8');
+  assert.ok(src.includes('/COCODEUSER=') && nsis.includes('icacls'), 'update permissions are repaired for the interactive user');
 });
 
 test('Windows self-update only runs for a per-user installed copy', () => {
@@ -93,8 +95,12 @@ test('a failed Windows install brings the current version back', () => {
     file: `${staging}\\CoCode-Setup.exe`, tmp: staging, version: '1.7.2'
   }, `${installDir}\\CoCode.exe`, 123);
   assert.ok(script.includes('WaitForExit()'), 'wait for the installer to get its exit code');
-  assert.ok(script.includes('if ($installer.ExitCode -ne 0)'), 'check installer exit code');
-  assert.ok(script.includes(`} catch {\n  Write-Log $_\n  Start-Process -FilePath '${installDir}\\CoCode.exe' -WorkingDirectory '${installDir}'\n}`),
+  assert.ok(script.includes('if ($null -ne $code -and $code -ne 0)'), 'check installer exit code');
+  assert.ok(script.includes('-Verb RunAs'), 'elevate only when the install directory needs it');
+  assert.ok(script.includes('--no-start'), 'never start the app elevated');
+  assert.ok(script.includes('install directory is not writable by the current user'));
+  assert.ok(script.includes('UAC not granted'));
+  assert.ok(script.includes(`} catch {\n  Write-Log ('update failed: ' + $_)\n  Start-Process -FilePath '${installDir}\\CoCode.exe' -WorkingDirectory $installDir\n}`),
     'relaunch on failure without keeping the staging directory open');
   assert.ok(/COCODE_SELF_UPDATE === '0'/.test(src), 'kill switch');
 });

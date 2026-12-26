@@ -272,8 +272,8 @@ test('Windows stages its installer but does not execute it before restart', asyn
   assert.ok(bootstrap.includes(helper.replace(/'/g, "''")));
   const script = fs.readFileSync(helper, 'utf8');
   assert.ok(script.includes("--updated"));
-  assert.ok(script.includes("'/S --updated /D='"));
-  assert.ok(script.includes('Wait-Process -Timeout 120'));
+  assert.ok(script.includes("'/S --updated --no-start' + $permissionArg + ' /D='"));
+  assert.ok(script.includes('Wait-Process -Timeout 30'));
 });
 
 test('a vanished staged package fails safely without exiting', async () => {
@@ -411,6 +411,47 @@ test('a recorded Windows installer failure skips the grace period and offers a m
   assert.match(state.error, /退出码 2，可能是旧版卸载失败/);
   assert.doesNotMatch(state.error, /update helper started/);
   assert.ok(!fs.existsSync(tmp), 'staging is reclaimed only after a terminal failure');
+});
+
+test('a helper-reported UAC failure is terminal immediately and says why', async () => {
+  const f = fixture('win');
+  await f.updater.install();
+  await f.updater.restart();
+  const { tmp } = f.updater.pending;
+  roots.add(tmp);
+  fs.writeFileSync(path.join(tmp, 'install.log'), [
+    '\ufeff2026-12-27T04:00:00.0000000+08:00 update helper started',
+    '2026-12-27T04:00:01.0000000+08:00 install directory is not writable by the current user',
+    '2026-12-27T04:00:01.0000000+08:00 UAC not granted: The operation was canceled by the user',
+    '2026-12-27T04:00:01.0000000+08:00 update failed: UAC not granted: The operation was canceled by the user',
+    ''
+  ].join('\r\n'));
+  const restored = new Updater(f.updater.deps);
+  restored._restore();
+  const state = restored.state();
+  assert.strictEqual(state.phase, 'error');
+  assert.strictEqual(state.manual, true);
+  assert.match(state.error, /管理员授权/);
+  assert.doesNotMatch(state.error, /退出码/);
+  assert.ok(!fs.existsSync(tmp), 'a terminal helper failure releases its staging files');
+});
+
+test('a post-install version mismatch is reported from the helper log', async () => {
+  const f = fixture('win');
+  await f.updater.install();
+  await f.updater.restart();
+  const pending = f.updater.pending;
+  roots.add(pending.tmp);
+  fs.writeFileSync(path.join(pending.tmp, 'install.log'), [
+    '\ufeff2026-12-27T04:00:00.0000000+08:00 installed version: 2.3.6.0',
+    '2026-12-27T04:00:00.0000000+08:00 update failed: Version mismatch: expected 2.3.7, found 2.3.6.0',
+    ''
+  ].join('\r\n'));
+  f.updater._failedSwap(pending, null);
+  const state = f.updater.state();
+  assert.strictEqual(state.phase, 'error');
+  assert.match(state.error, /安装后版本没有更新/);
+  assert.match(state.error, /expected 2\.3\.7, found 2\.3\.6\.0/);
 });
 
 test('restart snapshots permissions before launching the replacement helper', async () => {

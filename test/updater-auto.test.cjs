@@ -287,10 +287,17 @@ test('Windows helper preserves special paths without cmd expansion and keeps /D 
   assert.ok(script.includes("C:\\Apps\\O''Brien & 50%\\Setup.exe"));
   // /D must stay the last token and unquoted: Start-Process -ArgumentList used
   // to quote a path containing spaces, which made NSIS ignore it.
-  assert.ok(script.includes("$psi.Arguments = '/S --updated /D=' + 'C:\\Apps\\O''Brien & 50%'"));
+  assert.ok(script.includes("$installerArgs = '/S --updated --no-start' + $permissionArg + ' /D=' + $installDir"));
+  assert.ok(script.includes("$permissionArg = ' /COCODEUSER=' + $userSid"), 'the elevated installer receives the normal user SID');
+  assert.ok(script.includes('$repairAcl = $true'), 'repair is armed only after the write probe fails');
+  assert.ok(script.includes('if ($repairAcl -and $userSid)'), 'process-only elevation does not widen the install folder');
+  assert.ok(script.includes("$psi.Arguments = $installerArgs"));
+  assert.ok(script.includes('-Verb RunAs'), 'needs UAC for a read-only install directory');
+  assert.ok(script.includes('install directory is not writable by the current user'));
+  assert.ok(script.includes('CoCode processes still running'));
   assert.ok(!script.includes('"/D='));
   assert.ok(script.includes('Get-Process CoCode'));
-  assert.ok(script.includes("  Start-Process -FilePath 'C:\\Apps\\O''Brien & 50%\\CoCode.exe' -WorkingDirectory 'C:\\Apps\\O''Brien & 50%'\n}"));
+  assert.ok(script.includes("  Start-Process -FilePath 'C:\\Apps\\O''Brien & 50%\\CoCode.exe' -WorkingDirectory $installDir\n}"));
   assert.ok(script.includes("$log = 'C:\\Apps\\O''Brien & 50%\\install.log'"));
   assert.ok(script.includes('Add-Content -LiteralPath $log'));
   let launch;
@@ -320,6 +327,11 @@ test('Windows helper preserves special paths without cmd expansion and keeps /D 
   for (const hook of ['customUnInstallCheck', 'customUnInstallCheckCurrentUser']) {
     assert.ok(nsis.includes(`!macro ${hook}\n  !insertmacro cocodeCheckOldUninstall`));
   }
+  assert.ok(nsis.includes('${GetOptions} $R0 "--no-start" $R1'), 'silent updates can suppress the elevated relaunch');
+  assert.ok(nsis.includes('cocodeRepairUpdateAcl'), 'the installer repairs update permissions');
+  assert.ok(nsis.includes('icacls.exe') && nsis.includes('/grant'), 'the interactive user gets modify rights');
+  assert.ok(nsis.includes('ProgramFiles') && nsis.includes('ProgramData'), 'system-wide roots are never widened');
+  assert.ok(/\$\{If\} \$\{Errors\}\s+Exec '"\$INSTDIR\\CoCode\.exe"'/.test(nsis), 'manual installs still start the app');
   assert.match(nsis, /MessageBox .*uninstallFailed.* \/SD IDOK\s+SetErrorLevel 2\s+Quit/);
 
   // Replace electron-builder's two-shot CHECK_APP_RUNNING (which gives up with
@@ -340,7 +352,11 @@ test('Windows helper preserves special paths without cmd expansion and keeps /D 
     .map((m) => m[1].replace(/\$\$/g, '$').replace(/\$\\r\$\\n/g, '\n'))
     .join('');
   assert.ok(ps.includes('param([string]$root)'));
+  assert.ok(ps.includes('param([string]$root, [string]$sid)'));
   assert.ok(ps.includes('Stop-Process -Id $procId -Force'));
+  assert.ok(ps.includes('Win32_ComputerSystem'));
+  assert.ok(ps.includes('icacls.exe'));
+  assert.ok(ps.includes('$full -notmatch'));
   assert.ok(ps.includes('exit 1'));
   assert.ok(!ps.includes('$$'), 'NSIS escape leaked into the PowerShell script');
   assert.strictEqual((ps.match(/\{/g) || []).length, (ps.match(/\}/g) || []).length);

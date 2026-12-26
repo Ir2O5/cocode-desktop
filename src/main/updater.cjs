@@ -144,6 +144,17 @@ function windowsInstallerFailure(pending) {
   }
 }
 
+/** True once the helper has written its own terminal failure (e.g. UAC denied). */
+function windowsHelperFailed(pending) {
+  if (pending.kind !== 'win' || !pending.tmp) return false;
+  try {
+    const log = fs.readFileSync(path.join(pending.tmp, 'install.log'), 'utf-8');
+    return /^\uFEFF?\S+ update failed\b/m.test(log);
+  } catch (_) {
+    return false;
+  }
+}
+
 /** >0 when a is newer than b. */
 function compareVersions(a, b) {
   const pa = parseVersion(a);
@@ -288,7 +299,7 @@ class Updater {
   }
 
   _run(command, args) {
-    return (this.deps.run || runFile)(command, args, { timeout: 10 * 60 * 1000, maxBuffer: 1024 * 1024 });
+    return (this.deps.run || runFile)(command, args, { timeout: 10 * 60 * 1000, maxBuffer: 1024 * 1024, windowsHide: true });
   }
 
   /**
@@ -362,7 +373,7 @@ class Updater {
           // installer three minutes unless the helper recorded a terminal exit.
           const since = Date.now() - Number(pending.launchedAt);
           const exitCode = windowsInstallerFailure(pending);
-          if (pending.kind === 'win' && exitCode === null && since < 3 * 60 * 1000) {
+          if (pending.kind === 'win' && exitCode === null && !windowsHelperFailed(pending) && since < 3 * 60 * 1000) {
             this.pending = pending;
             this.targetVersion = pending.version;
             this.phase = 'restarting';
@@ -413,16 +424,21 @@ class Updater {
    * send the user to the full installer instead.
    */
   _failedSwap(pending, windowsExitCode = null) {
+    let log = '';
+    try { log = fs.readFileSync(path.join(pending.tmp, 'install.log'), 'utf-8'); } catch (_) {}
     let reason = '';
-    if (windowsExitCode === 2) {
-      reason = '安装器已中止（退出码 2，可能是旧版卸载失败）';
+    if (/UAC not granted/i.test(log)) {
+      reason = '没有获得管理员授权，安装目录需要管理员写入权限';
+    } else if (windowsExitCode === 2) {
+      reason = /install directory is not writable/i.test(log)
+        ? '安装目录需要管理员写入权限，或旧版进程未能退出（退出码 2）'
+        : '安装器已中止（退出码 2，可能是旧版卸载失败）';
     } else if (windowsExitCode !== null) {
       reason = `安装器已中止（退出码 ${windowsExitCode}）`;
     } else {
-      try {
-        const log = fs.readFileSync(path.join(pending.tmp, 'install.log'), 'utf-8');
-        reason = log.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).slice(-2).join('；').slice(0, 240);
-      } catch (_) {}
+      const mismatch = /Version mismatch: ([^\r\n]+)/i.exec(log);
+      if (mismatch) reason = `安装后版本没有更新（${mismatch[1].trim().slice(0, 120)}）`;
+      else reason = log.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).slice(-2).join('；').slice(0, 240);
     }
     this.pending = null;
     this.targetVersion = null;
@@ -710,17 +726,23 @@ class Updater {
     const literal = (s) => `'${String(s).replace(/'/g, "''")}'`;
     const installDir = path.win32.dirname(execPath);
     const logFile = path.win32.join(pending.tmp || installDir, 'install.log');
+    const workDir = pending.tmp || path.win32.dirname(pending.file);
     const expected = String(pending.version || '');
+    // The installer runs / --no-start keeps the elevated installer from
+    // launching the new app with an administrator token. This helper stays at
+    // the user's normal integrity level and starts it after the version check.
     return `$ErrorActionPreference = 'Stop'
 $log = ${literal(logFile)}
+$installDir = ${literal(installDir)}
 function Write-Log([string]$text) { Add-Content -LiteralPath $log -Value "$(Get-Date -Format o) $text" -Encoding UTF8 -ErrorAction SilentlyContinue }
 Write-Log 'update helper started'
 $parentProcess = Get-Process -Id ${pid} -ErrorAction SilentlyContinue
-if ($parentProcess) { try { $parentProcess | Wait-Process -Timeout 120 -ErrorAction Stop } catch { Write-Log 'parent did not exit within 120s' } }
+if ($parentProcess) { try { $parentProcess | Wait-Process -Timeout 30 -ErrorAction Stop } catch { Write-Log 'parent did not exit within 30s' } }
 # Electron leaves renderer, GPU and background-shell processes behind. One of
 # them still maps app.asar, so the installer cannot replace it and schedules
 # the files for the next boot instead. Close every CoCode process first: the
-# old window is quitting or already gone, and customInstall starts the new one.
+# old window is quitting or already gone, and this helper or the installer
+# starts the new one.
 for ($i = 0; $i -lt 24; $i++) {
   $left = @(Get-Process CoCode -ErrorAction SilentlyContinue)
   if ($left.Count -eq 0) { break }
@@ -728,25 +750,71 @@ for ($i = 0; $i -lt 24; $i++) {
   $left | Stop-Process -Force -ErrorAction SilentlyContinue
   Start-Sleep -Milliseconds 250
 }
+$left = @(Get-Process CoCode -ErrorAction SilentlyContinue)
+# The install directory can be writable only by administrators when the app
+# was installed from another profile or an elevated wizard. Probe it without
+# touching any app file, then ask Windows for elevation only when needed.
+$probe = Join-Path $installDir ('.cocode-update-write-test-' + [Guid]::NewGuid().ToString('N'))
+$needsElevation = $false
+$repairAcl = $false
 try {
-  $psi = New-Object System.Diagnostics.ProcessStartInfo
-  $psi.FileName = ${literal(pending.file)}
-  $psi.WorkingDirectory = ${literal(pending.tmp || path.win32.dirname(pending.file))}
-  # NSIS requires /D last and unquoted, even when the path contains spaces.
-  $psi.Arguments = '/S --updated /D=' + ${literal(installDir)}
-  $psi.UseShellExecute = $false
-  $psi.CreateNoWindow = $true
-  $installer = [System.Diagnostics.Process]::Start($psi)
-  $installer.WaitForExit()
-  if ($installer.ExitCode -ne 0) { throw "Installer exit code $($installer.ExitCode)" }
-  $installed = Join-Path ${literal(installDir)} 'CoCode.exe'
+  [IO.File]::Open($probe, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None).Dispose()
+  Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
+} catch {
+  $needsElevation = $true
+  $repairAcl = $true
+  Write-Log 'install directory is not writable by the current user'
+}
+if ($left.Count -gt 0) {
+  $needsElevation = $true
+  Write-Log "CoCode processes still running: $($left.Count)"
+}
+$userSid = ''
+if ($repairAcl) {
+  try { $userSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value } catch {}
+}
+$permissionArg = ''
+if ($repairAcl -and $userSid) {
+  $permissionArg = ' /COCODEUSER=' + $userSid
+  Write-Log 'repairing update permissions for the current user'
+}
+$installerArgs = '/S --updated --no-start' + $permissionArg + ' /D=' + $installDir
+try {
+  if ($needsElevation) {
+    Write-Log 'administrator permission required for installer'
+    try {
+      $installer = Start-Process -FilePath ${literal(pending.file)} -ArgumentList $installerArgs -WorkingDirectory ${literal(workDir)} -Verb RunAs -Wait -PassThru
+    } catch {
+      Write-Log ('UAC not granted: ' + $_.Exception.Message)
+      throw
+    }
+  } else {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = ${literal(pending.file)}
+    $psi.WorkingDirectory = ${literal(workDir)}
+    # NSIS requires /D last and unquoted, even when the path contains spaces.
+    $psi.Arguments = $installerArgs
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $installer = [System.Diagnostics.Process]::Start($psi)
+    $installer.WaitForExit()
+  }
+  $code = $null
+  if ($installer) { try { $code = $installer.ExitCode } catch {} }
+  if ($null -ne $code -and $code -ne 0) {
+    Write-Log "Installer exit code $code"
+    throw "Installer exit code $code"
+  }
+  $installed = Join-Path $installDir 'CoCode.exe'
   if (-not (Test-Path -LiteralPath $installed)) { throw "Installed exe is missing: $installed" }
   $found = (Get-Item -LiteralPath $installed).VersionInfo.ProductVersion
   Write-Log "installed version: $found"
   if ($found -and -not $found.StartsWith(${literal(expected)})) { throw "Version mismatch: expected ${expected}, found $found" }
+  Write-Log 'update complete'
+  Start-Process -FilePath $installed -WorkingDirectory $installDir
 } catch {
-  Write-Log $_
-  Start-Process -FilePath ${literal(execPath)} -WorkingDirectory ${literal(installDir)}
+  Write-Log ('update failed: ' + $_)
+  Start-Process -FilePath ${literal(execPath)} -WorkingDirectory $installDir
 }
 `;
   }

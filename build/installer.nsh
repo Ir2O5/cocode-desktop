@@ -73,7 +73,7 @@
 !macro cocodeRunCloseScript
   InitPluginsDir
   !insertmacro cocodeWriteCloseScript
-  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\cocode-close-install-dir.ps1" "$INSTDIR"'
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$PLUGINSDIR\cocode-close-install-dir.ps1" "$INSTDIR"'
   Pop $R1
 !macroend
 
@@ -146,6 +146,45 @@
   !insertmacro cocodeCheckOldUninstall
 !macroend
 
+; A per-user CoCode install can end up under another profile or an elevated
+; wizard's protected directory. After the elevated copy, give the interactive
+; user modify rights on that app folder so the in-app updater can replace files
+; without asking for elevation again. System-wide roots are never widened.
+!macro cocodeWriteAclScript
+  Push $0
+  FileOpen $0 "$PLUGINSDIR\cocode-repair-acl.ps1" w
+  FileWrite $0 'param([string]$$root, [string]$$sid)$\r$\n'
+  FileWrite $0 '$$ErrorActionPreference = "SilentlyContinue"$\r$\n'
+  FileWrite $0 'if ([string]::IsNullOrWhiteSpace($$root)) { exit 0 }$\r$\n'
+  FileWrite $0 '$$full = [IO.Path]::GetFullPath($$root)$\r$\n'
+  FileWrite $0 'if ($$full -notmatch "^[A-Za-z]:\\Users\\") { exit 0 }$\r$\n'
+  FileWrite $0 '$$blocked = @($$env:ProgramFiles, $${env:ProgramFiles(x86)}, $$env:ProgramData, $$env:SystemRoot)$\r$\n'
+  FileWrite $0 'foreach ($$p in $$blocked) {$\r$\n'
+  FileWrite $0 '  if ($$p -and $$full.StartsWith([IO.Path]::GetFullPath($$p).TrimEnd("\") + "\", [StringComparison]::OrdinalIgnoreCase)) { exit 0 }$\r$\n'
+  FileWrite $0 '}$\r$\n'
+  FileWrite $0 'if (-not $$sid) {$\r$\n'
+  FileWrite $0 '  try {$\r$\n'
+  FileWrite $0 '    $$who = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName$\r$\n'
+  FileWrite $0 '    if ($$who) { $$sid = (New-Object Security.Principal.NTAccount($$who)).Translate([Security.Principal.SecurityIdentifier]).Value }$\r$\n'
+  FileWrite $0 '  } catch {}$\r$\n'
+  FileWrite $0 '}$\r$\n'
+  FileWrite $0 'if (-not $$sid) {$\r$\n'
+  FileWrite $0 '  try { $$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value } catch { exit 0 }$\r$\n'
+  FileWrite $0 '}$\r$\n'
+  FileWrite $0 '& "$$env:SystemRoot\System32\icacls.exe" $$full /grant ("*" + $$sid + ":(OI)(CI)M") /T /C /Q | Out-Null$\r$\n'
+  FileWrite $0 'exit 0$\r$\n'
+  FileClose $0
+  Pop $0
+!macroend
+
+!macro cocodeRepairUpdateAcl sid
+  Push $0
+  InitPluginsDir
+  !insertmacro cocodeWriteAclScript
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$PLUGINSDIR\cocode-repair-acl.ps1" "$INSTDIR" "${sid}"'
+  Pop $0
+!macroend
+
 !macro customInstall
   ${If} $cocodeHadDesktopLink == "1"
   ${AndIfNot} ${FileExists} "$DESKTOP\${SHORTCUT_NAME}.lnk"
@@ -156,9 +195,26 @@
   ${EndIf}
 
   ${GetParameters} $R0
+  StrCpy $R2 ""
+  ClearErrors
+  ${GetOptions} $R0 "/COCODEUSER=" $R1
+  ${IfNot} ${Errors}
+    StrCpy $R2 $R1
+  ${EndIf}
+  ${If} $R2 != ""
+    !insertmacro cocodeRepairUpdateAcl $R2
+  ${EndIf}
+
   ClearErrors
   ${GetOptions} $R0 "--updated" $R1
   ${IfNot} ${Errors}
-    Exec '"$INSTDIR\CoCode.exe"'
+    ; The updater runs this installer elevated when the install directory needs
+    ; administrator rights. Never let that elevated process launch the app:
+    ; its normal-level helper restarts CoCode after verifying the version.
+    ClearErrors
+    ${GetOptions} $R0 "--no-start" $R1
+    ${If} ${Errors}
+      Exec '"$INSTDIR\CoCode.exe"'
+    ${EndIf}
   ${EndIf}
 !macroend

@@ -117,6 +117,48 @@ test('the built-in 企业微信 connector is launched from the app, whatever is 
   assert.deepStrictEqual(Object.keys(servers.sdkMap({ mcpServers: [sv] })), ['wecom']);
 });
 
+test('Windows stdio connectors run under the GUI host so no console opens', () => {
+  const win = { platform: 'win32', execPath: 'C:\\Apps\\CoCode\\CoCode.exe' };
+  const spec = servers.launchSpec(userServer({ command: 'npx', args: ['-y', '@upstash/context7-mcp'] }), win);
+  assert.strictEqual(spec.command, win.execPath);
+  assert.ok(spec.args[0].endsWith(path.join('mcp', 'stdio-host.cjs')));
+  assert.deepStrictEqual(spec.args.slice(1), ['npx', '-y', '@upstash/context7-mcp']);
+  assert.strictEqual(spec.env.ELECTRON_RUN_AS_NODE, '1');
+  const own = servers.launchSpec(userServer({ command: win.execPath }), win);
+  assert.strictEqual(own.command, win.execPath);
+  assert.deepStrictEqual(own.args, ['srv.py'], 'a server already launched through CoCode.exe is not wrapped twice');
+  assert.strictEqual(servers.launchSpec(userServer({ command: 'npx' })).command, 'npx', 'other platforms keep their direct launch');
+});
+
+test('the Windows stdio host relays bytes and exits with its child', async () => {
+  const { spawn } = require('child_process');
+  const host = path.join(__dirname, '../src/main/mcp/stdio-host.cjs');
+  const child = spawn(process.execPath, [host, process.execPath, '-e', 'process.stdin.pipe(process.stdout)'], {
+    stdio: ['pipe', 'pipe', 'pipe']
+  });
+  let out = '';
+  let err = '';
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', (d) => { out += d; });
+  child.stderr.on('data', (d) => { err += d; });
+  const timer = setTimeout(() => child.kill('SIGKILL'), 3000);
+  timer.unref();
+  child.stdin.end('{"jsonrpc":"2.0","id":1}\n');
+  const code = await new Promise((resolve) => child.on('close', resolve));
+  clearTimeout(timer);
+  assert.strictEqual(code, 0, err);
+  assert.strictEqual(out, '{"jsonrpc":"2.0","id":1}\n');
+});
+
+test('the host quotes Windows cmd paths and keeps /D-free argument boundaries', () => {
+  const host = require('../src/main/mcp/stdio-host.cjs');
+  assert.strictEqual(host.quoteCmd('plain'), 'plain');
+  assert.strictEqual(host.quoteCmd('a b'), '"a b"');
+  assert.strictEqual(host.commandLine('C:\\Users\\Xuantian Lan\\npx.cmd', ['-y', 'pkg']),
+    '""C:\\Users\\Xuantian Lan\\npx.cmd" -y pkg"');
+});
+
 test('a connector that dies on start is explained from its settings', () => {
   const closed = 'MCP startup failed: handshaking with MCP server failed: connection closed: initialize response';
   const none = () => false;

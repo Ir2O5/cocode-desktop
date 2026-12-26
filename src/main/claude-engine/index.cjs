@@ -252,7 +252,7 @@ class ClaudeEngine extends EventEmitter {
     const pid = child?.pid;
     if (!pid || process.platform === 'win32') return Promise.resolve(true);
     return new Promise((resolve) => {
-      execFile('ps', ['-axo', 'pid=,ppid=,command='], { maxBuffer: 8 * 1024 * 1024, timeout: 5000 }, (err, stdout) => {
+      execFile('ps', ['-axo', 'pid=,ppid=,command='], { maxBuffer: 8 * 1024 * 1024, timeout: 5000, windowsHide: true }, (err, stdout) => {
         if (err) return resolve(true);
         const kids = new Map();
         const command = new Map();

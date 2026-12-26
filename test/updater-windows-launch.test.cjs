@@ -39,10 +39,13 @@ const { Updater } = require('../src/main/updater.cjs');
     assert.ok(bootstrap.includes('[ScriptBlock]::Create([IO.File]::ReadAllText('));
     const script = fs.readFileSync(helper, 'utf8');
     assert.ok(script.includes("'C:\\Users\\Example User\\Temp\\CoCode-Setup.exe'"));
-    assert.ok(script.includes("'/S --updated /D='"), 'preserve in-place NSIS installation');
+    assert.ok(script.includes("'/S --updated --no-start' + $permissionArg + ' /D='"), 'preserve in-place NSIS installation without an elevated relaunch');
+    assert.ok(script.includes('/COCODEUSER=') && script.includes('$userSid'), 'pass the normal user SID for the permission repair');
+    assert.ok(script.includes('-Verb RunAs'), 'elevate the installer when the install folder needs it');
+    assert.ok(script.includes('update failed: '), 'mark terminal helper failures for the next start');
     assert.ok(script.includes(`$psi.WorkingDirectory = '${tmp.replace(/'/g, "''")}'`), 'installer runs from staging');
     assert.ok(script.includes("StartsWith('2.1.12')"), 'preserve installed-version validation');
-    assert.ok(script.includes('Wait-Process -Timeout 120'), 'preserve parent exit synchronization');
+    assert.ok(script.includes('Wait-Process -Timeout 30'), 'preserve parent exit synchronization');
     console.log('ok: detached cmd launches a hidden helper with encoded paths and retains update safeguards');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

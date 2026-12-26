@@ -54,7 +54,7 @@ function installed() {
 }
 
 const run = (args, timeout = 20000) => new Promise((resolve) => {
-  execFile(binPath(), args, { timeout, env: cliEnv(), maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
+  execFile(binPath(), args, { timeout, env: cliEnv(), maxBuffer: 8 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
     resolve({ ok: !err, out: String(stdout || ''), err: String(stderr || (err && err.message) || '') });
   });
 });
