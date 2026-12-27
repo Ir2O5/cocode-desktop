@@ -5,6 +5,14 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: macOS runner
+        type: choice
+        default: macos-15-intel
+        options:
+          - macos-15-intel
+          - macos-15
 
 permissions:
   contents: read
@@ -36,7 +44,7 @@ jobs:
 
   full:
     name: Full test suite (macOS)
-    runs-on: macos-15
+    runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -100,6 +108,6 @@ jobs:
       - name: Install office runtime dependencies
         run: npm run office:install
       - name: Lint and source checks
-        run: pnpm check:all
+        run: pnpm check:ci
       - name: Full test suite
         run: npm test

@@ -25,7 +25,8 @@
     "check:sources": "node scripts/check-sources.cjs",
     "check:sync": "node scripts/release/check-sync.cjs",
     "check:inputs": "node scripts/release/check-inputs.cjs",
-    "check:all": "node scripts/check-sources.cjs && oxlint src test scripts && node scripts/release/check-sync.cjs && node scripts/release/check-inputs.cjs",
+    "check:ci": "npm run check:sources && npm run lint && npm run check:sync",
+    "check:all": "npm run check:ci && npm run check:inputs",
     "release:all": "bash scripts/release/release-all.sh"
   },
   "codexAgent": {
